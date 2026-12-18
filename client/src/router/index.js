@@ -29,6 +29,16 @@ const routes = [
     component: () => import('../features/usage/UsagePage.vue'),
   },
   {
+    path: '/scheduled',
+    name: 'Scheduled',
+    component: () => import('../features/scheduled/ScheduledTasksPage.vue'),
+  },
+  {
+    path: '/relay',
+    name: 'Relay',
+    component: () => import('../features/relay/RelayPage.vue'),
+  },
+  {
     path: '/trace',
     name: 'Trace',
     component: () => import('../features/trace/TracePage.vue'),

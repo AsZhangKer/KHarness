@@ -22,6 +22,13 @@ import { aiApi } from '../../api';
 import { toast } from '../../stores/toast';
 import { toastErr } from '../../utils/errText';
 import { uiPrefs } from '../../stores/prefs';
+import { confirmDialog } from '../../stores/confirm';
+import { terminalKeyAction } from './terminal-keys';
+import { createTerminalInput } from './terminal-input';
+import { terminalTheme } from './terminal-theme';
+import { themeState } from '../../stores/theme';
+import { effectiveStyle } from '../../stores/ui-style';
+import { motionState } from '../../stores/motion';
 
 const state = reactive({
   open: false,
@@ -31,7 +38,7 @@ const state = reactive({
   options: null,         // /term/options 的结果
   fonts: null,           // 系统字体列表（第一次打开设置面板时懒加载）
   loading: false,
-  menu: null,            // 标签右键菜单 { id, x, y }
+  menu: null,            // 终端右键菜单 { id, x, y, kind, selected }
   settings: false,       // 设置弹层
 });
 
@@ -46,7 +53,8 @@ const prefs = uiPrefs.state;
 // 启动时 uiPrefs 往往还没回来说话，值到了再把浮窗高度对过去
 watch(() => prefs.termHeight, (v) => { if (v) state.height = v; }, { immediate: true });
 
-const terms = new Map();   // id -> { term, fit, el, host, es, pending, timer, ro, opened }
+const terms = new Map();
+const pasteRuns = new Set();
 
 const b64 = (s) => {
   const bytes = new TextEncoder().encode(s);
@@ -54,15 +62,11 @@ const b64 = (s) => {
   for (const b of bytes) bin += String.fromCharCode(b);
   return btoa(bin);
 };
-const unb64 = (s) => {
-  const bin = atob(s);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return new TextDecoder().decode(bytes);
-};
+const unb64 = (s) => Uint8Array.from(atob(s), ch => ch.charCodeAt(0));
 
 function fontFace() {
-  return prefs.termFont || 'Consolas, Cascadia Mono, Menlo, DejaVu Sans Mono, monospace';
+  // 终端默认字体：有 Cascadia Mono 优先用，没有就退回默认等宽（Consolas 起头的原栈）
+  return prefs.termFont || '"Cascadia Mono", Consolas, "Cascadia Code", Menlo, "DejaVu Sans Mono", monospace';
 }
 
 async function loadOptions(force = false) {
@@ -79,7 +83,7 @@ async function refreshList() {
   try {
     const rows = (await aiApi.termList()) || [];
     state.sessions = rows;
-    if (state.activeId && !rows.some((r) => r.id === state.activeId)) state.activeId = rows[0]?.id || '';
+    if (!rows.some(r => r.id === state.activeId)) state.activeId = rows[0]?.id || '';
     // 后端把会话回收了就把本地的 xterm 与流一起清掉，不然切回去是块死屏幕
     for (const id of [...terms.keys()]) {
       if (!rows.some((r) => r.id === id)) destroy(id);
@@ -90,9 +94,9 @@ async function refreshList() {
 function makeEntry(id) {
   const term = new Terminal({
     convertEol: false,
-    cursorBlink: true,
+    cursorBlink: motionState.on,
     scrollback: 4000,
-    theme: { background: 'transparent' },
+    minimumContrastRatio: 4.5,
     fontFamily: fontFace(),
     fontSize: prefs.termSize,
   });
@@ -100,8 +104,16 @@ function makeEntry(id) {
   term.loadAddon(fit);
   const el = document.createElement('div');
   el.style.cssText = 'position:absolute;inset:0;';
-  const entry = { term, fit, el, host: null, es: null, pending: '', timer: null, ro: null, opened: false };
-  term.onData((d) => queueInput(id, d));
+  const input = createTerminalInput(
+    data => aiApi.termInput(id, { data: b64(data) }, { silent: true }),
+    error => toastErr(error, '终端输入未送达'),
+  );
+  const entry = { term, fit, el, input, host: null, es: null, ro: null, opened: false };
+  term.onData(d => {
+    if (entry.afterClipboard) entry.afterClipboard.push(d);
+    else input.push(d);
+  });
+  bindTerminalInput(id, entry);
   terms.set(id, entry);
   return entry;
 }
@@ -118,6 +130,7 @@ function mount(id, hostEl) {
     if (entry.el.parentNode && entry.el.parentNode !== hostEl) entry.el.parentNode.removeChild(entry.el);
     hostEl.appendChild(entry.el);
     entry.host = hostEl;
+    entry.term.options.theme = terminalTheme(entry.el);
   }
   if (!entry.opened) {
     entry.term.open(entry.el);
@@ -133,30 +146,19 @@ function mount(id, hostEl) {
     }
     fitEntry(id);
   }
-  bindClipboard(id, entry.el);
   stream(id);
   return entry;
 }
 
 function fitEntry(id) {
   const entry = terms.get(id);
-  if (!entry || !entry.opened) return;
-  try { entry.fit.fit(); } catch (e) { return; /* 还没布局完，等 ResizeObserver 再试 */ }
+  if (!entry?.opened || !entry.el.clientWidth || !entry.el.clientHeight) return;
+  try { entry.fit.fit(); } catch { return; }
   const { cols, rows } = entry.term;
-  if (cols && rows) aiApi.termResize(id, { cols, rows }).catch(() => {});
-}
-
-function queueInput(id, data) {
-  const entry = terms.get(id);
-  if (!entry) return;
-  entry.pending += data;
-  if (entry.timer) return;
-  entry.timer = setTimeout(() => {
-    entry.timer = null;
-    const payload = entry.pending;
-    entry.pending = '';
-    if (payload) aiApi.termInput(id, { data: b64(payload) }).catch(() => {});
-  }, 16);
+  const size = `${cols}x${rows}`;
+  if (!cols || !rows || entry.size === size) return;
+  entry.size = size;
+  aiApi.termResize(id, { cols, rows }).catch(() => { if (entry.size === size) entry.size = null; });
 }
 
 /** 挂上这条会话的输出流（EventSource 直连，不经 axios）。每个会话一条，常驻 */
@@ -164,13 +166,21 @@ function stream(id) {
   const entry = terms.get(id);
   if (!entry || entry.es) return;
   const es = new EventSource(`/api/ai/term/${id}/stream`);
+  let receivedSnapshot = false;
   entry.es = es;
   es.onmessage = (ev) => {
     let m = null;
     try { m = JSON.parse(ev.data); } catch (e) { return; }
     if (!m) return;
-    if (m.t === 'out') entry.term.write(unb64(m.data));
-    else if (m.t === 'exit') {
+    if (m.t === 'hello') {
+      // Older backends replay their tail on every reconnect, without event IDs.
+      if (receivedSnapshot && !m.resume) entry.term.reset();
+      receivedSnapshot = true;
+    } else if (m.t === 'out') {
+      try { entry.term.write(unb64(m.data)); } catch { /* ignore malformed stream frames */ }
+    } else if (m.t === 'exit') {
+      entry.input.dispose();
+      entry.term.options.disableStdin = true;
       entry.term.write(`\r\n\x1b[33m── 终端进程已退出${m.code == null ? '' : `（退出码 ${m.code}）`}，右键标签可归档或关掉 ──\x1b[0m\r\n`);
       const s = state.sessions.find((x) => x.id === id);
       if (s) s.alive = false;
@@ -199,6 +209,13 @@ watch(() => [prefs.termFont, prefs.termSize], () => {
   }
 });
 
+watch(() => [themeState.id, effectiveStyle.value], () => {
+  for (const entry of terms.values()) if (entry.el.isConnected) entry.term.options.theme = terminalTheme(entry.el);
+}, { flush: 'post' });
+watch(() => motionState.on, on => {
+  for (const entry of terms.values()) entry.term.options.cursorBlink = on;
+});
+
 async function loadFonts() {
   if (state.fonts) return state.fonts;
   try {
@@ -211,6 +228,7 @@ async function loadFonts() {
 }
 
 async function openSession({ kind = 'local', shell = 'auto', host_id = 0, cwd = '' } = {}) {
+  if (state.loading) return null;
   state.loading = true;
   try {
     // 字体/字号在服务端：第一个终端建起来之前先拿到，免得用默认值画一屏再抖一下
@@ -306,7 +324,7 @@ function destroy(id) {
   const entry = terms.get(id);
   if (!entry) return;
   if (entry.es) { try { entry.es.close(); } catch (e) { /* 收尾 */ } }
-  if (entry.timer) clearTimeout(entry.timer);
+  entry.input.dispose();
   if (entry.ro) { try { entry.ro.disconnect(); } catch (e) { /* 收尾 */ } }
   if (entry.el?.parentNode) { try { entry.el.parentNode.removeChild(entry.el); } catch (e) { /* 已经不在 DOM 里 */ } }
   try { entry.term.dispose(); } catch (e) { /* 已销毁 */ }
@@ -328,8 +346,8 @@ function saveHeight() {
   uiPrefs.save({ termHeight: state.height });
 }
 
-function openMenu(id, x, y) {
-  state.menu = { id, x, y };
+function openMenu(id, x, y, kind = 'tab') {
+  state.menu = { id, x, y, kind, selected: !!terms.get(id)?.term.hasSelection() };
 }
 
 function closeMenu() {
@@ -377,21 +395,37 @@ async function copySelection(id) {
   }
 }
 
-async function pasteInto(id) {
+async function pasteInto(id, fromEvent) {
   const entry = terms.get(id);
-  if (!entry) return;
-  let text = '';
+  const stillActive = () => state.open && state.activeId === id && terms.get(id) === entry
+    && state.sessions.some(s => s.id === id && s.alive);
+  if (!entry || !stillActive() || pasteRuns.has(id)) return;
+  pasteRuns.add(id);
+  const afterClipboard = [];
+  entry.afterClipboard = afterClipboard;
   try {
-    text = await clipRead();
+    const text = fromEvent ?? await clipRead();
+    if (!text) { toast('剪贴板里没有文本', 'warn'); return; }
+    if (!stillActive()) return;
+    // Don't carry an early Enter (pressed while waiting for IPC) into a confirmation dialog.
+    if (/[\x00-\x08\x0a-\x1f\x7f]/.test(text)) {
+      afterClipboard.length = 0;
+      if (!(await confirmDialog('粘贴的文本含有换行或控制字符，终端可能立即执行命令。', {
+        title: '确认终端粘贴', okText: '粘贴',
+      }))) { if (stillActive()) focusActive(); return; }
+    }
+    if (!stillActive()) return;
+    entry.afterClipboard = null;
+    entry.term.paste(text);
+    // A fast Ctrl+V → Enter must send the text before the Enter, even on desktop IPC.
+    for (const data of afterClipboard) entry.input.push(data);
+    focusActive();
   } catch (e) {
-    toastErr(e, '读剪贴板失败');
-    return;
+    toastErr(e, '终端粘贴失败');
+  } finally {
+    entry.afterClipboard = null;
+    pasteRuns.delete(id);
   }
-  if (!text) { toast('剪贴板里没有文本', 'warn'); return; }
-  // term.paste 会按终端是否开了括号粘贴模式自动加 \e[200~ 包装，
-  // 多行内容不会被 shell 当成一串回车直接执行
-  entry.term.paste(text);
-  entry.term.focus();
 }
 
 /** 整块缓冲区（含回滚）拼成一份文本：长构建日志一次拷走，不用拖选几千行 */
@@ -402,9 +436,13 @@ function bufferText(id) {
   const lines = [];
   for (let i = 0; i < buf.length; i++) {
     const line = buf.getLine(i);
-    if (line) lines.push(line.translateToString(true));
+    if (!line) continue;
+    const text = line.translateToString(!buf.getLine(i + 1)?.isWrapped);
+    if (line.isWrapped && lines.length) lines[lines.length - 1] += text;
+    else lines.push(text);
   }
-  return lines.join('\n').replace(/\s+$/, '');
+  while (lines.length && !lines[lines.length - 1]) lines.pop();
+  return lines.join('\n');
 }
 
 async function copyAll(id) {
@@ -418,25 +456,54 @@ async function copyAll(id) {
   }
 }
 
-/**
- * 一个会话只绑一次：右键 = 有选区复制 / 无选区粘贴，Ctrl+Shift+C/V 同义。
- * 绑在 entry.el 上（xterm 的 textarea 是它的后代，事件会冒泡上来）。
- */
-function bindClipboard(id, el) {
+function focusActive() {
+  if (state.open) terms.get(state.activeId)?.term.focus();
+}
+
+function terminalAction(id, action) {
   const entry = terms.get(id);
-  if (!entry || entry.clipBound) return;
-  entry.clipBound = true;
-  el.addEventListener('contextmenu', async (ev) => {
+  if (!entry) return;
+  const term = entry.term;
+  if (action === 'copy') return copySelection(id);
+  if (action === 'paste') return pasteInto(id);
+  if (action === 'selectAll') term.selectAll();
+  else if (action === 'top') term.scrollToTop();
+  else if (action === 'bottom') term.scrollToBottom();
+  else if (action === 'clear') term.clear();
+  else if (action === 'interrupt') term.input('\x03', true);
+  else return;
+  focusActive();
+}
+
+function editActive(action) {
+  if (!state.open) return;
+  const id = state.activeId;
+  if (['copy', 'paste', 'selectAll'].includes(action)) void terminalAction(id, action);
+}
+
+function bindTerminalInput(id, { el, term }) {
+  term.attachCustomKeyEventHandler(ev => {
+    const action = terminalKeyAction(ev, { selected: term.hasSelection(), desktop: !!window.khDesktop?.clipboardRead });
+    if (!action) return true;
+    ev.stopPropagation();
+    // On the web, native paste uses the same confirmation path without clipboard permissions.
+    if (action.kind !== 'nativePaste') {
+      ev.preventDefault();
+      if (action.kind === 'input') term.input(action.data, true);
+      else void terminalAction(id, action.kind);
+    }
+    return false;
+  });
+  el.addEventListener('paste', ev => {
     ev.preventDefault();
     ev.stopPropagation();
-    if (!(await copySelection(id))) await pasteInto(id);
-  });
-  el.addEventListener('keydown', (ev) => {
-    if (!ev.ctrlKey || !ev.shiftKey) return;
-    const k = ev.key.toLowerCase();
-    if (k === 'c' && entry.term.hasSelection()) { ev.preventDefault(); copySelection(id); }
-    else if (k === 'v') { ev.preventDefault(); pasteInto(id); }
+    void pasteInto(id, ev.clipboardData?.getData('text/plain') ?? '');
   }, true);
+  el.addEventListener('contextmenu', ev => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    openMenu(id, ev.clientX, ev.clientY, 'output');
+  });
 }
 
 function toggle(force) {
@@ -454,5 +521,6 @@ export const terminalStore = {
   state, prefs, loadOptions, loadFonts, refreshList, mount, stream, fitActive, fitEntry, applyFont,
   openSession, openDefault, renameSession, exportSession, archiveSession, closeSession,
   select, toggle, destroy, openMenu, closeMenu, saveHeight, copyAll, copySelection, pasteInto,
+  focusActive, terminalAction, editActive,
   has: (id) => terms.has(id),
 };

@@ -1,6 +1,6 @@
 <template>
   <KModal :open="open" :title="title" board="panel" tall code="AGENTS.MD" ghost="AGENTS" width="760px" ef-width="1280" @close="$emit('close')">
-    <div v-if="loading" class="ae-tip"><i class="fas fa-circle-notch fa-spin"></i> 正在读取…</div>
+    <div v-if="loading" class="ae-tip"><BusyIcon :size="12" /> 正在读取…</div>
     <div v-else-if="loadErr" class="ae-tip bad">
       <i class="fas fa-triangle-exclamation"></i> {{ loadErr }}
       <button class="k-btn sm ghost" type="button" @click="load">重试</button>
@@ -19,7 +19,7 @@
         :placeholder="placeholder"
       ></textarea>
       <div class="ae-vars">
-        <span class="ae-vars-label">插入占位符（注入时自动替换成真值）：</span>
+        <span class="ae-vars-label">插入占位符（注入时替换）：</span>
         <button
           v-for="v in VARS"
           :key="v.key"
@@ -30,11 +30,9 @@
         >{{ '{' + v.key + '}' }}</button>
       </div>
       <p class="ae-note">
-        AGENTS.md 与 AGENT.md 两种名字都认（前者优先）；这里是全局 + 就近那一份叠加进系统提示词的其中一段。
-        <b>保存即生效</b>，下一次提问就会带上，不用重启。<br />
-        占位符在<b>注入的那一刻</b>才替换，文件里存着的仍是这几个记号本身 —— 所以换会话、换机器、明天再跑，
-        展开的都是当下的真值，不会被"定格"成写下它的那一天。想在提示词里写一个字面量的 <code>{cwd}</code>（教模型这个记号本身），
-        写成 <code>{{cwd}}</code>。
+        AGENTS.md 与 AGENT.md 均识别（前者优先）；全局与就近文件叠加进系统提示词。
+        <b>保存即生效</b>，下次提问即带上，无需重启。<br />
+        占位符在注入时替换，文件中保留记号本身，跨会话与跨机器均取当前值。需字面量时写 <code>{{cwd}}</code>。
       </p>
     </template>
     <template #footer>
@@ -53,6 +51,7 @@
  * 所以这里不可能「指到任意目录去写文件」—— 那台服务没有鉴权。
  */
 import { computed, ref, watch } from 'vue';
+import BusyIcon from './BusyIcon.vue';
 import KModal from './KModal.vue';
 import KButton from './KButton.vue';
 import { aiApi } from '../api';
@@ -81,7 +80,7 @@ const placeholder = '# 项目背景\n\n# 编码规范\n\n# 业务约定\n';
    这里只是"给用户看有哪些、点一下插进去"，真正的替换在注入时由后端做；
    两边不同步的话按钮插进去的记号不会被展开，看起来就像这个功能坏了。 */
 const VARS = [
-  { key: 'cwd', desc: '完整绝对工作目录（到了某个会话 / 项目会给 AI 的时候自适应）', sample: 'D:\\1\\my-project' },
+  { key: 'cwd', desc: '完整绝对工作目录（到了某个会话 / 项目会给 AI 的时候自适应）', sample: 'D:\\projects\\my-project' },
   { key: 'time', desc: '当前时间，hh:mm:ss', sample: '09:41:07' },
   { key: 'date', desc: '当前日期，yyyy/mm/dd', sample: '2026/10/16' },
   { key: 'os', desc: '当前系统（平台 + 内核版本 + 架构）', sample: 'Windows（win32 · 10.0.26100 · x64）' },

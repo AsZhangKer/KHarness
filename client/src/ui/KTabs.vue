@@ -16,16 +16,17 @@
         @click="select(t.id)"
       >
         <span v-if="t.icon && (iconMode || ef)" class="ui-announcement__tab-icon"><i :class="t.icon"></i></span>
-        <template v-if="!iconMode">{{ t.label }}</template>
+        <template v-if="!iconMode || !t.icon">{{ t.label }}</template>
       </button>
-      <span class="k-tab-bar" :style="barStyle"></span>
     </div>
+    <span v-if="!ef" class="k-tab-bar" :style="barStyle" aria-hidden="true"></span>
   </div>
 </template>
 
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { themeState } from '../stores/theme';
+import { indicatorRect } from './indicator-rect';
 
 const props = defineProps({
   items: { type: Array, default: () => [] },
@@ -36,7 +37,9 @@ const props = defineProps({
 });
 const emit = defineEmits(['update:modelValue']);
 
-const refs = {};
+const refs = new Map();
+let observer;
+let queued = false;
 const rootEl = ref(null);
 const compact = ref(false);
 const barLeft = ref(0);
@@ -48,24 +51,34 @@ const iconMode = computed(() => props.iconsOnly || compact.value);
 const ef = computed(() => themeState.id === 'endfield');
 
 function setRef(id, el) {
-  if (el) refs[id] = el;
+  const old = refs.get(id);
+  if (old === el) return;
+  if (old) observer?.unobserve(old);
+  if (el) { refs.set(id, el); observer?.observe(el); }
+  else refs.delete(id);
+}
+
+function scheduleBar() {
+  if (queued) return;
+  queued = true;
+  nextTick(() => { queued = false; moveBar(); });
 }
 
 function measure() {
   const root = rootEl.value;
   if (!root) return;
   compact.value = root.scrollWidth > root.clientWidth + 2 || root.clientWidth < 180;
-  moveBar();
+  // Compact labels are rendered next tick, so don't measure their previous widths.
+  nextTick(scheduleBar);
 }
 
 function moveBar() {
-  const el = refs[props.modelValue];
-  if (!el) return;
-  // 框比按钮稍微缩一点，别把分隔线顶满，看着像浮在标签后面
-  barLeft.value = el.offsetLeft - 2;
-  barTop.value = el.offsetTop + 3;
-  barW.value = el.offsetWidth + 4;
-  barH.value = Math.max(18, el.offsetHeight - 8);
+  const rect = ef.value ? null : indicatorRect(rootEl.value, refs.get(props.modelValue));
+  if (!rect) { barW.value = 0; return; }
+  barLeft.value = rect.x;
+  barTop.value = rect.y + 4;
+  barW.value = rect.width;
+  barH.value = Math.max(0, rect.height - 8);
 }
 
 const barStyle = computed(() => ({
@@ -77,16 +90,28 @@ const barStyle = computed(() => ({
 
 function select(id) {
   emit('update:modelValue', id);
-  nextTick(moveBar);
+  nextTick(scheduleBar);
 }
 
 onMounted(() => {
+  if (typeof ResizeObserver !== 'undefined') {
+    observer = new ResizeObserver(() => {
+      // Do not change compact mode from button sizes: compact itself changes those sizes.
+      scheduleBar();
+    });
+    if (rootEl.value) observer.observe(rootEl.value);
+    for (const el of refs.values()) observer.observe(el);
+  }
   measure();
   window.addEventListener('resize', measure);
 });
-watch(() => props.modelValue, () => nextTick(moveBar));
-watch(() => props.items, () => nextTick(measure), { deep: true });
-onBeforeUnmount(() => window.removeEventListener('resize', measure));
+watch(() => [props.modelValue, iconMode.value, ef.value], scheduleBar, { flush: 'post' });
+watch(() => props.items, measure, { deep: true, flush: 'post' });
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', measure);
+  observer?.disconnect();
+  refs.clear();
+});
 </script>
 
 <style scoped>

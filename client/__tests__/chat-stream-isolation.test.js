@@ -25,8 +25,6 @@ vi.mock('../src/features/chat/chatStream', () => ({
 }));
 
 const { useChatStore } = await import('../src/features/chat/chatStore');
-const fs = require('node:fs');
-const path = require('node:path');
 const SRC = fs.readFileSync(path.resolve(__dirname, '../src/features/chat/chatStore.js'), 'utf8');
 
 const VIEWED = 7;      // 屏幕上正在看的会话
@@ -212,7 +210,7 @@ describe('队列按会话分桶：切走时不许把话发到别处', () => {
   });
 
   it('发送队列里每一项都带归属（收尾才敢只对号倒货）', () => {
-    expect(SRC).toMatch(/state\.queue\.push\(\{ text, chatId: busyId \}\)/);
+    expect(SRC).toMatch(/state\.queue\.push\(\{ id: nextQueueId\+\+, text, chatId: busyId, attachments, bypassSystem \}\)/);
     expect(SRC).toMatch(/const i = state\.queue\.findIndex\(\(q\) => \(q\.chatId \|\| 'tmp'\) === key\)/);
   });
 });
@@ -220,7 +218,7 @@ describe('队列按会话分桶：切走时不许把话发到别处', () => {
 describe('接线：切会话与发请求不再带着别人那份', () => {
   it('openChat 有序号守卫，两趟 GET 错身而过时只让最后那次落地', () => {
     expect(SRC).toMatch(/const seq = \+\+openSeq;/);
-    expect(SRC).toMatch(/const res = await aiApi\.getChat\(id\);\s*\n\s*if \(seq !== openSeq\) return;/);
+    expect(SRC).toMatch(/const res = await aiApi\.getChat\(id, \{ limit: OPEN_LIMIT \}\);\s*if \(seq !== openSeq\) return;/);
     expect(SRC).toMatch(/await Promise\.all\(\[loadChatMeta\(id\), refreshTasks\(id\)\]\);\s*\n\s*if \(seq !== openSeq\) return;/);
   });
 
@@ -230,7 +228,7 @@ describe('接线：切会话与发请求不再带着别人那份', () => {
 
   it('send 把这条流的归属交给 handleEvent', () => {
     expect(SRC).toMatch(/const ctx = \{ chatId: state\.chatId \|\| null \};/);
-    expect(SRC).toMatch(/onEvent: \(evt\) => handleEvent\(evt, live, ctx\)/);
+    expect(SRC).toMatch(/onEvent: \(evt\) => [^\n]+handleEvent\(evt, live, ctx\)/);
   });
 
   it('handleEvent 里那几格全局状态都过了 here()（不是无条件写）', () => {

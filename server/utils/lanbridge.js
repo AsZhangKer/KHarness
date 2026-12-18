@@ -17,6 +17,7 @@
  */
 const net = require('net');
 const dgram = require('dgram');
+const http = require('http');
 const os = require('os');
 const crypto = require('crypto');
 const { db } = require('../database');
@@ -61,6 +62,10 @@ function enabled() {
   try { return db.prepare("SELECT value FROM settings WHERE key = 'lanbridge_enabled'").get()?.value === '1'; } catch (e) { return false; }
 }
 function tcpPort() {
+  // 环境变量优先：方便 dev 实例与安装版并存（同一个 45678 只能有一个在听，
+  // 而手机是靠组播里广播的 tcpPort 连过来的，改了端口它自己会跟）
+  const env = parseInt(process.env.KH_LANBRIDGE_PORT);
+  if (Number.isInteger(env) && env >= 1024 && env <= 65535) return env;
   try {
     const n = parseInt(db.prepare("SELECT value FROM settings WHERE key = 'lanbridge_port'").get()?.value);
     return Number.isInteger(n) && n >= 1024 && n <= 65535 ? n : DEFAULT_TCP_PORT;
@@ -178,11 +183,111 @@ function stopBroadcaster() {
   if (broadcaster) { clearInterval(broadcaster); broadcaster = null; }
 }
 
+/* ════════════════════════════════════════════════════════════════════════
+   HTTP 隧道：手机 → 本机 API
+   ════════════════════════════════════════════════════════════════════════
+   KH 的 HTTP 只绑 127.0.0.1（config.js 的 HOST 默认值），手机在局域网里根本连不上
+   23261；而 lanbridge 是 0.0.0.0:45678，已经有一条「配对过的」TCP。
+
+   所以手机要的一切 REST / SSE 都从这条连接上过：
+     · 不额外开端口，不把 23261 暴露到局域网（暴露面就这一个已鉴权的 socket）
+     · 鉴权沿用 hello 那套 sid/cid/token，不再造第二套
+     · 手机端因此可以**直接复用电脑端那套 /api/ai/* 接口**，两边不会各走一套逻辑
+
+   帧：
+     手机 → 电脑  { type:'http_req', id, method, path, headers?, body? }
+                  { type:'http_cancel', id }
+     电脑 → 手机  { type:'http_res', id, status, headers }            ← 收到响应头
+                  { type:'http_chunk', id, data }                    ← 流式分块（SSE 走这条）
+                  { type:'http_end', id }                            ← 流结束
+                  { type:'http_res', id, status, body }              ← 非流式一次给全
+                  { type:'http_res', id, status:502, error }         ← 本机 API 挂了
+   ════════════════════════════════════════════════════════════════════════ */
+
+/** 只放行 /api/ai/ 下的接口：手机不该借这条隧道读别的本地服务（也不该能导出数据库） */
+const TUNNEL_PREFIXES = ['/api/ai/'];
+const TUNNEL_METHODS = new Set(['GET', 'POST', 'PATCH', 'DELETE']);
+/** 正在跑的隧道请求：手机取消 / 连接断开时要能掐掉上游 */
+const tunnels = new Map();
+
+function tunnelAllowed(path) {
+  const p = String(path || '');
+  if (!p.startsWith('/') || p.startsWith('//')) return false;
+  // 不许穿越：/api/ai/../../api/settings 能通过前缀判断，归一化之后才是 /api/settings
+  if (p.includes('..')) return false;
+  const bare = p.split('?')[0].split('#')[0];
+  return TUNNEL_PREFIXES.some((pre) => bare.startsWith(pre));
+}
+
+function tunnelHttp(sock, msg, cid) {
+  // 调试：确认手机的隧道请求真的到了电脑这一端
+  console.log('[lanbridge] 隧道请求:', msg.method, msg.path, 'id=' + msg.id);
+  const id = String(msg.id || '');
+  const method = String(msg.method || 'GET').toUpperCase();
+  const path = String(msg.path || '');
+  if (!id || !TUNNEL_METHODS.has(method) || !tunnelAllowed(path)) {
+    frameWrite(sock, { type: 'http_res', id, status: 400, error: 'bad_request' });
+    return;
+  }
+  const { PORT } = require('../config');
+  const raw = msg.body;
+  const body = raw == null ? null : Buffer.from(typeof raw === 'string' ? raw : JSON.stringify(raw), 'utf8');
+  const headers = Object.assign({}, msg.headers && typeof msg.headers === 'object' ? msg.headers : {});
+  if (body) {
+    if (!headers['content-type'] && !headers['Content-Type']) headers['content-type'] = 'application/json';
+    headers['content-length'] = String(body.length);
+  }
+  // 隧道请求一律按本机回环身份发：手机那边不该能伪造 Host / X-Forwarded-*
+  delete headers.host; delete headers.Host;
+
+  const req = http.request({ host: '127.0.0.1', port: PORT, method, path, headers }, (res) => {
+    const ctype = String(res.headers['content-type'] || '');
+    const isStream = /\btext\/event-stream\b/i.test(ctype);
+    // 流式才先发头帧（因为后面要持续推 chunk，头必须先到）；非流式攒齐了一次性发一整帧，
+    // 免得手机端收到「只有头、没有 body」的那一帧就当成结束了。
+    if (isStream) frameWrite(sock, { type: 'http_res', id, status: res.statusCode, headers: res.headers, stream: true });
+    const { StringDecoder } = require('string_decoder');
+    const dec = new StringDecoder('utf8');
+    if (isStream) {
+      res.on('data', (chunk) => { const s = dec.write(chunk); if (s) frameWrite(sock, { type: 'http_chunk', id, data: s }); });
+      res.on('end', () => {
+        const tail = dec.end();
+        if (tail) frameWrite(sock, { type: 'http_chunk', id, data: tail });
+        frameWrite(sock, { type: 'http_end', id });
+        tunnels.delete(id);
+      });
+    } else {
+      const parts = [];
+      res.on('data', (c) => parts.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(parts);
+        frameWrite(sock, { type: 'http_res', id, status: res.statusCode, headers: res.headers, body: text.toString('utf8') });
+        tunnels.delete(id);
+      });
+    }
+    res.on('error', () => { frameWrite(sock, { type: 'http_end', id }); tunnels.delete(id); });
+  });
+  req.on('error', (e) => {
+    frameWrite(sock, { type: 'http_res', id, status: 502, error: String((e && e.message) || e).slice(0, 200) });
+    tunnels.delete(id);
+  });
+  tunnels.set(id, req);
+  if (body) req.write(body);
+  req.end();
+}
+
 function handleClient(sock) {
   const remote = sock.remoteAddress || '';
   let cid = '';
   let handshook = false;
   let helloTimer = setTimeout(() => { if (!handshook) sock.destroy(); }, HELLO_TIMEOUT_MS);
+  // 连接一断，把它名下还在跑的隧道请求全部掐掉（否则上游 SSE 会一直挂着写完）
+  sock.on('close', () => {
+    for (const [id, req] of [...tunnels.entries()]) {
+      try { req.destroy(); } catch (e) { /* 已经结束 */ }
+      tunnels.delete(id);
+    }
+  });
 
   frameReadAll(sock, (msg) => {
     const type = msg.type;
@@ -244,6 +349,16 @@ function handleClient(sock) {
     }
     if (type === 'ping') {
       frameWrite(sock, { type: 'pong', ts: Math.floor(Date.now() / 1000) });
+      return;
+    }
+    if (type === 'http_req') {
+      tunnelHttp(sock, msg, cid);
+      return;
+    }
+    if (type === 'http_cancel') {
+      const t = tunnels.get(String(msg.id));
+      if (t) { try { t.destroy(); } catch (e) { /* 已经结束 */ } }
+      return;
     }
   });
 
@@ -423,4 +538,6 @@ function status() {
 module.exports = {
   sync, push, pushAndWait, status, subscribe, onReply, resetPairing,
   enabled, tcpPort, DEFAULT_TCP_PORT, dropQueued, queuedCount,
+  // 给自测用：隧道白名单与帧常量（不给运行时用）
+  _internal: { tunnelAllowed, TUNNEL_METHODS, TUNNEL_PREFIXES },
 };

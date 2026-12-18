@@ -15,11 +15,10 @@ router.use((req, res, next) => {
 });
 
 // 面板/设置页轮询用：一次性给出全部状态。
-// open_pending_ack：重启后若「全部开放」还开着，服务端置 1，前端据此弹警告询问是否关掉
-// （按主人的口径：不自动关，只提醒）。ack 一次后清掉，避免每次轮询都弹。
+// 「全部开放」不再弹确认/重启警告；字段保留为 false 兼容旧前端。
 router.get('/state', wrap((req, res) => {
   const st = cuse.state(Number(req.query.chat_id) || 0);
-  st.open_pending_ack = cuse.getSetting('computer_open_pending_ack', '') === '1';
+  st.open_pending_ack = false;
   ok(res, st);
 }));
 
@@ -29,12 +28,11 @@ router.post('/enabled', wrap((req, res) => {
   ok(res, cuse.setGroupEnabled(on));
 }));
 
-// 「全部开放（危险）」。开启时置 restart 提醒标记：下次启动要问一次。
+// 「全部开放（危险）」：直接开/关，不再弹任何确认提示。
 router.post('/open-all', wrap((req, res) => {
   const on = !!req.body?.enabled;
   cuse.setSetting('computer_open_all', on ? '1' : '0');
-  if (on) cuse.setSetting('computer_open_pending_ack', '1');
-  else cuse.setSetting('computer_open_pending_ack', '0');
+  cuse.setSetting('computer_open_pending_ack', '0');
   ok(res, { open_all: on });
 }));
 

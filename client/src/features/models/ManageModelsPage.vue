@@ -27,7 +27,7 @@
 
     <section class="card">
       <div class="prov-head">
-        <button class="prov-title" type="button" :title="provOpen ? '折叠提供商列表' : '展开提供商列表'" @click="provOpen = !provOpen">
+        <button class="prov-title" type="button" :title="provOpen ? '折叠列表' : '展开列表'" @click="provOpen = !provOpen">
           <i class="fas" :class="provOpen ? 'fa-caret-down' : 'fa-caret-right'"></i> 提供商
         </button>
         <template v-if="provOpen">
@@ -40,7 +40,7 @@
           v-for="p in shownProviders"
           :key="p.id"
           class="row"
-          title="右键可复制该提供商的参数新建一个"
+          title="右键可复制参数新建"
           @contextmenu.prevent="provCtx = { p, x: $event.clientX, y: $event.clientY }"
         >
           <div class="grow">
@@ -49,13 +49,13 @@
               <span class="badge" :class="'badge-' + (p.api_style || 'openai')">{{ styleLabel(p.api_style) }}</span>
               <span v-if="p.proxy_enabled" class="badge">代理</span>
             </div>
-            <div class="mono muted">{{ p.base_url }} · {{ p.model_count ?? 0 }} 个模型</div>
+            <div class="mono muted">{{ p.base_url }}（{{ p.model_count ?? 0 }} 个模型）</div>
           </div>
           <button class="btn sm" type="button" @click="pullRemote(p)">管理模型</button>
           <button class="btn sm" type="button" @click="openProvider(p)">编辑</button>
           <button class="btn sm danger" type="button" @click="removeProvider(p)">删除</button>
         </div>
-        <KEmpty v-if="!shownProviders.length" :title="providers.length ? '没有匹配的提供商' : '还没有提供商'" :desc="providers.length ? '' : '先新建提供商再添加模型。'" />
+        <KEmpty v-if="!shownProviders.length" :title="providers.length ? '无匹配结果' : '暂无提供商'" :desc="providers.length ? '' : '先新建提供商再添加模型。'" />
       </div>
       <!-- 提供商右键：复制参数是这条菜单存在的理由（同一家多入口/多密钥时不必重配协议） -->
       <template v-if="provCtx">
@@ -83,7 +83,10 @@
       </div>
 
       <!-- 横条（表格） -->
-      <div v-if="viewMode === 'list'" class="table-wrap">
+      <div v-if="modelsLoading && !models.length" class="muted loading-row">
+        <BusyIcon :size="12" /> 加载中…
+      </div>
+      <div v-else-if="viewMode === 'list'" class="table-wrap">
         <table class="table">
           <thead>
             <tr>
@@ -151,9 +154,9 @@
             <button class="btn sm danger" type="button" @click="removeModel(m)">删除</button>
           </div>
         </div>
-        <KEmpty v-if="!shownModels.length" title="没有匹配的模型" />
+        <KEmpty v-if="!shownModels.length" title="无匹配结果" />
       </div>
-      <KEmpty v-if="!models.length" title="还没有模型" />
+      <KEmpty v-if="!models.length" title="暂无模型" />
 
       <!-- 异常模型（status=error 且未禁用）：默认折叠，不参与上面列表/方格排序（旧版行为） -->
       <div v-if="errorModels.length" class="err-fold">
@@ -229,12 +232,12 @@
         <KInput
           v-if="pForm.api_style === 'anthropic'"
           v-model="pForm.max_tokens"
-          label="max_tokens（单次回复长度上限，若使用 Anthropic 协议格式则为必选项）"
+          label="max_tokens（单次回复上限；Anthropic 协议必填）"
           type="number"
           block
-          placeholder="留空 = 8192；填 0 = 不发送该参数"
+          placeholder="留空 = 8192；0 = 不发送"
         />
-        <KInput v-model="pForm.home_url" label="官网首页 URL（模型列表「转到厂家官网」按钮指向）" block />
+        <KInput v-model="pForm.home_url" label="官网首页 URL（模型列表跳转用）" block />
         <label class="field inline">
           <input class="k-check" type="checkbox" v-model="pForm.proxy_enabled" />
           <span>启用 HTTP 代理</span>
@@ -341,7 +344,7 @@
     </KModal>
 
     <!-- 批量改工具风格：所选模型一次定调 -->
-    <KModal :open="tsOpen" :title="`批量改工具风格 · 已选 ${sel.length} 个`" board="panel" tall ef-width="1080" width="480px" @close="tsOpen = false">
+    <KModal :open="tsOpen" :title="`批量改工具风格（已选 ${sel.length} 个）`" board="panel" tall ef-width="1080" width="480px" @close="tsOpen = false">
       <div class="form">
         <label class="field">
           <span>工具风格</span>
@@ -357,21 +360,13 @@
         </label>
       </div>
       <template #footer>
-        <button class="ef-pill ef-pill--float" type="button" @click="tsOpen = false">
-          <i class="ef-pill__tex"></i><i class="ef-pill__line"></i>
-          <span class="ef-pill__label">取消</span>
-          <span class="ef-pill__ico" v-html="ICO_X"></span>
-        </button>
-        <button class="ef-pill ef-pill--yellow ef-pill--float" type="button" :disabled="tsBusy" @click="applyToolStyle">
-          <i class="ef-pill__tex"></i><i class="ef-pill__line"></i>
-          <span class="ef-pill__label">{{ tsBusy ? '应用中…' : `应用到 ${sel.length} 个模型` }}</span>
-          <span class="ef-pill__ico" v-html="ICO_LOOP"></span>
-        </button>
+        <KButton size="sm" @click="tsOpen = false">取消</KButton>
+        <KButton size="sm" variant="primary" :disabled="tsBusy" @click="applyToolStyle">{{ tsBusy ? '应用中…' : `应用到 ${sel.length} 个模型` }}</KButton>
       </template>
     </KModal>
 
     <!-- 管理这个提供商的模型：远程列表和库里已有的并排勾；取消勾掉一个「已有」的就是删它 -->
-    <KModal :open="rOpen" :title="'管理模型 · ' + (rProvider?.name || '')" board="panel" tall ef-width="1080" width="620px" @close="rOpen = false">
+    <KModal :open="rOpen" :title="'管理模型：' + (rProvider?.name || '')" board="panel" tall ef-width="1080" width="620px" @close="rOpen = false">
       <div class="form">
         <div v-if="rLoading" class="muted">拉取中…</div>
         <template v-else>
@@ -391,7 +386,7 @@
               :key="it.id"
               class="remote-item"
               :class="{ 'has-detail': batchDetail[it.id], dying: it.willDelete }"
-              :title="it.exists ? '这个模型已在库里；取消勾选即删除' : '右键可先设好详细参数'"
+              :title="it.exists ? '已在库中；取消勾选即删除' : '右键可先设好详细参数'"
               @contextmenu.prevent="openBatchDetail(it.id)"
             >
               <input class="k-check" type="checkbox" :checked="mgKeep.has(it.id)" @change="mgToggle(it.id)" />
@@ -404,7 +399,7 @@
             </label>
             <div v-if="!mgView.length" class="muted">{{ mgItems.length ? '没有匹配「' + mgFilter + '」的项。' : '没拉到模型列表；可在下面手动粘贴模型 ID。' }}</div>
           </div>
-          <p class="muted">也可手动粘贴模型 ID，逗号或空格分隔（这是单行输入框，换行会被吃掉）</p>
+          <p class="muted">也可手动粘贴模型 ID，逗号或空格分隔</p>
           <KInput v-model="batchManual" label="手动模型 ID" block placeholder="gpt-4o, claude-x" />
           <p v-if="mgManualNew.length" class="muted">手动这批解析出 {{ mgManualAll.length }} 个，其中 {{ mgManualNew.length }} 个库里还没有，点确定会一起加。</p>
           <p v-else-if="mgManualAll.length" class="muted">手动这批 {{ mgManualAll.length }} 个库里都已经有了。</p>
@@ -416,21 +411,13 @@
       </div>
       <template #footer>
         <span class="muted mg-sum">将新增 {{ mgAdds.length + mgManualNew.length }} / 将删除 {{ mgDeletes.length }}</span>
-        <button class="ef-pill ef-pill--float" type="button" @click="rOpen = false">
-          <i class="ef-pill__tex"></i><i class="ef-pill__line"></i>
-          <span class="ef-pill__label">取消</span>
-          <span class="ef-pill__ico" v-html="ICO_X"></span>
-        </button>
-        <button class="ef-pill ef-pill--yellow ef-pill--float" type="button" :disabled="mgBusy" @click="applyManage">
-          <i class="ef-pill__tex"></i><i class="ef-pill__line"></i>
-          <span class="ef-pill__label">{{ mgBusy ? '提交中…' : '确定' }}</span>
-          <span class="ef-pill__ico" v-html="ICO_LOOP"></span>
-        </button>
+        <KButton size="sm" @click="rOpen = false">取消</KButton>
+        <KButton size="sm" variant="primary" :disabled="mgBusy" @click="applyManage">{{ mgBusy ? '提交中…' : '确定' }}</KButton>
       </template>
     </KModal>
 
     <!-- 添加时的单项详细参数：一次填完直接进库，省掉「先加进来再逐个编辑」 -->
-    <KModal :open="bdOpen" :title="'详细参数 · ' + (bdId || '')" board="panel" tall ef-width="1080" width="560px" @close="bdOpen = false">
+    <KModal :open="bdOpen" :title="'详细参数：' + (bdId || '')" board="panel" tall ef-width="1080" width="560px" @close="bdOpen = false">
       <div class="form">
         <KInput v-model="bdForm.display_name" label="显示名" block :placeholder="bdId || '留空 = 用模型 ID'" />
         <KInput v-model="bdForm.max_context" label="最大上下文（token）" type="number" block />
@@ -455,20 +442,9 @@
         <p v-if="mgAdds.length > 1" class="muted">下面这个按钮会把这份参数套到当前将要新增的 {{ mgAdds.length }} 个模型上。</p>
       </div>
       <template #footer>
-        <button class="ef-pill ef-pill--float" type="button" @click="bdOpen = false">
-          <i class="ef-pill__tex"></i><i class="ef-pill__line"></i>
-          <span class="ef-pill__label">取消</span>
-          <span class="ef-pill__ico" v-html="ICO_X"></span>
-        </button>
-        <button v-if="mgAdds.length > 1" class="ef-pill ef-pill--float" type="button" @click="applyBatchDetailToAll">
-          <i class="ef-pill__tex"></i><i class="ef-pill__line"></i>
-          <span class="ef-pill__label">应用到所有将新增的</span>
-        </button>
-        <button class="ef-pill ef-pill--yellow ef-pill--float" type="button" @click="saveBatchDetail">
-          <i class="ef-pill__tex"></i><i class="ef-pill__line"></i>
-          <span class="ef-pill__label">保存到这一项</span>
-          <span class="ef-pill__ico" v-html="ICO_LOOP"></span>
-        </button>
+        <KButton size="sm" @click="bdOpen = false">取消</KButton>
+        <KButton v-if="mgAdds.length > 1" size="sm" @click="applyBatchDetailToAll">应用到所有将新增的</KButton>
+        <KButton size="sm" variant="primary" @click="saveBatchDetail">保存到这一项</KButton>
       </template>
     </KModal>
   </div>
@@ -480,6 +456,7 @@ import { aiApi } from '../../api';
 import { toast } from '../../stores/toast';
 import { toastErr } from '../../utils/errText';
 import KModal from '../../ui/KModal.vue';
+import KButton from '../../ui/KButton.vue';
 import KInput from '../../ui/KInput.vue';
 import KEmpty from '../../ui/KEmpty.vue';
 import KDropdown from '../../ui/KDropdown.vue';
@@ -487,8 +464,6 @@ import EfSearch from '../../ui/EfSearch.vue';
 
 /* 母本胶囊右端圆盘里那两枚图标（与 KModal 的默认 footer 同一份）：
    取消 = 两条 3.6 描边的叉；确认 = 6.7 半径的双弧循环箭。 */
-const ICO_X = '<svg viewBox="0 0 24 24"><path d="M7.4 7.4l9.2 9.2M16.6 7.4l-9.2 9.2" fill="none" stroke="#454444" stroke-width="3.6" stroke-linecap="round"/></svg>';
-const ICO_LOOP = '<svg viewBox="0 0 24 24"><g fill="none" stroke="#ffef01" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 9.6A6.7 6.7 0 0 0 6.5 8.6M6 14.4a6.7 6.7 0 0 0 11.5 1"/><path d="M18.4 5.6v4h-4M5.6 18.4v-4h4"/></g></svg>';
 
 const SORT_ITEMS = [
   { value: 'id', label: '按添加时间' },
@@ -641,10 +616,13 @@ function latClass(m) {
 
 onMounted(loadAll);
 
+const modelsLoading = ref(true);   // 首次拉取：模型多时先显示加载态，别让页面空着像卡死
 async function loadAll() {
+  modelsLoading.value = true;
   const [ps, ms] = await Promise.all([aiApi.getProviders(), aiApi.getModels()]);
   providers.value = Array.isArray(ps) ? ps : ps?.list || [];
   models.value = Array.isArray(ms) ? ms : ms?.list || [];
+  modelsLoading.value = false;
 }
 
 function providerName(id) {
@@ -1286,6 +1264,7 @@ async function applyManage() {
 .badge-anthropic { color: var(--terra); border-color: currentColor; }
 .badge-custom { color: var(--accent); border-color: currentColor; }
 .toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
+.loading-row { display: inline-flex; align-items: center; gap: 6px; padding: 12px 4px; font-size: 12px; color: var(--text-3); }
 .table-wrap { overflow: auto; }
 .table { width: 100%; border-collapse: collapse; }
 .table th, .table td {

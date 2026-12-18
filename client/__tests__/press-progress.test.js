@@ -13,6 +13,7 @@ import { createApp, h, nextTick } from 'vue';
 
 let pressHandlers = null;
 let pressBodies = [];
+let finishPress;
 vi.mock('../src/features/chat/chatStream', async (importOriginal) => {
   const actual = await importOriginal();
   return {
@@ -20,7 +21,7 @@ vi.mock('../src/features/chat/chatStream', async (importOriginal) => {
     openPressStream: (body, handlers) => {
       pressBodies.push(body);
       pressHandlers = handlers;
-      return { abort() {}, done: Promise.resolve() };
+      return { abort() {}, done: new Promise(resolve => { finishPress = resolve; }) };
     },
   };
 });
@@ -32,7 +33,7 @@ const { useChatStore } = await import('../src/features/chat/chatStore');
 const { default: ChatMessage } = await import('../src/features/chat/ChatMessage.vue');
 
 const hosts = [];
-afterEach(() => { for (const x of hosts.splice(0)) x.host.remove(); pressHandlers = null; pressBodies = []; });
+afterEach(() => { for (const x of hosts.splice(0)) { x.app.unmount(); x.host.remove(); } pressHandlers = null; pressBodies = []; finishPress = null; });
 
 function mountSteps(steps) {
   const host = document.createElement('div');
@@ -84,7 +85,7 @@ describe('手动压缩：按下就有进度', () => {
     expect(txt).toContain('3.2k/200.0k');
     expect(txt).toContain('窗口来自模型上限');
     expect(txt).not.toContain('80%');
-    expect(host.querySelector('.fa-spin')).toBeTruthy();
+    expect(host.querySelector('.step-head .kh-busy:not(.pause)')).toBeTruthy();
   });
 
   it('服务端推进 done → 同一张卡就地变成「已压缩：归档 N 条」（不是新插一条、也不是不动）', async () => {
@@ -110,9 +111,8 @@ describe('手动压缩：按下就有进度', () => {
     const store = freshStore();
     store.pressChat();
     pressHandlers.onEvent({ t: 'compress', phase: 'done', manual: true, used: 3200, limit: 200000, after: 940, chars: 480, archived: 12 });
-    pressHandlers.onDone();
-    await nextTick();
-    expect(store.state.pressing).toBe(false);
+    finishPress();
+    await vi.waitFor(() => expect(store.state.pressing).toBe(false));
     expect(store.state.contextUsed).toBe(940);
   });
 
@@ -124,9 +124,24 @@ describe('手动压缩：按下就有进度', () => {
     pressHandlers.onEvent({ t: 'compress', phase: 'failed', manual: true, used: 3200, limit: 200000, message: '压缩请求失败 HTTP 500' });
     expect(card.phase).toBe('failed');
     expect(card.message).toContain('HTTP 500');
-    pressHandlers.onDone();
-    await nextTick();
+    finishPress();
+    await vi.waitFor(() => expect(store.state.pressing).toBe(false));
+  });
+
+  it('HTTP 错误没有 onDone 也会解锁，保留错误并允许重试', async () => {
+    const store = freshStore();
+    const press = store.pressChat();
+    pressHandlers.onError(new Error('没有可用模型'));
+    finishPress();
+    await press;
     expect(store.state.pressing).toBe(false);
+    expect(store.state.pressingChatId).toBe(0);
+    expect(store.state.messages.at(-1).steps[0]).toMatchObject({ phase: 'failed', message: '没有可用模型' });
+    const retry = store.pressChat();
+    expect(pressBodies).toHaveLength(2);
+    finishPress();
+    await retry;
+    expect(store.state.messages.at(-1).steps[0]).toMatchObject({ phase: 'failed', message: '压缩连接结束，没收到最终结果' });
   });
 
   it('压缩进行中再点第二次不会插第二张卡（按钮 disabled 之外的兜底）', () => {

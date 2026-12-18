@@ -1,35 +1,38 @@
 <template>
-  <KModal :open="open" title="上下文导入 / 导出" board="panel" tall code="CONTEXT.BOX" ghost="CTX" width="560px" ef-width="1280" @close="$emit('close')">
-    <section class="blk">
-      <h4><i class="fas fa-file-export"></i> 导出会话</h4>
-      <label class="field">
-        <span>格式</span>
-        <KDropdown :items="FORMATS" v-model="fmt" block width="100%" />
+  <KModal :open="open" :title="shareOnly ? '导出脱敏 Markdown' : '会话导入与导出'" board="panel" tall code="CONTEXT.BOX" ghost="CTX" width="560px" ef-width="1280" @close="$emit('close')">
+    <section class="blk" :aria-busy="busy">
+      <h4><i class="fas fa-file-export" aria-hidden="true"></i> {{ shareOnly ? '分享副本' : '导出会话' }}</h4>
+      <label v-if="!shareOnly" class="field">
+        <span>导出格式</span>
+        <KDropdown :items="FORMATS" v-model="fmt" :disabled="busy" block width="100%" />
       </label>
-      <label class="opt">
-        <input v-model="raw" type="checkbox" class="k-check" />
-        <span>导出完整数据</span>
+      <label v-if="!shareOnly" class="opt">
+        <input v-model="raw" type="checkbox" class="k-check" :disabled="busy" @change="confirmRaw = false" />
+        <span>原样导出（不脱敏）</span>
       </label>
       <p class="hint">
-        默认会把本机提供商 API Key 与「设置 → 密钥」里正则命中的内容替换成
-        <code>***REDACTED***</code>——导出文件会离开本机，而工具轨迹里常夹带读到的文件内容。
-        {{ fmt === 'json' ? 'JSON 含思考过程与工具轨迹，导入后可接着聊。' : 'Markdown 便于人读，不能用于导入。' }}
+        {{ shareOnly ? '仅保留会话标题和消息正文，不附带工作目录、推理记录或工具轨迹。' : '会话副本包含已归档消息；JSON 支持重新导入，Markdown 用于阅读。' }}
+        已知凭据与自定义规则的匹配项默认会被替换。分享前请复核正文中的敏感信息。
       </p>
+      <div v-if="!shareOnly && raw" class="privacy-note" role="status">
+        原样导出可能包含密钥、文件内容和本机路径，请勿直接分享。
+        <label class="opt"><input v-model="confirmRaw" type="checkbox" class="k-check" :disabled="busy" /> 确认保留未经脱敏的内容</label>
+      </div>
       <div class="act">
-        <button class="k-btn primary sm" type="button" :disabled="busy" @click="doExport">
-          <i class="fas fa-download"></i> 导出到……
+        <button class="k-btn primary sm" type="button" :disabled="busy || (!shareOnly && raw && !confirmRaw)" @click="doExport">
+          <i class="fas fa-download" aria-hidden="true"></i> {{ exporting ? '正在生成…' : '下载文件' }}
         </button>
-        <span v-if="exportInfo" class="muted">{{ exportInfo }}</span>
+        <span v-if="exportInfo" class="muted" role="status">{{ exportInfo }}</span>
       </div>
     </section>
 
-    <hr class="sep" />
+    <hr v-if="!shareOnly" class="sep" />
 
-    <section class="blk">
+    <section v-if="!shareOnly" class="blk">
       <h4><i class="fas fa-file-import"></i> 导入上下文</h4>
       <div class="act">
-        <button class="k-btn sm" type="button" @click="pickFile">
-          <i class="fas fa-folder-open"></i> 选择Json文件
+        <button class="k-btn sm" type="button" :disabled="busy" @click="pickFile">
+          <i class="fas fa-folder-open" aria-hidden="true"></i> 选择 JSON 文件
         </button>
         <input ref="fileEl" type="file" accept="application/json,.json" class="hide" @change="onFile" />
       </div>
@@ -39,112 +42,101 @@
         <div class="row"><span class="k">消息</span><span class="v">{{ preview.messages }} 条（用户 {{ preview.user }} / AI {{ preview.assistant }}）</span></div>
         <div class="row"><span class="k">工具轨迹</span><span class="v">{{ preview.withSteps }} 条消息带轨迹</span></div>
         <div class="row"><span class="k">原工作目录</span><span class="v ellip" :title="preview.cwd">{{ preview.cwd || '（无）' }}</span></div>
-        <div class="row"><span class="k">来源</span><span class="v">{{ preview.redacted ? '脱敏导出' : '原样导出（含密钥）' }} · {{ preview.size }}</span></div>
+        <div class="row"><span class="k">隐私标记</span><span class="v">{{ preview.redacted ? '标记为已脱敏' : '未标记脱敏' }} · {{ preview.size }}</span></div>
       </div>
       <p v-if="preview && !preview.ok" class="err"><i class="fas fa-triangle-exclamation"></i> {{ preview.error }}</p>
-      <p v-else class="hint">导入只会<b>新建一个会话</b>，不改动当前会话。</p>
+      <p v-else class="hint">导入会新建会话，不覆盖现有记录。新会话采用严格审批，不继承源会话的授权。</p>
       <div class="act">
         <button class="k-btn primary sm" type="button" :disabled="busy || !preview || !preview.ok" @click="doImport">
           <i class="fas fa-upload"></i> 导入为新会话
         </button>
       </div>
     </section>
+    <template #footer>
+      <KButton variant="ghost" size="sm" @click="$emit('close')">关闭</KButton>
+    </template>
   </KModal>
 </template>
 
 <script setup>
-import { ref, watch } from 'vue';
+import { onBeforeUnmount, ref, watch } from 'vue';
 import { aiApi } from '../../api';
 import { toast } from '../../stores/toast';
 import KModal from '../../ui/KModal.vue';
+import KButton from '../../ui/KButton.vue';
 import KDropdown from '../../ui/KDropdown.vue';
+import { downloadContext } from './contextDownload';
 
 const props = defineProps({
   open: { type: Boolean, default: false },
+  shareOnly: Boolean,
   chatId: { type: Number, default: 0 },
 });
 const emit = defineEmits(['close', 'imported']);
 
 const FORMATS = [
-  { value: 'json', label: 'JSON格式(兼容导入)' },
-  { value: 'md', label: 'Markdown格式(可读性强)' },
+  { value: 'json', label: 'JSON（可重新导入）' },
+  { value: 'md', label: 'Markdown（阅读副本）' },
 ];
 const fmt = ref('json');
 const raw = ref(false);
+const confirmRaw = ref(false);
 const busy = ref(false);
+const exporting = ref(false);
 const exportInfo = ref('');
 const preview = ref(null);
 const fileEl = ref(null);
 // 解析出来的原文，导入时整份回传
 let parsed = null;
 
-// 每次重新打开都清空上一次的选择，避免误按「导入」把旧文件灌进新会话
-watch(
-  () => props.open,
-  (v) => {
-    if (!v) return;
-    exportInfo.value = '';
-    preview.value = null;
-    parsed = null;
-  }
-);
-
-function download(text, filename, mime) {
-  const url = URL.createObjectURL(new Blob([text], { type: mime }));
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 2000);
-}
-
-/** Markdown 走服务端同一份上下文，所以能带上归档消息与工具轨迹 */
-function toMarkdown(ctx) {
-  const lines = [`# ${ctx.chat?.title || '会话'}`, ''];
-  lines.push(`- 导出时间：${new Date(ctx.exported_at || Date.now()).toLocaleString()}`);
-  lines.push(`- 工作目录：${ctx.chat?.cwd || '（未设置）'}`);
-  lines.push(`- 模型：${ctx.chat?.model?.model_id || '（未知）'}`);
-  if (ctx.redacted) lines.push('- 本文件已脱敏（密钥替换为 ***REDACTED***）');
-  lines.push('');
-  if (ctx.chat?.summary) lines.push('## 会话摘要', '', ctx.chat.summary, '');
-  for (const m of ctx.messages || []) {
-    lines.push(m.role === 'user' ? '## 你' : `## AI${m.model ? ` · ${m.model}` : ''}`, '');
-    const steps = Array.isArray(m.steps) ? m.steps : [];
-    // 标题里的「N 步」只数真的工具调用；note（限流重试、越界说明等过程提示）在下面照列，但不计步
-    const toolSteps = steps.filter((s) => s.type === 'tool' || s.type === 'result').length;
-    if (steps.length) {
-      lines.push('<details><summary>工具轨迹（' + toolSteps + ' 步）</summary>', '');
-      for (const s of steps) {
-        if (s.type === 'tool') lines.push(`- ▶ \`${s.name}\` ${JSON.stringify(s.args || {}).slice(0, 200)}`);
-        else if (s.type === 'result') lines.push(`- ◀ \`${s.name}\` ${(s.error || s.output || '').toString().split('\n')[0].slice(0, 200)}`);
-        else if (s.type === 'note') lines.push(`- ℹ ${s.message}`);
-      }
-      lines.push('', '</details>', '');
-    }
-    if ((m.reasoning || '').trim()) lines.push('<details><summary>思考过程</summary>', '', m.reasoning, '', '</details>', '');
-    lines.push(m.content || '', '');
-  }
-  return lines.join('\n');
-}
+// 会话、导出模式或弹窗生命周期改变后，旧请求不能触发下载或覆盖预览。
+let generation = 0;
+let fileGeneration = 0;
+watch(() => [props.open, props.chatId, props.shareOnly], () => {
+  generation++;
+  fileGeneration++;
+  fmt.value = 'json';
+  raw.value = false;
+  confirmRaw.value = false;
+  exportInfo.value = '';
+  preview.value = null;
+  parsed = null;
+}, { flush: 'sync' });
+onBeforeUnmount(() => { generation++; fileGeneration++; });
 
 async function doExport() {
-  if (!props.chatId) return toast('还没有会话可导出', 'warn');
+  if (busy.value || !props.open) return;
+  if (!props.chatId) return toast('请先选择会话', 'warn');
+  const shareOnly = props.shareOnly;
+  const unredacted = !shareOnly && raw.value;
+  if (unredacted && !confirmRaw.value) return;
+  const format = shareOnly ? 'md' : fmt.value;
+  const seq = generation;
+  const id = props.chatId;
   busy.value = true;
+  exporting.value = true;
   exportInfo.value = '';
+  confirmRaw.value = false;
   try {
-    const ctx = await aiApi.exportContext(props.chatId, raw.value);
-    const safe = String(ctx.chat?.title || 'context').replace(/[\\/:*?"<>|]/g, '_').slice(0, 60);
-    if (fmt.value === 'md') {
-      download(toMarkdown(ctx), `${safe}.md`, 'text/markdown;charset=utf-8');
-    } else {
-      download(JSON.stringify(ctx, null, 2), `${safe}.context.json`, 'application/json;charset=utf-8');
+    const ctx = await aiApi.exportContext(id, unredacted, shareOnly);
+    if (!props.open || seq !== generation) return;
+    if (!ctx || !Array.isArray(ctx.messages) || (!unredacted && ctx.redacted !== true)) {
+      toast('服务端未返回确认已脱敏的导出数据，未生成文件。', 'error');
+      return;
     }
-    exportInfo.value = `已导出 ${ctx.messages?.length || 0} 条消息${raw.value ? '（原样，含密钥）' : '（已脱敏）'}`;
-    toast('导出完成', 'success');
+    try {
+      downloadContext(ctx, format, { shareOnly });
+    } catch {
+      toast('无法生成下载文件。', 'error');
+      return;
+    }
+    exportInfo.value = '已生成 ' + ctx.messages.length + ' 条消息的' + (unredacted ? '原样' : '脱敏') + '副本';
+    toast('已发起下载', 'success');
   } catch (e) {
-    // 拦截器已弹错误提示
+    // 请求失败由接口统一提示。
   } finally {
     busy.value = false;
+    exporting.value = false;
   }
 }
 
@@ -155,15 +147,20 @@ function pickFile() {
 // 前端先按后端同口径校验一遍，好把问题写在「预览」里而不是等报错
 async function onFile(ev) {
   const f = ev.target?.files?.[0];
-  if (!f) return;
+  if (!f || busy.value || !props.open || props.shareOnly) return;
+  ev.target.value = '';
+  const seq = ++fileGeneration;
   preview.value = null;
   parsed = null;
+  if (f.size > 20 * 1024 * 1024) return toast('文件超过 20 MB 导入上限。', 'warn');
   let text = '';
   try {
     text = await f.text();
   } catch (e) {
-    return toast('文件读取失败', 'error');
+    if (seq === fileGeneration) toast('文件读取失败。', 'error');
+    return;
   }
+  if (seq !== fileGeneration || !props.open) return;
   let obj = null;
   try {
     obj = JSON.parse(text);
@@ -183,27 +180,29 @@ async function onFile(ev) {
         : '',
     title: obj?.chat?.title || '（无标题）',
     messages: msgs.length,
-    user: msgs.filter((m) => m.role === 'user').length,
-    assistant: msgs.filter((m) => m.role === 'assistant').length,
-    withSteps: msgs.filter((m) => Array.isArray(m.steps) && m.steps.length).length,
+    user: msgs.filter((m) => m?.role === 'user').length,
+    assistant: msgs.filter((m) => m?.role === 'assistant').length,
+    withSteps: msgs.filter((m) => Array.isArray(m?.steps) && m.steps.length).length,
     cwd: obj?.chat?.cwd || '',
     redacted: obj?.redacted === true,
     size: bytes > 1048576 ? (bytes / 1048576).toFixed(2) + ' MB' : Math.round(bytes / 1024) + ' KB',
   };
   parsed = obj;
-  ev.target.value = '';
 }
 
 async function doImport() {
-  if (!parsed) return;
+  if (!parsed || !preview.value?.ok || busy.value || !props.open || props.shareOnly) return;
+  const seq = generation;
   busy.value = true;
   try {
     const res = await aiApi.importContext(parsed);
     const data = res?.data || {};
     // 失败详情（模型降级、项目没匹配上）都在 message 里，直接照播
     toast(res?.message || '导入完成', 'success');
-    emit('imported', data);
-    emit('close');
+    if (seq === generation && props.open) {
+      emit('imported', data);
+      emit('close');
+    }
   } catch (e) {
     // 拦截器已经弹过一次错误提示，这里只收尾
   } finally {
@@ -242,11 +241,15 @@ async function doImport() {
   line-height: 1.65;
   color: var(--text-3);
 }
-.hint code {
-  font-size: 11px;
-  padding: 0 3px;
-  border-radius: 4px;
-  background: var(--bg-hover);
+.privacy-note {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-inline-start: 3px solid var(--danger);
+  border-radius: var(--radius-sm);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.5;
 }
 .act {
   display: flex;

@@ -6,7 +6,7 @@
           <strong>{{ apHead.level === 'red' ? '危险操作审批' : '越界访问审批' }}</strong>
           <code>{{ apHead.tool }}</code>
           <span class="ap-timer" :class="{ warn: apLeft <= 30 }">剩余 {{ apLeft }}s</span>
-          <span v-if="approvals.length > 1" class="ap-queue">还有 {{ approvals.length - 1 }} 条待处理</span>
+          <span v-if="approvals.length > 1" class="ap-queue">另有 {{ approvals.length - 1 }} 条待处理</span>
         </div>
         <div class="ap-reason">{{ apHead.reason }}</div>
         <pre v-if="!apHead.preview" class="ap-args">{{ pretty(apHead.args) }}</pre>
@@ -16,14 +16,14 @@
             v-if="apHead.target"
             class="k-btn sm"
             type="button"
-            title="之后同一目标不再询问"
+            title="同一目标不再询问"
             @click="$emit('approve', 'always')"
           >始终允许</button>
           <button
             v-if="apHead.preview"
             class="k-btn sm"
             type="button"
-            title="批准之前先看清它到底要改什么"
+            title="请先确认改动内容"
             @click="apOpen = !apOpen"
           >{{ apOpen ? '收起审阅' : '审阅' }}</button>
           <button class="k-btn sm primary" type="button" @click="$emit('approve', true)">批准</button>
@@ -47,7 +47,7 @@
               class="ap-line"
               :class="row.kind"
             ><span class="ap-ln">{{ row.line || '' }}</span><span class="ap-tx">{{ row.kind === 'add' ? '+ ' : row.kind === 'del' ? '- ' : '  ' }}{{ row.text }}</span></div>
-            <p v-if="apHead.preview.truncated" class="ap-warn">改动很长，这里只截了前 600 行；批准确认后仍会全部执行。</p>
+            <p v-if="apHead.preview.truncated" class="ap-warn">仅预览前 600 行，批准后全部执行。</p>
             <details class="ap-raw">
               <summary>看原始参数</summary>
               <pre class="ap-args">{{ pretty(apHead.args) }}</pre>
@@ -72,11 +72,14 @@
       </div>
     </Transition>
 
-    <div v-if="queueLength" class="queue-strip">
-      <i class="fas fa-layer-group"></i>
-      队列中还有 {{ queueLength }} 条，回答结束会自动发送
-      <button class="link-btn" type="button" @click="$emit('clear-queue')">清空队列</button>
-    </div>
+    <MessageQueue
+      :items="queueItems"
+      @clear="$emit('clear-queue')"
+      @remove="$emit('queue-remove', $event)"
+      @move="$emit('queue-move', $event)"
+      @update="$emit('queue-update', $event)"
+      @interject="$emit('queue-interject', $event)"
+    />
 
     <Transition name="pop">
       <div v-if="question" class="ask">
@@ -98,7 +101,7 @@
         <input
           v-model="askText"
           class="ask-input"
-          placeholder="自定义回答…"
+          placeholder="输入回答"
           @keydown="imeEnterAsk"
         />
         <div class="ask-actions">
@@ -112,21 +115,15 @@
          顺带显示当前模型的「提供商 / 模型真实 ID」—— 与下拉里那个展示名区分开，
          出问题时一眼能看出到底在调哪个上游、请求体里发的到底是哪个 model_id。 -->
     <div class="meta-bar" :class="{ info: ef }">
-      <span class="mb-item mb-model" :title="`展示名：${modelName || '—'}（下拉里显示的就是它）`">
-        <i class="fas fa-plug"></i> {{ modelTag }}
-      </span>
-      <span class="mb-dot">·</span>
-      <span class="mb-item" :title="txt('chat.meta.ttft')">首字 {{ firstTokenText }}</span>
-      <span class="mb-dot">·</span>
-      <span class="mb-item" :title="txt('chat.meta.speed')">{{ tokPerSecText }} tok/s</span>
-      <span class="mb-dot">·</span>
-      <span class="mb-item" title="已用 / 窗口上限（口径：下一发真正发出去的那一包 = 摘要 + 未归档消息 + system/工具 schema）">{{ ctxMetaText }}</span>
+      <span class="mb-item mb-model">{{ modelTag }}</span>
+      <span class="mb-item mb-ttft" :title="txt('chat.meta.ttft.note')">TTFT:{{ firstTokenText }}</span>
+      <span class="mb-item mb-speed" :title="txt('chat.meta.speed.note')">{{ tokPerSecText }} tok/s</span>
     </div>
 
     <!-- 终末地：这一层只当「五段外框」（.ef-chat-frame：1.5px 框线 + 顶边缺口 + 三色条），
          卡片本身交给里面的 .comp（母本 ai/WINDOW/整体 · hk设计.html 第 129–131 行）；
          其余六套主题仍是 .ui-chat-input 那一层卡片。 -->
-    <div class="box" :class="ef ? 'ef-chat-frame' : 'ui-chat-input'">
+    <div ref="inputBox" class="box" :class="ef ? 'ef-chat-frame' : 'ui-chat-input'" :style="popupStyle">
       <!-- 五段外框的三色条：三条 64×2（品红/青/黄，两条带切角、各带同色辉光）。
            值与画法出处 = 样式库 design/endfield/tokens.css §⑪ 第 618–634 / 653–701 行，
            由 D:/tmp/ef_port.js 按行号切进 endfield-masters.css（.ef-chat-frame / .ef-tri-bars）。
@@ -137,13 +134,13 @@
       <div
         class="c-grip"
         :class="{ on: taDragging }"
-        title="按住上下拖动可调输入框高度（双击回默认）"
+        title="拖动调整高度（双击恢复）"
         @mousedown.prevent="startTaGrip"
         @dblclick="resetTaHeight"
       ></div>
       <!-- / 命令提示 -->
       <Transition name="pop">
-        <div v-if="cmdVisible" ref="cmdPopEl" class="cmd-pop" role="listbox">
+        <div v-if="cmdVisible" ref="cmdPopEl" class="cmd-pop slash-pop" role="listbox" aria-label="命令">
           <div
             v-for="(c, i) in cmdMatches"
             :key="c.name"
@@ -162,7 +159,7 @@
 
       <!-- @文件提及：逐层下钻列当前会话所在目录（本地列 fs，远程列 SFTP） -->
       <Transition name="pop">
-        <div v-if="menVisible" ref="menPopEl" class="cmd-pop men-pop" role="listbox">
+        <div v-if="menVisible" ref="menPopEl" class="cmd-pop men-pop" role="listbox" aria-label="引用">
           <div class="men-dir">
             <i class="fas" :class="menRemote ? 'fa-server' : 'fa-hard-drive'"></i>
             <code :title="menShown">{{ menShown || '…' }}</code>
@@ -178,13 +175,13 @@
             @mousedown.prevent="pickMention(it)"
             @mouseenter="menIdx = i"
           >
-            <i class="fas men-ico" :class="it.skill ? 'fa-wand-magic-sparkles' : (it.dir ? 'fa-folder' : 'fa-file-lines')"></i>
-            <code class="cmd-name">{{ it.name }}{{ it.dir ? '/' : '' }}</code>
-            <span v-if="it.skill" class="men-tag">skill</span>
+            <i class="fas men-ico" :class="it.skill ? 'fa-book' : it.tool ? 'fa-wrench' : it.dir ? 'fa-folder' : 'fa-file-lines'" aria-hidden="true"></i>
+            <code class="cmd-name" :title="it.name">{{ it.name }}{{ it.dir ? '/' : '' }}</code>
+            <span v-if="it.skill || it.tool" class="men-tag">{{ it.tool ? '工具' : '技能' }}</span>
           </div>
           <div v-if="menLoading && !menItems.length" class="men-empty">读取目录中…</div>
           <div v-else-if="menErr" class="men-empty men-bad">{{ menErr }}</div>
-          <div v-else-if="!menItems.length" class="men-empty">该层无匹配项（回上级用 @../）</div>
+          <div v-else-if="!menItems.length" class="men-empty">未找到匹配项</div>
         </div>
       </Transition>
 
@@ -195,15 +192,28 @@
       <div v-if="attachments?.length" class="attach-row" :class="{ chips: ef }">
         <div v-for="(a, i) in attachments" :key="a.token || i" class="attach" :class="{ chip: ef }">
           <img
-            v-if="a.isImage"
+            v-if="a.isImage && !a.broken"
             :src="a.url"
             :alt="a.name"
             class="attach-img"
             title="双击放大查看"
             @dblclick="iv.openViewer({ url: a.url, title: a.name })"
+            @error="a.broken = true"
           />
+          <!-- 图片 token 有 30 分钟 TTL：过期/服务重启后缩略图会 404，
+               明确告诉用户「这张没了」比让浏览器显示一个裂图更清楚 -->
+          <span v-else-if="a.isImage" class="attach-file bad" title="图片已失效">
+            <i class="fas fa-triangle-exclamation"></i> 图片已失效
+          </span>
+          <span
+            v-else-if="a.kind === 'paste'"
+            class="attach-doc"
+            role="img"
+            :title="`${a.name} · ${String(a.text || '').length} 字`"
+            :aria-label="`${a.name}，${String(a.text || '').length} 字`"
+          ><DocFileIcon :size="40" /></span>
           <span v-else class="attach-file"><i class="fas fa-file"></i> {{ a.name }}</span>
-          <button class="attach-x" type="button" @click="$emit('remove-attach', i)">×</button>
+          <button class="attach-x" type="button" :aria-label="`移除 ${a.name || '附件'}`" @click="$emit('remove-attach', i)">×</button>
         </div>
       </div>
       <textarea
@@ -213,6 +223,7 @@
         rows="3"
         :style="{ minHeight: taMin }"
         :placeholder="placeholder"
+        :title="'用 / 执行指令，用 @ 引用文件、技能或工具'"
         @keydown="onKeydown"
         @input="onEdit"
         @click="syncMention"
@@ -232,7 +243,7 @@
           width="160px"
           :disabled="busy"
           :title="approvalMode === 'fullsend'
-            ? '审批：FULL-SEND —— 任何操作一律自动放行（含全屏截取），黑名单/系统关键位置/项目根边界全部越过；只保留 KHarness 自己数据目录的隐身墙'
+            ? approvalHelp.fullsend
             : `审批：${approvalShort}（${approvalExplicit ? '本会话覆盖' : '跟随全局'}）`"
           @change="(v) => $emit('set-approval', v)"
         >
@@ -254,7 +265,7 @@
         >
           <!-- 这一颗即使收窄也留着强度档位（去掉「思考 ·」前缀），用户要看的就是当前档 -->
           <template #trigger>
-            <i class="fas fa-brain"></i>
+            <ThinkIcon :size="13" />
             <span>{{ tight ? thinkingShort : thinkingLabel }}</span>
           </template>
         </KDropdown>
@@ -278,42 +289,57 @@
         <!-- 用量环：终末地用母本那颗（.ring = conic-gradient 圆盘 + 内缩 3px 的同色心 + 8.5px 百分数），
              其余六套仍是我们自己那对 SVG circle。 -->
         <span v-if="ef" class="sp" aria-hidden="true"></span>
-        <div
+        <button
           v-if="ef"
-          class="ring"
+          class="ring ring-btn"
+          type="button"
           :style="{ '--p': ctxPct }"
-          :title="ctxMetaText"
-          aria-label="上下文用量"
-        ><span>{{ ctxRingText }}</span></div>
-        <div v-else class="ctx-ring" :title="ctxMetaText" aria-label="上下文用量">
+          :title="ctxMetaText + '｜点开看各项占比'"
+          aria-label="上下文用量（点开看明细）"
+          @click="ctxOpen = true"
+        ><span>{{ ctxRingText }}</span></button>
+        <button v-else class="ctx-ring ring-btn" type="button" :title="ctxMetaText + '｜点开看各项占比'" aria-label="上下文用量（点开看明细）" @click="ctxOpen = true">
           <svg viewBox="0 0 36 36" class="ring">
             <circle class="ring-bg" cx="18" cy="18" r="15" />
             <circle class="ring-fg" cx="18" cy="18" r="15" :style="ringStyle" />
           </svg>
           <span class="ring-num">{{ ctxRingText }}</span>
-        </div>
+        </button>
 
-        <KDropdown
-          :items="modelItems"
-          :model-value="currentModelId"
-          :label="modelName || '模型'"
-          width="260px"
-          :searchable="true"
-          search-placeholder="搜索模型 / 提供商…"
-          :disabled="busy"
-          :title="modelName || '模型'"
-          @change="(v) => $emit('select-model', v)"
-        >
-          <template #trigger>
-            <i v-if="busy" class="fas fa-circle-notch spin"></i>
-            <span class="bar-txt">{{ modelName || '模型' }}</span>
-          </template>
-        </KDropdown>
+        <!-- 模型：左半是原来的胶囊（就地换模型），右半是三点 —— 点开完整的选择窗口，
+             和 /model 弹出的那一扇同一个（选择器在长清单里比就地下拉开合更清楚）。 -->
+        <span class="model-seg">
+          <KDropdown
+            :items="modelItems"
+            :model-value="currentModelId"
+            :label="modelName || '模型'"
+            width="260px"
+            :searchable="true"
+            search-placeholder="搜索模型"
+            :disabled="busy"
+            :title="modelName || '模型'"
+            @change="(v) => $emit('select-model', v)"
+          >
+            <template #trigger>
+              <BusyIcon v-if="busy" :size="12" />
+              <span class="bar-txt">{{ modelName || '模型' }}</span>
+            </template>
+          </KDropdown>
+          <button
+            class="model-more"
+            type="button"
+            title="全部模型"
+            :disabled="busy"
+            @click="$emit('open-models')"
+          >
+            <i class="fas fa-ellipsis" aria-hidden="true"></i>
+          </button>
+        </span>
 
         <button
           type="button"
           :class="ef ? 'rnd' : ['send', 'ui-chat-input__btn', { 'ui-chat-input__btn--stop': busy }]"
-          :disabled="!busy && !draft.trim()"
+          :disabled="!busy && !draft.trim() && !attachments?.length"
           :title="busy ? '停止' : '发送'"
           @click="busy ? $emit('stop') : submit()"
         >
@@ -322,12 +348,30 @@
       </div>
       </div><!-- /.comp-wrap（终末地下即母本的 .comp 白卡；六套原主题无样式） -->
     </div>
+
+    <!-- 上下文用量环点开的明细：各来源占多少、各占百分之几 -->
+    <ContextUsageModal
+      :open="ctxOpen"
+      :chat-id="chatId"
+      :fallback-total="contextUsed"
+      :fallback-limit="contextLimit"
+      @close="ctxOpen = false"
+    />
   </div>
 </template>
 
 <script setup>
+import { APPROVAL_MODES, approvalLabels, approvalHelp } from '../../utils/approval-modes';
+import { shouldAttachPaste } from '../../utils/paste-documents';
+import { mentionAt, insertMention } from '../../utils/mentions';
+import { composerPopupHeight, revealPopupItem } from '../../utils/composer-popup';
 import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from 'vue';
 import KDropdown from '../../ui/KDropdown.vue';
+import ContextUsageModal from './ContextUsageModal.vue';
+import MessageQueue from './MessageQueue.vue';
+import DocFileIcon from '../../ui/DocFileIcon.vue';
+import BusyIcon from '../../ui/BusyIcon.vue';
+import ThinkIcon from '../../ui/ThinkIcon.vue';
 import { useBarOverflow, rowNeed } from '../../ui/useBarOverflow.js';
 import { aiApi } from '../../api';
 import { uiPrefs } from '../../stores/prefs';
@@ -361,10 +405,12 @@ const props = defineProps({
   approvalExplicit: { type: Boolean, default: false },
   /** 可用技能列表（{name,title,description}）：@ 补全框里和文件一起列，选中即「本轮临时加载」 */
   skills: { type: Array, default: () => [] },
+  planMode: { type: Boolean, default: false },
   /** 当前会话挂起的审批队列（队首即待处理） */
   approvals: { type: Array, default: () => [] },
   question: { type: Object, default: null },
   queueLength: { type: Number, default: 0 },
+  queueItems: { type: Array, default: () => [] },
   contextUsed: { type: Number, default: 0 },
   // 下一发真正要发的那一包（不含本轮工具结果）。显示的是峰值保持口径，
   // 两者差得明显时要把真实值一并说出来 —— 否则看起来就像「百分比自己掉了」。
@@ -378,12 +424,15 @@ const props = defineProps({
   tokPerSec: { type: Number, default: 0 },
   placeholder: {
     type: String,
-    default: '输入文本、上传文件描述任务，输入 / 使用指令，@引用文件',
+    // 输入框里给一行最必要的提示：空着输入框什么都看不出来，/ 与 @ 这两个入口尤其难被发现。
+    // 更细的说明（可拖入图片或文件、会附哪些附件）仍挂在 title 上。
+    default: '输入内容，/ 指令，@ 引用文件',
   },
 });
 
 const emit = defineEmits([
   'update:modelValue',
+  'open-models',
   'send',
   'stop',
   'cycle-model',
@@ -398,7 +447,12 @@ const emit = defineEmits([
   'git-action',
   'files',
   'remove-attach',
+  'paste-document',
   'clear-queue',
+  'queue-remove',
+  'queue-move',
+  'queue-update',
+  'queue-interject',
 ]);
 
 /** 终末地主题下这一整块换成母本 ai/WINDOW/「整体 · hk设计」的 .dock 皮（其余六套主题不动）。 */
@@ -444,8 +498,16 @@ function onPaste(e) {
   if (files.length) {
     e.preventDefault();
     emit('files', files);
+    return;
+  }
+  const text = e.clipboardData?.getData('text/plain');
+  if (pasteDocumentEnabled() && shouldAttachPaste(text)) {
+    e.preventDefault();
+    emit('paste-document', text);
   }
 }
+
+function pasteDocumentEnabled() { return uiPrefs.state.pasteAsDocument; }
 
 /**
  * Git 菜单。以前只有「12 条本地分支 + 提交/推送/提交并推送」，两处真的没法用：
@@ -489,12 +551,7 @@ const gitItems = computed(() => {
 });
 
 const approvalItems = computed(() => [
-  { value: 'default', label: '默认审批' },
-  { value: 'strict', label: '严格审批' },
-  { value: 'exempt', label: '免除审批' },
-  // FULL-SEND 默认不进这个菜单：先在 设置 → 实验室功能 打开总闸才出现这一档（服务端同时把关，
-  // 关闸时存量会话会被降回 default）。选中它会弹一次确认，见 chatStore.setApprovalMode。
-  ...(uiPrefs.state.fullSend ? [{ value: 'fullsend', label: 'FULL-SEND', danger: true }] : []),
+  ...APPROVAL_MODES.map(value => ({ value, label: approvalLabels[value], danger: value === 'fullsend' })),
   // 只有这条会话真被覆盖过才给出口，否则菜单里多一项没意义的「跟随全局」
   ...(props.approvalExplicit ? [{ value: 'follow', label: '跟随全局' }] : []),
 ]);
@@ -554,6 +611,8 @@ onUnmounted(() => clearInterval(ticker));
  * 而真实情况是「压根没设窗口，占用多少完全不知道」）。窗口来自
  * 「会话设定 → 模型上限 → 全局默认 → 上游实测天花板」，由服务端解析后随 usage 帧下来。
  */
+/** 上下文用量环点开后的明细弹窗（用户要的：点一下看各项占比） */
+const ctxOpen = ref(false);
 const hasCtxWindow = computed(() => Number(props.contextLimit) > 0);
 const ctxPct = computed(() => {
   if (!hasCtxWindow.value) return 0;
@@ -577,25 +636,20 @@ const ctxMetaText = computed(() => {
   return tightened ? `${head}｜已按上游实测上限封顶（设定 ${conf.toLocaleString('en-US')}）` : head;
 });
 
-/* ---- 输入框上方那条信息横条（速率与上下文有数就显示；首字没出过字显示「—」，不写 0.0s）---- */
-const tokPerSecText = computed(() => (Number(props.tokPerSec) || 0).toFixed(1));
-/**
- * 首字：<1s 显示毫秒。
- * 一律除以 1000 再 toFixed(1) 会把 0.4 秒读成「0.0s」—— 那是坏读数不是快首字（他点过）。
- * 一个数都没有（这轮还没出字 / 接不回锚点）就显示「—」，不写 0.0s。
- */
+/* ---- 输入框上方只留「提供商 / 模型」与 TTFT（秒）；还没出过首字时显示「—」---- */
 const firstTokenText = computed(() => {
   const ms = Number(props.firstTokenMs) || 0;
   if (!ms) return '—';
-  return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`;
+  return `${(Math.max(1, ms) / 1000).toFixed(1)} s`;
 });
+const tokPerSecText = computed(() => (Number(props.tokPerSec) || 0).toFixed(1));
 const ctxUsedText = computed(() => Math.round(Number(props.contextUsed) || 0).toLocaleString('en-US'));
 const ctxLimitText = computed(() => Math.round(Number(props.contextLimit) || 0).toLocaleString('en-US'));
 /** 「提供商 / 模型真实 ID」：下拉里那个是展示名，这里给的是发请求时真正用的 model_id */
 const modelTag = computed(() => {
   const m = (props.models || []).find((x) => x.id === props.currentModelId);
   if (!m) return props.modelName ? `${props.modelName}（未匹配到模型行）` : '未选模型';
-  return `${m.provider_name || '未分组'} / ${m.model_id}`;
+  return `${m.provider_name || '未分组'}/${m.model_id}`;
 });
 
 const ringStyle = computed(() => {
@@ -606,24 +660,23 @@ const ringStyle = computed(() => {
 
 const SLASH_COMMANDS = [
   { name: 'model', desc: '切换模型  /model <ID|名称>' },
-  { name: 'pool', desc: '打开模型池' },
   { name: 'mode', desc: 'plan|auto|agent|readonly|strict|default|exempt' },
   { name: 'dir', desc: '切换工作目录  /dir <路径>' },
   { name: 'insert', desc: '插话提示词  /insert <内容> 或 --clear' },
+  { name: 'prompt-bypass', desc: '忽略系统提示词发送  /prompt-bypass <内容>' },
+  { name: 'pb', desc: '同 /prompt-bypass  /pb <内容>' },
   { name: 'skills-load', desc: '勾选技能常驻本会话' },
-  { name: 'supervise', desc: '监工网页自测（读 kh.checks.md）' },
   { name: 'press', desc: '压缩上下文' },
   { name: 'context', desc: '设定会话上下文长度  /context <token>' },
   { name: 'exit', desc: '退出 Agent 模式' },
   { name: 'help', desc: '显示命令帮助' },
 ];
 
-/* /supervise、/pool 受实验室开关控制（监工与多模型池都已半废弃、默认关）：关着就不进补全列表。
-   硬打进来由 chatStore 挡回并指路，不留「列表里看不到、敲进去撞后端 403」这种两不着陆。 */
-const SLASH_HIDDEN = { supervise: () => uiPrefs.state.supervisorOn, pool: () => uiPrefs.state.poolOn };
-const COMMANDS = computed(() => SLASH_COMMANDS.filter((c) => !SLASH_HIDDEN[c.name] || SLASH_HIDDEN[c.name]()));
+const COMMANDS = computed(() => SLASH_COMMANDS);
 
 const ta = ref(null);
+const inputBox = ref(null);
+const popupStyle = ref(null);
 const cmdIdx = ref(0);
 const cmdDismissed = ref(false);
 
@@ -702,7 +755,7 @@ function resetTaHeight() {
 watch(() => uiPrefs.state.composerHeight, () => nextTick(sizeTa));
 
 const approvalShort = computed(
-  () => ({ strict: '严格', default: '审批', exempt: '免除', fullsend: 'FULL-SEND' }[props.approvalMode] || '审批')
+  () => approvalLabels[props.approvalMode] || '审批'
 );
 
 const cmdMatches = computed(() => {
@@ -765,128 +818,133 @@ const menPopEl = ref(null);
 function keepActiveVisible(pop) {
   nextTick(() => {
     const on = pop.value && pop.value.querySelector('.cmd-item.on');
-    if (on) on.scrollIntoView({ block: 'nearest' });
+    if (on) revealPopupItem(pop.value, on);
   });
 }
 watch(cmdIdx, () => keepActiveVisible(cmdPopEl));
 watch(menIdx, () => keepActiveVisible(menPopEl));
 
 function clearMentionCache() {
+  ++mentionRequest;
   dirCache.clear();
   menOpen.value = false;
   menCtx.value = null;
 }
 
-/** 光标前是不是一个 @token：@ 必须在行首或空白后，token 到下一个空白为止 */
-function tokenAt(text, caret) {
-  const before = text.slice(0, caret);
-  const m = /(?:^|[\s(（[「])@([^\s@]*)$/.exec(before);
-  if (!m) return null;
-  const tok = m[1];
-  return { start: caret - tok.length - 1, end: caret, tok };
-}
+const toolCache = new Map();
+let mentionRequest = 0;
 
-function splitTok(tok) {
-  const i = Math.max(tok.lastIndexOf('/'), tok.lastIndexOf('\\'));
-  return { dir: tok.slice(0, i + 1), q: tok.slice(i + 1) };
-}
-
-/**
- * @ 后面还没打斜杠时把技能也列进来（技能名都是单段，和 @src/a.ts 这种路径天然不冲突）。
- * 技能排在文件前面、条目带 skill 标记 —— 同名冲突时的口径是「技能优先」，
- * 要引用同名文件就写带路径的那种写法（服务端 skillMentionsIn 认的也是「整段正好等于技能名」）。
- */
-function mergeSkills(files, dir, q) {
-  if (dir) return files;
-  const qq = String(q || '').toLowerCase();
-  const sk = (props.skills || [])
-    .map((s) => String(s?.name || s?.title || '').trim())
-    .filter((n) => n && n.toLowerCase().includes(qq))
-    .slice(0, 12)
-    .map((n) => ({ name: n, dir: false, skill: true }));
-  return [...sk, ...files];
+function namesMatching(items, q) {
+  const word = q.toLowerCase();
+  return items.filter(it => it.name.toLowerCase().includes(word))
+    .sort((a, b) => Number(b.name.toLowerCase() === word) - Number(a.name.toLowerCase() === word)
+      || Number(b.name.toLowerCase().startsWith(word)) - Number(a.name.toLowerCase().startsWith(word)));
 }
 
 async function syncMention() {
+  const request = ++mentionRequest;
   const el = ta.value;
-  if (!el) return;
-  const t = tokenAt(el.value || '', el.selectionStart ?? (el.value || '').length);
-  if (!t) {
-    menOpen.value = false;
-    menCtx.value = null;
-    return;
-  }
-  const { dir, q } = splitTok(t.tok);
-  menCtx.value = { start: t.start, end: t.end, dir, q };
-  menOpen.value = true;
+  const t = el && mentionAt(el.value, el.selectionStart, el.selectionEnd);
+  menCtx.value = t;
+  menOpen.value = !!t;
+  menLoading.value = false;
+  if (!t) return;
+  const { dir, q, tool } = t;
+  const key = JSON.stringify([props.chatId, props.cwd, dir]);
+  const shown = tool ? '工具' : dir || props.cwd || '.';
   menIdx.value = 0;
   menErr.value = '';
-  const key = `${props.chatId || 0}|${dir}`;
-  const shown = dir || props.cwd || '.';
   menShown.value = shown;
-  const hit = dirCache.get(key);
-  if (hit) {
-    menItems.value = mergeSkills(q ? hit.filter((it) => it.name.toLowerCase().includes(q.toLowerCase())) : hit, dir, q);
-    return;
-  }
+  menRemote.value = false;
+  const skills = dir || tool || t.quoted ? [] : (props.skills || [])
+    .map(s => ({ name: String(s?.name || s?.title || '').trim(), skill: true })).filter(x => x.name);
+  menItems.value = namesMatching(skills, q).slice(0, 12);
+  const publish = (items, extra = []) => {
+    if (request !== mentionRequest) return;
+    menItems.value = [...namesMatching(skills, q).slice(0, 12), ...namesMatching(extra, q).slice(0, 12), ...namesMatching(items, q)];
+  };
+  const ordinary = dirCache.get(key);
+  const plan = !!props.planMode;
+  const tools = async () => {
+    if (dir || t.quoted || typeof aiApi.mentionTools !== 'function') return [];
+    const cached = toolCache.get(plan);
+    if (cached && Date.now() - cached.at < 30000) return cached.items;
+    try {
+      const names = await aiApi.mentionTools(plan);
+      const items = Array.isArray(names) ? names.map(name => ({ name, tool: true })) : [];
+      toolCache.set(plan, { at: Date.now(), items });
+      return items;
+    } catch { return []; }
+  };
+  const files = async () => {
+    if (tool) return [];
+    try {
+      const r = ordinary || await aiApi.fsLs({ path: dir, chat_id: props.chatId || undefined, cwd: props.cwd || undefined, limit: 200 });
+      if (!ordinary && request === mentionRequest) dirCache.set(key, r);
+      if (request === mentionRequest) {
+        menRemote.value = !!r?.remote;
+        menShown.value = r?.path || shown;
+      }
+      return (r?.items || []).map(it => ({ name: it.name, dir: !!it.dir }));
+    } catch (e) {
+      if (request === mentionRequest && e?.response?.status === 403) menErr.value = String(e.response.data?.message || '无权访问该目录');
+      return [];
+    }
+  };
   menLoading.value = true;
-  try {
-    const r = await aiApi.fsLs({ path: dir, chat_id: props.chatId || undefined, cwd: props.cwd || undefined, limit: 200 });
-    const items = (r?.items || []).map((it) => ({ name: it.name, dir: !!it.dir }));
-    dirCache.set(key, items);
-    menRemote.value = !!r?.remote;
-    menShown.value = r?.path || shown;
-    const now = menCtx.value;
-    // 请求回来时用户可能已经改了 token：只对还在打同一个目录的结果落地
-    if (!now || `${props.chatId || 0}|${now.dir}` !== key) return;
-    const qq = now.q.toLowerCase();
-    menItems.value = mergeSkills(qq ? items.filter((it) => it.name.toLowerCase().includes(qq)) : items, now.dir, now.q);
-  } catch (e) {
-    // 越界（403）不能只回一句「该层无匹配项」—— 用户会以为自己打错了名字
-    const msg = String(e?.response?.data?.message || e?.message || '');
-    menErr.value = e?.response?.status === 403 || /只能浏览/.test(msg) ? msg : '';
-    dirCache.set(key, []);
-    menItems.value = [];
-  } finally {
-    menLoading.value = false;
-  }
+  const result = await Promise.all([files(), tools()]);
+  publish(...result);
+  if (request === mentionRequest) menLoading.value = false;
 }
 
 function pickMention(it) {
   const el = ta.value;
-  const ctx = menCtx.value;
-  if (!el || !ctx) return;
-  // 技能是一条完整名字，选完就收起（不做「下钻」）；服务端按 @名字 整段匹配加载它
-  if (it.skill) {
-    const text = el.value || '';
-    draft.value = text.slice(0, ctx.start) + '@' + it.name + ' ' + text.slice(ctx.end);
-    const caret = ctx.start + 1 + it.name.length + 1;
-    nextTick(() => {
-      el.focus();
-      try { el.setSelectionRange(caret, caret); } catch (e) { /* 不支持就算了 */ }
-      menOpen.value = false;
-    });
-    return;
-  }
-  const name = it.name + (it.dir ? '/' : ' ');
-  const text = el.value || '';
-  const next = text.slice(0, ctx.start) + '@' + ctx.dir + name + text.slice(ctx.end);
-  draft.value = next;
-  const caret = ctx.start + 1 + ctx.dir.length + name.length;
-  if (it.dir) dirCache.delete(`${props.chatId || 0}|${ctx.dir + it.name}/`);
+  const ctx = el && mentionAt(el.value, el.selectionStart, el.selectionEnd);
+  if (!it || !ctx || ctx.start !== menCtx.value?.start || ctx.dir !== menCtx.value?.dir || ctx.q !== menCtx.value?.q || ctx.tool !== menCtx.value?.tool) return;
+  const next = insertMention(el.value, ctx, it);
+  ++mentionRequest;
+  menOpen.value = false;
+  menCtx.value = null;
+  draft.value = next.text;
   nextTick(() => {
     el.focus();
-    try { el.setSelectionRange(caret, caret); } catch (e) { /* 不支持就算了 */ }
+    el.setSelectionRange(next.caret, next.caret);
     if (it.dir) syncMention();
-    else menOpen.value = false;   // 选完文件就收起；要继续 @ 再打一个 @ 会重新弹
   });
 }
 
 const menVisible = computed(() => menOpen.value);
 
+watch(() => [cmdVisible.value, menVisible.value, ef.value], ([command, mention, endfield], _previous, onCleanup) => {
+  const box = inputBox.value;
+  if ((!command && !mention) || !box || endfield) return;
+  // In a short window (or after dragging the input taller) keep the menu below the title bar.
+  const header = box.closest('.chat-page')?.querySelector('.titlebar');
+  const sync = () => {
+    const top = box.getBoundingClientRect().top;
+    if (top <= 0) return;
+    popupStyle.value = { '--composer-popup-height': `${composerPopupHeight(top, header?.getBoundingClientRect().bottom)}px` };
+  };
+  sync();
+  window.addEventListener('resize', sync);
+  let observer;
+  if (typeof ResizeObserver !== 'undefined') {
+    observer = new ResizeObserver(sync);
+    observer.observe(box);
+    if (box.parentElement) observer.observe(box.parentElement);
+    if (header) observer.observe(header);
+  }
+  onCleanup(() => {
+    observer?.disconnect();
+    window.removeEventListener('resize', sync);
+    popupStyle.value = null;
+  });
+}, { flush: 'post' });
+
 /** 打字时防抖刷新候选（一次列目录就够，前缀过滤在本地做） */
 function onEdit() {
   if (menTimer) clearTimeout(menTimer);
+  ++mentionRequest;
   menTimer = setTimeout(syncMention, 90);
 }
 
@@ -979,7 +1037,7 @@ function pretty(obj) {
 
 function submit() {
   // 生成中同样接受：store 会把这条放进队列，答完自动发送
-  if (!draft.value.trim()) return;
+  if (!draft.value.trim() && !props.attachments?.length) return;
   emit('send');
 }
 
@@ -992,21 +1050,6 @@ defineExpose({ focus });
 
 <style scoped>
 .composer { padding: 10px 22px 20px; }
-/* 队列横幅：回答中追加的消息会排队，这里让它可见可清 */
-.queue-strip {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin: 0 0 8px;
-  padding: 6px 10px;
-  font-size: 12px;
-  color: var(--text-2);
-  background: var(--bg-panel);
-  border: 1px solid var(--border-soft);
-  border-radius: var(--radius-sm);
-}
-.queue-strip i { color: var(--text-3); }
-.queue-strip .link-btn { margin-left: auto; }
 .ap-queue {
   margin-left: auto;
   font-size: 11px;
@@ -1059,8 +1102,9 @@ defineExpose({ focus });
   bottom: calc(100% + 8px);
   width: 100%;
   z-index: 20;
-  max-height: 280px;
+  max-height: var(--composer-popup-height, 280px);
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .cmd-item {
   gap: 12px;
@@ -1112,7 +1156,7 @@ defineExpose({ focus });
   color: var(--text-3);
 }
 .men-ico { width: 14px; text-align: center; color: var(--text-3); }
-.men-item .cmd-name { flex: 1; min-width: 0; }
+.men-item .cmd-name { flex: 1; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 .men-empty { padding: 9px 12px; font-size: 11px; color: var(--text-3); }
 /* 越界被拒：要说人话并且是警告色，不能混在「该层无匹配项」的灰字里 */
 .men-bad { color: var(--warn); }
@@ -1149,6 +1193,54 @@ textarea::placeholder { color: var(--text-3); }
 }
 .bar .k-dropdown {
   min-width: 0;
+}
+/* 模型胶囊与它右边那颗三点：两块各自成块，中间留一道缝（设计图里就是两个分开的圆角块）。
+   三段高度用 stretch 对齐，换主题时不用各写一遍高。 */
+.model-seg {
+  display: inline-flex;
+  align-items: stretch;
+  /* 似断似连：两块几乎贴住，只留一道窄缝，看上去是一个控件被细分成两段（不是两个独立按钮） */
+  gap: 2px;
+  min-width: 0;
+}
+.model-more {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  padding: 0;
+  flex: 0 0 auto;
+  /* 皮与左半那颗胶囊一致：同底色、同边框、同圆角，这样接缝才只是"断开"而不是"两个东西" */
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-panel);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background .15s, color .15s, border-color .15s;
+}
+.model-more:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+.model-more:disabled { opacity: .45; cursor: not-allowed; }
+html[data-motion='off'] .model-more { transition: none; }
+/* 终末地那颗胶囊是 34 高、2px 白边、#eeecec 面、999 圆角（见 endfield-masters.css 的 .k-dd-trigger.sel）：
+   右半跟着同一套皮，圆角收到 12px —— 全 999 会变成一颗独立圆点，接缝就不像同一条控件了。 */
+:root[data-theme='endfield'] .model-more {
+  width: 34px;
+  border: 2px solid #fff;
+  border-radius: 12px;
+  background: #eeecec;
+  box-shadow: inset 0 0 0 1px #f8f6f6, 0 0 4px #0003;
+  color: #393939;
+}
+:root[data-theme='endfield'] .model-more:hover:not(:disabled) {
+  background: #f4f2f2;
+  border-color: #fff;
+  color: #242424;
 }
 .bar-txt {
   display: inline-block;
@@ -1191,6 +1283,15 @@ textarea::placeholder { color: var(--text-3); }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.attach-doc {
+  display: grid;
+  place-items: center;
+  width: 72px;
+  height: 72px;
+  color: var(--text-2);
+  background: var(--bg-input);
+}
+.attach-doc .doc-file-icon { filter: drop-shadow(0 1px 1px color-mix(in srgb, var(--text) 10%, transparent)); }
 .attach-x {
   position: absolute;
   top: 2px;
@@ -1269,7 +1370,7 @@ textarea::placeholder { color: var(--text-3); }
   margin: 0 auto 5px;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 10px;   /* 中点改留白：母本口径里状态条不用 · 分隔 */
   padding: 0 4px;
   font-family: var(--mono);
   font-size: 11px;
@@ -1431,5 +1532,30 @@ textarea::placeholder { color: var(--text-3); }
   gap: 8px;
   margin-top: 10px;
   justify-content: flex-end;
+}
+</style>
+
+<style scoped>
+/* 用量环当成按钮：去掉默认按钮外观，只保留原来那颗环的样子与手型 */
+.ring-btn {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+  font: inherit;
+  color: inherit;
+}
+.ring-btn:hover { filter: brightness(1.15); }
+.ring-btn:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; border-radius: 50%; }
+</style>
+
+<style scoped>
+/* 失效的附件（图片 token 过期）：红色提示，别让他点开一个 404 */
+.attach-file.bad {
+  color: var(--danger, #d9534f);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
 }
 </style>

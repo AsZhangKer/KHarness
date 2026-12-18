@@ -22,6 +22,31 @@ function customConfig(provider) {
 
 function trimBase(url) { return String(url || '').replace(/\/+$/, ''); }
 
+/* ── OpenCode Go 的会话头（x-opencode-session）───────────────────────────────
+ * 上游从 2026-09-05 起把它设成**强制**要求，缺了直接整包 400：
+ *   {"type":"error","error":{"type":"MissingSessionID",
+ *    "message":"Request is missing x-opencode-session and cannot be routed efficiently..."}}
+ * 它管两件事：把同一个会话的请求稳定路由到同一台后端；让在后续轮次里命中 prompt 缓存。
+ * 所以规矩是「有会话上下文就复用同一个 ID，没有就给一个一次性 ID」——
+ * 不是「可加可不加」，宁可用一次性的也不能不带。
+ *
+ * 只对 base_url 里含 opencode 的提供商加（api.opencode.ai、opencode.ai/zen 之类），
+ * 别的上游不认这个头，乱塞只会被当成非法请求。
+ */
+function isOpencodeProvider(provider) {
+  return /opencode/i.test(String((provider && provider.base_url) || ''));
+}
+/** 无状态请求的兜底 ID：标题、摘要、测速、拉模型列表都没有会话可言 */
+function oneshotSessionId() {
+  return `oneshot-${Math.random().toString(36).slice(2, 12)}`;
+}
+/** 把会话头并进已有 headers；非 opencode 的提供商原样返回 */
+function withOpencodeSession(provider, headers, opts) {
+  if (!isOpencodeProvider(provider)) return headers;
+  const s = opts && opts.sessionId ? String(opts.sessionId) : '';
+  return { ...headers, 'x-opencode-session': s || oneshotSessionId() };
+}
+
 // max_tokens：0 = 不发送该参数（部分网关允许）；空/未填 = 8192；最小 512
 function maxTokensOf(provider) {
   const n = parseInt(provider && provider.max_tokens);
@@ -103,12 +128,53 @@ function onlyLatestImage(messages) {
   });
 }
 
-function openaiRequest(provider, payload) {
+/**
+ * 工具消息的 content 按「字符串线」投影。
+ *
+ * 背景：工具结果是截图时，历史装配会把 role:'tool' 的 content 拼成 OpenAI 多模态数组
+ * （[{type:'text'},{type:'image_url'}]）。官方 OpenAI 收这个形状，但大量兼容网关
+ * （pydantic 校验那一类）只接受字符串，回一句：
+ *   messages.696.tool.content.str · Input should be a valid string → HTTP 422
+ * 表现就是「只有带截图的工具结果才会炸，其它一切正常」，而且每次重放历史都炸同一处。
+ *
+ * 为什么修在这里而不是各处装配：buildChatRequest 是全仓**唯一**的上游出口（主对话、侧栏、
+ * 子智能体、托管、压缩摘要、测速全走它）。投影规则留在适配器层，以后加新协议也不会漏 ——
+ * DeepSeek Harness 的同类决定也是这句「映射成本留在适配器中，正是它该在的地方」。
+ *
+ * 规则：
+ *   · anthropic —— 原样保留块数组（tool_result 的 content 本来就支持 text + image 块）。
+ *   · 其它（openai 兼容 / custom）—— 数组里的文字按顺序拼成一个字符串，图片降级为
+ *     「[图片]」占位。宁可少给一张图，也不要整包 422 把这一轮对话打死。
+ *   · 字符串 / 空值 —— 原样返回（空 tool 结果保持空串，别变成 undefined）。
+ */
+function projectToolContentForStringWire(messages) {
+  if (!Array.isArray(messages)) return messages;
+  let touched = false;
+  const out = messages.map((msg) => {
+    if (!msg || msg.role !== 'tool' || !Array.isArray(msg.content)) return msg;
+    const texts = [];
+    for (const part of msg.content) {
+      if (!part || typeof part !== 'object') continue;
+      if (part.type === 'text' && part.text) texts.push(String(part.text));
+      else if (part.type === 'image_url') texts.push('[图片]');
+      else if (part.type === 'image') texts.push('[图片]');
+      else if (typeof part.text === 'string' && part.text) texts.push(part.text);
+    }
+    touched = true;
+    return { ...msg, content: texts.join('\n').trim() };
+  });
+  return touched ? out : messages;
+}
+
+function openaiRequest(provider, payload, opts) {
+  const body = payload && Array.isArray(payload.messages)
+    ? { ...payload, messages: projectToolContentForStringWire(payload.messages) }
+    : payload;
   return {
     url: `${trimBase(provider.base_url)}/chat/completions`,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${provider.api_key}` },
-    body: payload
+    headers: withOpencodeSession(provider, { 'Content-Type': 'application/json', Authorization: `Bearer ${provider.api_key}` }, opts),
+    body
   };
 }
 
@@ -214,7 +280,7 @@ function anthropicThinking(payload, maxTokens) {
   return { type: 'enabled', budget_tokens: budget };
 }
 
-function anthropicRequest(provider, payload) {
+function anthropicRequest(provider, payload, opts) {
   const { system, messages } = toAnthropicMessages(payload.messages);
   const maxTokens = maxTokensOf(provider);
   const body = { model: payload.model, messages };
@@ -242,12 +308,12 @@ function anthropicRequest(provider, payload) {
   const url = /\/messages$/i.test(trimBase(provider.base_url)) ? trimBase(provider.base_url) : `${trimBase(provider.base_url)}/messages`;
   return {
     url, method: 'POST',
-    headers: {
+    headers: withOpencodeSession(provider, {
       'content-type': 'application/json',
       'x-api-key': String(provider.api_key || ''),
       'anthropic-version': ANTHROPIC_VERSION,
       accept: payload.stream ? 'text/event-stream' : 'application/json'
-    },
+    }, opts),
     body
   };
 }
@@ -404,7 +470,9 @@ function renderTemplate(node, vars) {
 }
 
 function customVars(provider, payload) {
-  const msgs = payload.messages || [];
+  // custom 模板最终拼的仍是 chat/completions 风格的 messages，同样要吃「tool.content 必须是字符串」
+  // 这条约束（见 projectToolContentForStringWire 的说明）
+  const msgs = projectToolContentForStringWire(payload.messages || []);
   const lastUser = [...msgs].reverse().find(m => m && m.role === 'user');
   const tools = Array.isArray(payload.tools) ? payload.tools : [];
   return {
@@ -421,7 +489,7 @@ function customVars(provider, payload) {
   };
 }
 
-function customRequest(provider, payload) {
+function customRequest(provider, payload, opts) {
   const cfg = customConfig(provider);
   const vars = customVars(provider, payload);
   const tpl = cfg.body && typeof cfg.body === 'object' ? cfg.body : { model: '{{model}}', messages: '{{messages}}', stream: '{{stream}}' };
@@ -436,7 +504,7 @@ function customRequest(provider, payload) {
   return {
     url: /^https?:\/\//i.test(rawUrl) ? rawUrl : `${trimBase(provider.base_url)}${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`,
     method: String(cfg.method || 'POST').toUpperCase(),
-    headers, body
+    headers: withOpencodeSession(provider, headers, opts), body
   };
 }
 
@@ -483,7 +551,62 @@ function customReplyToOpenai(provider, data) {
 }
 
 /* ============================ 对外统一入口 ============================ */
-function buildChatRequest(provider, payload) {
+/**
+ * 补齐 / 收拾工具调用配对。
+ *
+ * 上游（OpenAI 兼容网关、Anthropic 都算）有一条硬约束：
+ *   带 tool_calls 的 assistant 后面必须紧跟 tool 消息，每个 tool_call_id 都要有回应。
+ * 违反时报的就是这句：
+ *   An assistant message with 'tool_calls' must be followed by tool messages responding
+ *   to each 'tool_call_id'. (insufficient tool messages following tool_calls message)
+ *
+ * 我们的历史里会出现这种断配，已知三种来路：
+ *   ① 一轮跑到一半协议从 native 切到 text（上游 400 后自动降级），后半段工具结果
+ *      被存成 meta.text=true 的「用户消息壳」，重放时 assistant(tool_calls) 后面没有 tool；
+ *   ② 压缩 / 归档 / 撤回把 assistant 或它的某条 tool 结果切掉了一半；
+ *   ③ 老版本留下的畸形回合。
+ * 这类历史一旦落库，**每一轮都会 400**（重放的还是那段），会话相当于永久卡死。
+ * 所以修复放在唯一出口：不管历史怎么坏的，发请求前都补齐配对、把孤儿 tool 消息降级成
+ * 普通用户消息（保留内容，不丢信息）。
+ */
+const MISSING_TOOL_TEXT = '（这次工具调用没有留下结果：本轮可能被中断、中途切换了工具协议，或这条结果已被归档/撤回）';
+
+function repairToolPairing(messages) {
+  if (!Array.isArray(messages) || !messages.length) return messages;
+  const out = [];
+  let touched = false;
+  let pending = new Set();   // 上一条 assistant 的 tool_call_ids 里，还没等到回执的那些
+  const flushPending = () => {
+    for (const id of pending) {
+      touched = true;
+      out.push({ role: 'tool', tool_call_id: id, content: MISSING_TOOL_TEXT });
+    }
+    pending = new Set();
+  };
+  for (const m of messages) {
+    if (m && m.role === 'tool') {
+      if (pending.has(m.tool_call_id)) {
+        pending.delete(m.tool_call_id);
+        out.push(m);
+      } else {
+        // 孤儿 tool 消息：没有对应的 tool_calls。降级成 user，内容照留。
+        touched = true;
+        out.push({ role: 'user', content: `[工具结果${m.tool_call_id ? ` ${m.tool_call_id}` : ''}]\n${typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '')}` });
+      }
+      continue;
+    }
+    // 出现非 tool 消息 = 上一条 assistant 的工具回执段结束了，欠的先补在它前面
+    if (pending.size) flushPending();
+    out.push(m);
+    if (m && m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
+      pending = new Set(m.tool_calls.map((c) => c && c.id).filter(Boolean));
+    }
+  }
+  if (pending.size) flushPending();
+  return touched ? out : messages;
+}
+
+function buildChatRequest(provider, payload, opts) {
   const style = styleOf(provider);
   // 三种协议都在这一处裁剪图片：历史上攒下来的截图是请求体膨胀的主因，
   // 放在这里比放在各调用点靠得住（谁以后加新协议也不会漏掉）。
@@ -505,9 +628,19 @@ function buildChatRequest(provider, payload) {
       console.error(`[protocols] 发请求前补齐 reasoning_content ${fixed} 处（带 tool_calls 的 assistant 缺这个字段会被思考模式上游整包 400）`);
     }
   }
-  if (style === 'anthropic') return anthropicRequest(provider, p);
-  if (style === 'custom') return customRequest(provider, p);
-  return openaiRequest(provider, p);
+  // 工具调用配对修复：所有协议都要（Anthropic 的 tool_use 同样要求紧跟 tool_result）。
+  // 放在 reasoning_content 之后、各协议翻译之前 —— 它是「消息序列合法性」，比字段格式更底层。
+  let out = p;
+  if (p && Array.isArray(p.messages)) {
+    const repaired = repairToolPairing(p.messages);
+    if (repaired !== p.messages) {
+      out = { ...p, messages: repaired };
+      console.error('[protocols] 发请求前修复了工具调用配对（assistant.tool_calls 与 tool 消息不齐，不修的话上游整包 400）');
+    }
+  }
+  if (style === 'anthropic') return anthropicRequest(provider, out, opts);
+  if (style === 'custom') return customRequest(provider, out, opts);
+  return openaiRequest(provider, out, opts);
 }
 
 // 返回 normalize(obj, rawPayloadText) → OpenAI 形状对象 | null（null = 该事件忽略）
@@ -527,10 +660,10 @@ function normalizeReply(provider, data) {
 }
 
 // 模型列表请求：openai/custom 可拉，anthropic 官方是 /v1/models（需 beta 头，多数网关没有）
-function listRequest(provider) {
+function listRequest(provider, opts) {
   const style = styleOf(provider);
   if (style === 'anthropic') {
-    return { url: `${trimBase(provider.base_url)}/models`, headers: { 'x-api-key': String(provider.api_key || ''), 'anthropic-version': ANTHROPIC_VERSION, accept: 'application/json' } };
+    return { url: `${trimBase(provider.base_url)}/models`, headers: withOpencodeSession(provider, { 'x-api-key': String(provider.api_key || ''), 'anthropic-version': ANTHROPIC_VERSION, accept: 'application/json' }, opts) };
   }
   if (style === 'custom') {
     const cfg = customConfig(provider);
@@ -539,9 +672,9 @@ function listRequest(provider) {
     const rawUrl = renderTemplate(String(cfg.list_url), vars);
     const headers = { 'Content-Type': 'application/json' };
     for (const [k, v] of Object.entries(cfg.headers || {})) { const hv = renderTemplate(String(v), vars); if (hv !== '') headers[k] = String(hv); }
-    return { url: /^https?:\/\//i.test(rawUrl) ? rawUrl : `${trimBase(provider.base_url)}${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`, headers };
+    return { url: /^https?:\/\//i.test(rawUrl) ? rawUrl : `${trimBase(provider.base_url)}${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`, headers: withOpencodeSession(provider, headers, opts) };
   }
-  return { url: `${trimBase(provider.base_url)}/models`, headers: { Authorization: `Bearer ${provider.api_key}`, 'Content-Type': 'application/json' } };
+  return { url: `${trimBase(provider.base_url)}/models`, headers: withOpencodeSession(provider, { Authorization: `Bearer ${provider.api_key}`, 'Content-Type': 'application/json' }, opts) };
 }
 
 // 列表响应 → 模型 ID 数组
@@ -637,6 +770,7 @@ module.exports = {
   buildChatRequest, createChunkNormalizer, normalizeReply,
   listRequest, parseModelList, anthropicVariants,
   assistantToolCallMessage, isReasoningBackError, ensureReasoningBack,
+  projectToolContentForStringWire,
   // 暴露给测试
-  _internal: { toAnthropicMessages, anthropicThinking, anthropicRequest, anthropicReplyToOpenai, createAnthropicNormalizer, getPath, renderTemplate, customRequest, customVars, createCustomNormalizer, onlyLatestImage, imageUsable }
+  _internal: { toAnthropicMessages, anthropicThinking, anthropicRequest, anthropicReplyToOpenai, createAnthropicNormalizer, getPath, renderTemplate, customRequest, customVars, createCustomNormalizer, onlyLatestImage, imageUsable, isOpencodeProvider, withOpencodeSession }
 };

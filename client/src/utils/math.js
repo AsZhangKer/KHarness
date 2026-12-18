@@ -7,6 +7,7 @@
  * 绝不能把整条回复变成一片红字 —— 模型经常连着输出十几段数学，一处错不该带崩全篇。
  */
 let loading = null;
+const formulaCache = new Map();
 
 function load() {
   if (!loading) {
@@ -27,20 +28,23 @@ export function renderMath(root) {
     for (const el of todo) {
       if (!el.isConnected) continue;
       const src = el.dataset.src || '';
+      const displayMode = el.dataset.display === '1';
+      const key = `${Number(displayMode)}:${src}`;
       try {
-        el.textContent = '';
-        el.innerHTML = katex.renderToString(src, {
-          throwOnError: false,
-          displayMode: el.dataset.display === '1',
-          output: 'html',
-          strict: 'ignore',        // 未知命令（\RR 之类）只降级不报警，模型写的式子经常带自定义宏
-        });
+        let html = formulaCache.get(key);
+        if (!html) {
+          html = katex.renderToString(src, { displayMode, throwOnError: true, trust: false, maxExpand: 500, maxSize: 20, output: 'htmlAndMathml', strict: 'ignore' });
+          if (html.length < 32768) {
+            formulaCache.set(key, html);
+            if (formulaCache.size > 96) formulaCache.delete(formulaCache.keys().next().value);
+          }
+        }
+        el.innerHTML = html;
         el.classList.add('md-math-ok');
-      } catch (e) {
-        // renderToString 里 throwOnError:false 基本不抛；真抛了（非字符串等）就退回原文，原文本来就在 textContent 里
-        el.dataset.done = '';
+      } catch {
         el.classList.add('md-math-failed');
+        el.title = '公式无法解析，保留原文';
       }
     }
-  }).catch(() => { /* 库没加载进来：留着原文，读者看到的还是 $...$，不是空白 */ });
+  }).catch(() => { for (const el of todo) delete el.dataset.done; });
 }

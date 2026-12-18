@@ -1,11 +1,10 @@
 // 会话工作台状态（从零实现，不复用旧 AiPlayground）
-import { reactive, computed, watch } from 'vue';
+import { reactive, computed, watch, ref } from 'vue';
 import { aiApi } from '../../api';
 import { openChatStream, openPressStream } from './chatStream';
-import { superviseStore } from './superviseStore';
 import { toast } from '../../stores/toast';
 import { confirmDialog } from '../../stores/confirm';
-import { uiPrefs } from '../../stores/prefs';
+import { APPROVAL_MODES, approvalLabels, exemptionWarning } from '../../utils/approval-modes';
 import { recycleBin } from '../../stores/recycle';
 import { running } from '../../stores/running';
 import { soundDone, soundError, soundApproval, soundQuestion } from '../../utils/sound';
@@ -28,11 +27,19 @@ const state = reactive({
   messages: [],
   tasks: [],
   draft: '',
+  /** 各会话没发出去的草稿（chatId → 文本）。切走时存、切回来取，见 openChat */
+  drafts: {},
+  /**
+   * 输入框里还没发出去的附件（图片/文件）。
+   * 以前它是 ChatPage 的局部 ref：切到设置页再回来就没了（用户报的那条）。
+   * 现在跟草稿一个口径：按会话存，切走存、切回来取，发送成功才清。
+   */
+  attachments: [],
+  attachmentsByChat: {},
   cwd: '',
   agentMode: localStorage.getItem('nu_agent') !== '0', // 默认开 Agent，工具才可调用
   planMode: localStorage.getItem('nu_plan') === '1',
   readonlyMode: localStorage.getItem('nu_readonly') === '1',
-  autoMode: localStorage.getItem('nu_auto') === '1',
   // 审批模式的事实源在服务端（全局 settings + 会话行），这里只缓存**生效值**用于显示。
   // 以前它由 localStorage.nu_approval 决定并每条请求都发上去，服务端顺手写进会话行 ——
   // 于是会话发过一句话就被钉死，之后在控制台改全局对该条会话永远无效（显示一个值、按另一个值判）。
@@ -41,7 +48,7 @@ const state = reactive({
   approvalExplicit: false,
   /** 全局那一份（控制台/设置页改的就是它），新建会话还没 id 时显示它 */
   approvalGlobal: 'default',
-  thinkingLevel: localStorage.getItem('nu_think') || 'medium',
+  thinkingLevel: localStorage.getItem('nu_think') || 'auto',
   temperature: 0.7,
   frequency_penalty: 0,
   presence_penalty: 0,
@@ -87,7 +94,6 @@ const state = reactive({
   /** 当前正在前台运行的命令（run_command），用于「判定超时」按钮 */
   runningCmd: null,
   skillsPicker: false,
-  poolPicker: false,
   modelPicker: false,
   /** 发送队列：一项是 { text, chatId }。带着归属才敢在「这条流跑完」时只倒自己那条会话的货 */
   queue: [],
@@ -96,15 +102,15 @@ const state = reactive({
   subagents: {},
   /** chatId -> 本地消息数组（含 live），切会话/页面时保留 */
   msgBuf: {},
+  /** 这条会话在服务端还有更早的消息没取回来（首屏只拉最近一段，见 openChat 里的 OPEN_LIMIT） */
+  hasMoreEarlier: false,
+  loadingEarlier: false,
   /** 流式每落地一批就 +1：ChatPage 跟着它滚到底。
       以前那边是对整个 messages 数组开 deep watch —— 每次批都要把每条消息的 steps/timeline 全走一遍，
       读数（_tmp_kh77/perf_probe.js）：一条会话流式 6.5 秒里样式重算 1641 次、主线程任务 3.0 秒。 */
   streamTick: 0,
   // busy 按「本会话是否有流在跑」派生：切到空闲会话仍能输入发送
   get busy() {
-    // 监工在当前会话上下发命令时也算「忙」：此时用户输入会进队列，等这一场结束再发，
-    // 避免两条流同时往一个会话里写消息
-    if (superviseStore.state.sup.running && superviseStore.state.sup.chatId === this.chatId) return true;
     return !!this.busyChats[this.chatId || 'tmp'];
   },
   // 兼容旧引用：审批横幅取队首
@@ -122,15 +128,13 @@ const MODE_FLAGS = {
   agentMode: { ls: 'nu_agent', col: 'agent_mode' },
   planMode: { ls: 'nu_plan', col: 'plan_mode' },
   readonlyMode: { ls: 'nu_readonly', col: 'readonly' },
-  // 多模型池已半废弃（进实验室总闸），不占会话列
-  autoMode: { ls: 'nu_auto', col: '' },
 };
 
 // 只有思考档还留在这里：它有自己的 setThinkingLevel 写会话行，这里只维护全局默认那一份
 watch(
   () => state.thinkingLevel,
   (think) => {
-    try { localStorage.setItem('nu_think', think || 'medium'); } catch { /* ignore */ }
+    try { localStorage.setItem('nu_think', think || 'auto'); } catch { /* ignore */ }
   }
 );
 
@@ -145,6 +149,7 @@ const streams = new Map();
 const tasksByChat = {};      // chatId（新会话是 'tmp'）→ 侧栏 plan 任务清单
 const subagentsByChat = {};  // chatId → { 子智能体 id → 状态 }
 let openSeq = 0;             // openChat 的序号：几条切换同时在飞时只让最后那次的响应落地
+const earlierByChat = new Map(); // 和各会话的消息缓冲对应，生成中切回时恢复游标状态
 
 /* ── 输出速度与首字：0.2 秒一刷，读近 2 秒，**按会话分桶** ──────────────────────
    每个 tick（200ms）对**每一条在跑的会话**各算一次「近 2 秒内新增的输出估算 ÷ 这段时间」，
@@ -281,6 +286,30 @@ watch([() => Object.keys(state.busyChats).length, () => state.pressing], ([n, pr
   running.count = n + (pressing ? 1 : 0);
 });
 
+
+/** 服务端一条消息 → 界面用的形状（首屏与「加载更早」共用，别两份各写一遍） */
+function normMessage(m) {
+  return {
+    id: m.id,
+    role: m.role,
+    content: m.content || '',
+    reasoning: m.reasoning || '',
+    steps: (Array.isArray(m.steps) ? m.steps : []).map((s) => ({
+      ...s,
+      output: s && s.output != null && typeof s.output !== 'string' ? safeJson(s.output) : s.output,
+      diff: Array.isArray(s?.diff) ? s.diff : (s?.diff || null),
+    })),
+    timeline: null,
+    // 老消息的轨迹在服务端被折叠了（打开会话时只回标记，省响应体积）：
+    // 界面点「加载轨迹」时走 getMsgSteps 单独取。
+    steps_folded: !!m.steps_folded,
+    usage: m.usage || null,
+    model_name: m.model_name || '',
+    // 托管模式：监工与工作者的话在同一条会话里，靠这个字段分气泡
+    speaker: m.speaker || '',
+    prompt_bypass: m.prompt_bypass ? 1 : 0,
+  };
+}
 function safeJson(v) {
   try {
     return JSON.stringify(v, null, 2);
@@ -300,7 +329,10 @@ function readLabs() {
 }
 
 /** 页面不在前台时才提醒：Web 通知优先，失败回落到系统通知接口 */
-function notifyHidden(title, body) {
+async function notifyHidden(title, body) {
+  if (typeof window !== 'undefined' && window.khDesktop?.notify) {
+    try { if ((await window.khDesktop.notify(title, body))?.handled) return; } catch { /* use web fallback */ }
+  }
   try {
     if (document.visibilityState === 'visible') return;
   } catch { /* ignore */ }
@@ -335,7 +367,18 @@ function writePinModels(set) {
   } catch { /* ignore */ }
 }
 
+/**
+ * 单例门闩。
+ *
+ * 以前这里每次都完整跑一遍 setup，而 ChatPage / ChatDock / TerminalDock / RemoteFiles
+ * 四个组件各调一次 useChatStore() —— 于是各自建了一条 EventSource 订阅 /api/ai/events，
+ * 同一帧被处理 3~4 遍：界面上一次提问冒出好几份一模一样的 AI 回复（他报的「三个 AI」「内容还是俩」）。
+ * state 本来就是模块级 reactive，共享没问题；真正该只建一次的是这些闭包（peerStream / streams / peerLive）。
+ */
+let _storeInstance = null;
+
 export function useChatStore() {
+  if (_storeInstance) return _storeInstance;
   const activeChat = computed(() => state.chats.find((c) => c.id === state.chatId) || null);
   const activeProject = computed(
     () => state.projects.find((p) => p.id === activeChat.value?.project_id) || null
@@ -356,8 +399,67 @@ export function useChatStore() {
   const queued = computed(() =>
     state.queue.filter((q) => (q.chatId || 'tmp') === (state.chatId || 'tmp'))
   );
+  let nextQueueId = 1;
+  const queueOwner = () => state.chatId || 'tmp';
+  const findQueued = (id) => state.queue.findIndex((q) => q.id === id);
+  function removeQueued(id) {
+    const i = findQueued(id);
+    if (i < 0) return null;
+    return state.queue.splice(i, 1)[0] || null;
+  }
+  function updateQueued(id, text) {
+    const item = state.queue[findQueued(id)];
+    if (!item) return false;
+    const value = String(text ?? '').trim();
+    if (!value && !(item.attachments || []).length) return false;
+    item.text = value;
+    return true;
+  }
+  function moveQueued(id, delta) {
+    const positions = [];
+    state.queue.forEach((q, i) => { if ((q.chatId || 'tmp') === queueOwner()) positions.push(i); });
+    const at = positions.findIndex((i) => state.queue[i].id === id);
+    const target = at + (delta < 0 ? -1 : 1);
+    if (at < 0 || target < 0 || target >= positions.length) return false;
+    const a = positions[at];
+    const b = positions[target];
+    const [row] = state.queue.splice(a, 1);
+    state.queue.splice(b, 0, row);
+    return true;
+  }
+  /** 队列项 → 立刻插话。当前回合还在跑时由服务端软中断并注入；刚结束则立即作为下一条发送。 */
+  async function interjectQueued(id) {
+    const item = state.queue[findQueued(id)];
+    if (!item) return false;
+    if ((item.attachments || []).length) { toast('含附件的排队消息暂不支持插话，请等待自动发送或删除后重填。', 'warn', 4000); return false; }
+    if (item.bypassSystem) { toast('忽略系统提示词的消息不能作为插话，请等待自动发送。', 'warn', 4000); return false; }
+    const text = String(item.text || '').trim();
+    if (!text) return false;
+    if (text.length > 20000) { toast('插话内容最多 20000 字，请缩短后再试。', 'warn', 4000); return false; }
+    const key = item.chatId || 'tmp';
+    if (!state.chatId || key !== queueOwner()) return false;
+    try {
+      const res = await aiApi.interject(state.chatId, text);
+      if (res?.active) {
+        removeQueued(id);
+        toast('已作为插话发送，AI 会立即处理。', 'info', 2500);
+        return true;
+      }
+      if (queueOwner() !== key) return false;
+      removeQueued(id);
+      toast('当前回复已结束，立即发送这条消息。', 'info', 2000);
+      await send(item.text, { attachments: (item.attachments || []).slice(), bypassSystem: item.bypassSystem, fromQueue: true });
+      return true;
+    } catch (e) {
+      toastErr(e, '插话失败');
+      return false;
+    }
+  }
 
   async function refreshTree() {
+    // 列表页也要订阅事件流：以前只有 openChat 才建，人停在列表页时
+    // 另一端新建/删掉的会话根本推不过来（他报的「电脑上建了会话，手机/另一端要刷新才看见」）
+    ensurePeerStream();
     const [ps, cs] = await Promise.all([aiApi.getProjects(), aiApi.getChats()]);
     let pinnedSet = new Set();
     try {
@@ -474,7 +576,7 @@ export function useChatStore() {
     // 显示服务端算出的**生效值**；会话行非空才算「本会话显式覆盖」
     state.approvalExplicit = !!chat.approval_mode;
     state.approvalMode = chat.approval_effective || chat.approval_mode || state.approvalGlobal || 'default';
-    state.thinkingLevel = chat.thinking_level || state.thinkingLevel || 'medium';
+    state.thinkingLevel = chat.thinking_level || state.thinkingLevel || 'auto';
     state.temperature = chat.temperature ?? 0.7;
     state.frequency_penalty = chat.frequency_penalty ?? 0;
     state.presence_penalty = chat.presence_penalty ?? 0;
@@ -532,15 +634,66 @@ export function useChatStore() {
     if (state.chatId === id) applyChatMeta(chat);
   }
 
-  async function openChat(id) {
+  /** 首屏取多少条：够铺满十几屏、也够「展开更早」翻几批；更早的走 loadEarlier 补 */
+  const OPEN_LIMIT = 200;
+
+  /** 历史页只读消息；同一页在途时不重复请求，快速切走再切回也不接收旧结果。 */
+  async function loadEarlier(n = 20) {
+    const id = state.chatId;
+    if (!id || !state.hasMoreEarlier || state.loading || state.loadingEarlier) return;
+    const cursor = state.messages.find((m) => Number.isSafeInteger(m.id) && m.id > 0)?.id;
+    if (!cursor) return;
+    const seq = openSeq;
+    state.loadingEarlier = true;
+    try {
+      const res = await aiApi.getChat(id, { limit: n, before: cursor, history_only: 1 });
+      if (seq !== openSeq || state.chatId !== id) return;
+      const list = state.messages;
+      if (list.find((m) => Number.isSafeInteger(m.id) && m.id > 0)?.id !== cursor) return;
+      const older = (res?.messages || []).filter((m) => Number.isSafeInteger(m.id) && m.id > 0 && m.id < cursor).map(normMessage);
+      state.hasMoreEarlier = older.length > 0 && !!res?.has_more;
+      earlierByChat.set(id, state.hasMoreEarlier);
+      if (!older.length) return 0;
+      // 正在生成时，SSE 持有同一数组引用；在原数组前加，不换掉它。
+      list.unshift(...older);
+      state.msgBuf[id] = list;
+      return older.length;
+    } finally {
+      if (seq === openSeq && state.chatId === id) state.loadingEarlier = false;
+    }
+  }
+
+  async function openChat(id, { flush = true } = {}) {
+    ensurePeerStream();   // 订阅别的端发起的那一轮（幂等）
     // 序号守卫：连着切两条会话时，两趟 GET 会在网上错身而过。
     // 谁后回来谁覆盖 —— 于是「自由会话切去某个项目再切回来，工作目录变成了那个项目的根」
     // 这种只在手快时才出现、Ctrl+R 又好回去的毛病（第七十三轮 ①，不稳定复现的正是竞态的形状）。
     const seq = ++openSeq;
+    // 载入中：界面据此显示「正在载入会话…」，而不是先闪一下空态再突然冒出消息
+    if (id) state.loading = true;
+    try {
     if (state.chatId && state.chatId !== id) {
       state.msgBuf[state.chatId] = state.messages;
     }
+    // 输入框草稿按会话各存一份：切走时把当前这条存进 drafts，切回来再取出来。
+    // 以前是一个全局 draft，在会话 A 打了半句切到 B，那半句会原样带到 B 的输入框里
+    // （既不丢也不算，纯属串台）；反过来切回 A 时应该还能看到自己没发出去的那半句。
+    if (state.chatId && state.chatId !== id) {
+      if (String(state.draft || '').trim()) state.drafts[state.chatId] = state.draft;
+      else delete state.drafts[state.chatId];
+    }
+    state.draft = id && state.drafts[id] ? state.drafts[id] : '';
+    // 附件同草稿一个口径：切走时存进这条会话的桶，切回来原样取出来。
+    if (state.chatId !== id) {
+      const key = state.chatId || 'tmp';
+      if (state.attachments.length) state.attachmentsByChat[key] = state.attachments.slice();
+      else delete state.attachmentsByChat[key];
+    }
+    if (state.chatId !== id) state.attachments = (state.attachmentsByChat[id || 'tmp'] || []).slice();
     state.chatId = id;
+    state.loadingEarlier = false;
+    // 生成中快路径复用会话的消息缓冲，同时恢复这份缓冲对应的分页状态。
+    state.hasMoreEarlier = earlierByChat.get(id) === true;
     // 切会话：命令运行态属于「本场流」，不带过去（心跳 15s 内会重新点亮）；
     // 首字与速度**不是**清掉，而是换成目标会话自己那一桶 —— 清掉会让切回正在生成的那条时
     // 拿「按下发送」的锚点重记一次，屏幕上就成了整段墙钟（第七十七轮实测 2.6s / 真值 38ms）
@@ -562,27 +715,17 @@ export function useChatStore() {
       await Promise.all([loadChatMeta(id), refreshTasks(id)]);
       if (seq !== openSeq) return;
     } else {
-      const res = await aiApi.getChat(id);
+      // 只取最近一段：几百条消息一次性回传 + 解析 + 建响应式代理，就是「切会话卡一下」的主因。
+      // 更早的在人点「加载更早」时再按 before 往前翻（服务端支持 limit/before，见 routes/ai.js）。
+      const res = await aiApi.getChat(id, { limit: OPEN_LIMIT });
       if (seq !== openSeq) return;   // 迟到的上一条会话的响应：一个字都不许再写
       const chat = res?.chat || {};
-      state.messages = (res?.messages || []).map((m) => ({
-        id: m.id,
-        role: m.role,
-        content: m.content || '',
-        reasoning: m.reasoning || '',
-        steps: (Array.isArray(m.steps) ? m.steps : []).map((s) => ({
-          ...s,
-          output: s && s.output != null && typeof s.output !== 'string' ? safeJson(s.output) : s.output,
-          diff: Array.isArray(s?.diff) ? s.diff : (s?.diff || null),
-        })),
-        timeline: null,
-        usage: m.usage || null,
-        model_name: m.model_name || '',
-        // 托管模式：监工与工作者的话在同一条会话里，靠这个字段分气泡
-        speaker: m.speaker || '',
-      }));
+      state.messages = (res?.messages || []).map(normMessage);
+      state.hasMoreEarlier = !!res?.has_more;
+      earlierByChat.set(id, state.hasMoreEarlier);
       state.tasks = res?.tasks || [];
       tasksByChat[id] = state.tasks;
+      if (seq === openSeq) state.loading = false;
       applyChatMeta(chat);
       if (res?.usage) {
         state.usage = res.usage;
@@ -602,7 +745,11 @@ export function useChatStore() {
     syncTurnUsage();
     await refreshSidecar(id);
     // 切回来时这条会话空闲、队列里还攒着它自己的话：补发出去（切走时没发的那半）
-    flushQueue(id);
+    if (flush) flushQueue(id);
+    } finally {
+      // 异常、seq 不符、正常结束都复位：否则一条读失败的会话会让界面永远停在「载入中」
+      if (seq === openSeq) state.loading = false;
+    }
   }
 
   /** 侧栏 plan 清单：按会话读，回来时人可能已经切走了 —— 只写给原来那条会话 */
@@ -651,7 +798,7 @@ export function useChatStore() {
   async function newChat(projectId, remoteId) {
     const model = currentModel.value;
     if (!model) {
-      toast('请先在模型管理中添加模型', 'warn');
+      toast('请先在「模型管理」中添加模型', 'warn');
       return null;
     }
     // 挂哪个项目只由调用方给，这里不再悄悄兜底。
@@ -675,6 +822,7 @@ export function useChatStore() {
     await aiApi.deleteChat(id);
     // 这条会话的本地桶一起清：留着下次同一个 id 复用会把旧消息显示成新会话的
     delete state.msgBuf[id];
+    earlierByChat.delete(id);
     delete tasksByChat[id];
     delete subagentsByChat[id];
     delete state.questions[id];
@@ -731,6 +879,7 @@ export function useChatStore() {
       usage: msg.usage || null,
       model_name: msg.model_name || '',
       speaker: msg.speaker || '',
+      prompt_bypass: msg.prompt_bypass ? 1 : 0,
     });
   }
 
@@ -900,6 +1049,8 @@ export function useChatStore() {
         for (let i = state.messages.length - 1; i >= 0; i--) {
           if (state.messages[i].role === 'user') {
             state.messages[i].id = evt.user_message_id;
+            if (typeof evt.user_content === 'string') state.messages[i].content = evt.user_content;
+            if (evt.user_prompt_bypass) state.messages[i].prompt_bypass = 1;
             break;
           }
         }
@@ -941,6 +1092,9 @@ export function useChatStore() {
       if (evt.phase === 'running') {
         // 进度心跳：只更新时间，不改阶段（改了卡片会从「转圈压缩中」变成别的图标）
         st.elapsed_ms = evt.elapsed_ms;
+        // 摘要正文的流式增量（同 pressChat 的卡片）：展开就能看到压缩器正在写什么
+        if (evt.out) { st.out = (st.out || '') + evt.out; st.chars = evt.chars ?? st.out.length; st.streaming = true; }
+        if (evt.retry) { st.retry = true; st.note = evt.note || '正在重写摘要'; st.out = ''; }
       } else if (evt.phase !== 'start') {
         st.phase = evt.phase;
         st.after = evt.after ?? st.after;
@@ -1010,7 +1164,7 @@ export function useChatStore() {
         type: 'note',
         message:
           t === 'insert_injected'
-            ? `已在工具结果回喂时注入 ${evt.count} 条临时提示词`
+            ? `已注入 ${evt.count} 条插话或临时提示词`
             : String(evt.message ?? ''),
       };
       reply.steps.push(st);
@@ -1044,7 +1198,7 @@ export function useChatStore() {
         q_index: Number(evt.q_index) || 1,
         q_total: Number(evt.q_total) || 1,
       };
-      notifyHidden('AI 在等你回答', String(evt.question || '').slice(0, 120));
+      notifyHidden('AI 等待回答', String(evt.question || '').slice(0, 120));
     } else if (t === 'approval_expired') {
       // 服务端到点按拒绝处理并删掉了挂起的审批：卡片必须跟着退场。
       // 留着它，用户点哪颗键都是一个 404，而且永远点不掉（他报的「赖着不走」）。
@@ -1135,6 +1289,7 @@ export function useChatStore() {
       if (here()) state.subagents = { ...bucket };
     } else if (t === 'done') {
       soundDone();
+      if (!reply.errorText && !evt.cancelled) void notifyHidden('KHarness 任务已结束', '本轮回复已完成，点击返回 KHarness。');
       reply.latency_ms = evt.latency_ms || 0;
       // 回合收尾的这几格（延迟 / 首字 / 平均速度 / 用量 / 任务 / 运行命令）都是「屏幕上这一场」的，
       // 后台那条流跑完不许把它们换掉 —— 换了他就会看到「百分比压完不降」「速度突然变成别条会话的」
@@ -1199,26 +1354,40 @@ export function useChatStore() {
     if (i < 0) return Promise.resolve();
     const [item] = state.queue.splice(i, 1);
     // 返回那条 promise：监工交棒要等队列里的用户消息发完才接下一棒（口径见 send 收尾）
-    return send(item.text).catch(() => { /* send 内部已有红条与 toast，这里不再叠一层 */ });
+    return send(item.text, { attachments: item.attachments, bypassSystem: item.bypassSystem, fromQueue: true }).catch(() => { /* send 内部已有红条与 toast，这里不再叠一层 */ });
   }
-
-  /**
-   * 监工 ⇄ 主智能体的「交棒」桥：监工那一轮结束后，命令由这里以普通用户消息发出去，
-   * 走的就是平时那条 /chat —— 所以主会话的停止按钮、审批、撤销、队列全都照常可用。
-   * 跑完再回调 onMainDone()，让监工接着判断下一棒。
-   */
-  superviseStore.setMainBridge({
-    send: (command) => send(command, { fromSupervisor: true }),
-    stop: () => stop(),
-  });
 
   async function send(content, opts = {}) {
     const continueMode = !!opts.continue;
     let text = continueMode ? '' : String(content ?? state.draft ?? '').trim();
-    if (!continueMode && !text) return;
+    const rawInput = text;
+    const attachments = continueMode ? [] : (opts.attachments || []);
+    const documents = attachments.filter(item => item.kind === 'paste');
+    if (!continueMode && !text && !attachments.length) return;
+    // /prompt-bypass（简写 /pb）：去掉命令前缀后照常发送，但本轮不携带任何系统提示词
+    let bypassSystem = !continueMode && !!opts.bypassSystem;
+    if (!continueMode && !bypassSystem) {
+      const m = /^\/(?:prompt-bypass|pb)(?:\s+([\s\S]*))?$/.exec(text);
+      if (m) {
+        const body = String(m[1] || '').trim();
+        if (!body) {
+          return toast('用法：/prompt-bypass <提示词>（简写 /pb <提示词>）', 'warn', 4000);
+        }
+        text = body;
+        bypassSystem = true;
+      }
+    }
+    if (bypassSystem && documents.length) {
+      if (opts.fromQueue) state.attachments = [...attachments, ...state.attachments];
+      return toast('忽略系统提示词的消息不支持粘贴文档附件。', 'warn', 4000);
+    }
+    if (documents.length && !state.agentMode) {
+      if (opts.fromQueue) state.attachments = [...attachments, ...state.attachments];
+      return toast('发送粘贴文档前，请先开启 Agent 模式。', 'warn');
+    }
 
     // 命令拦截与「\ 转义」都放在入队判断之前：命令不进队列，行首 \ 让 / 开头的文本当消息发出
-    if (!continueMode && (text.startsWith('/') || text.startsWith('\\'))) {
+    if (!continueMode && !bypassSystem && !attachments.length && (text.startsWith('/') || text.startsWith('\\'))) {
       if (text.startsWith('\\')) {
         text = text.slice(1);
       } else {
@@ -1242,27 +1411,33 @@ export function useChatStore() {
     const pressingHere = state.pressing && state.pressingChatId === state.chatId;
     // 本会话生成中：进消息队列，答完自动发送。队列项带着归属，收尾才敢只对号倒货
     if (!continueMode && (state.busyChats[busyId] || pressingHere)) {
-      state.queue.push({ text, chatId: busyId });
+      state.queue.push({ id: nextQueueId++, text, chatId: busyId, attachments, bypassSystem });
+      if (opts.attachments && !opts.fromQueue) state.attachments = [];
       state.draft = '';
+      if (state.chatId) delete state.drafts[state.chatId];
       toast(`已加入队列（${queued.value.length}）`, 'info', 2000);
       return;
     }
     if (continueMode && (state.busyChats[busyId] || pressingHere)) return;
-    if (!continueMode) state.draft = '';
 
-    // 「先点」的池子只有打开池选择器确认时才落地，localStorage 里存的却是 autoMode=true ——
-    // 于是重启之后池是空的：以前这里把空数组发上去，model_row_id 就是 undefined，
-    // 服务端一路回「未指定模型」，界面只剩一条红条。现在退回当前选中的那一个模型；
-    // 一个模型都没有时先把话放回输入框并给一句人话，不再发一个注定失败的请求。
-    // 实验室那道闸（pool_enabled）关掉时整条「先点」不参与选模型 —— 存着的 autoMode 与池子都不算数。
-    const autoPool = uiPrefs.state.poolOn && state.autoMode ? state.pool.filter(Boolean) : [];
-    const pool = autoPool.length ? autoPool : [currentModel.value?.id].filter(Boolean);
+    // 多模型池（「先点优先」）已于 2026-11-30 整条删掉：每条会话只用它自己选中的那一个模型，
+    // 失败就报错，不再偷偷换下一个。一个模型都没选时先把话放回输入框，别发一个注定失败的请求。
+    const pool = [currentModel.value?.id].filter(Boolean);
     if (!pool.length) {
       if (!continueMode) state.draft = text;
-      return toast('还没有可用模型：先到模型管理添加或启用一个模型（「先点」模式下还要选一个模型池）', 'warn', 5000);
+      return toast('暂无可用模型，请在模型管理中启用', 'warn', 5000);
     }
 
-    if (!continueMode) pushMessage({ role: 'user', content: text, speaker: opts.fromSupervisor ? 'supervisor' : '' });
+    const original = rawInput;
+    if (!continueMode && !opts.fromQueue) {
+      state.draft = '';
+      if (state.chatId) delete state.drafts[state.chatId];
+      if (opts.attachments) state.attachments = [];
+    }
+    const images = attachments.filter(a => a.isImage && a.token).map(a => '[[img:' + a.token + ']]');
+    text = [text, ...images].filter(Boolean).join(String.fromCharCode(10));
+    const preview = [text, ...documents.map((_, i) => '[[paste:' + '0'.repeat(32) + ':' + (i + 1) + ']]')].filter(Boolean).join(String.fromCharCode(10));
+    if (!continueMode) pushMessage({ role: 'user', content: preview, prompt_bypass: bypassSystem ? 1 : 0 });
     const reply = { role: 'assistant', content: '', reasoning: '', steps: [], usage: null, model_name: '', unfinished: false };
     pushMessage(reply);
     const live = state.messages[state.messages.length - 1];
@@ -1278,6 +1453,7 @@ export function useChatStore() {
     // 这条流的归属句柄：handleEvent 每写一次界面那几格都要先问它「你还在屏幕上吗」。
     // 新建会话首轮那个 chat 帧会把它从 null 换成真实 id（并搬走 'tmp' 上的登记）。
     const ctx = { chatId: state.chatId || null };
+    let accepted = false;
     const st = openChatStream(
       {
         model_row_id: pool[0],
@@ -1286,6 +1462,8 @@ export function useChatStore() {
         project_id: state.chatId ? undefined : activeProject.value?.id || undefined,
         plan_mode: state.planMode,
         content: text,
+        prompt_bypass: bypassSystem || undefined,
+        paste_documents: documents.length ? documents.map(a => a.text) : undefined,
         agent: state.agentMode,
         // 工作目录只在**新建会话**那一刻有用（服务端拿它给新行做种子）。已有会话一律以库里的
         // 会话行为准，请求体这份只是界面当时的显示 —— 切过会话后的过期值不能再去喂服务端
@@ -1298,10 +1476,9 @@ export function useChatStore() {
         thinking_level: state.thinkingLevel || undefined,
         labs: readLabs(),
         continue: continueMode,
-        speaker: opts.fromSupervisor ? 'supervisor' : undefined,
       },
       {
-        onEvent: (evt) => handleEvent(evt, live, ctx),
+        onEvent: (evt) => { if (evt.t === 'chat' && evt.user_message_id) accepted = true; handleEvent(evt, live, ctx); },
         onError: (e) => {
           live.errorText = String(e.message || '请求失败');
           live.unfinished = true;
@@ -1311,6 +1488,7 @@ export function useChatStore() {
         onAbort: () => {
           live.unfinished = true;
         },
+        onRunId: (rid) => rememberSelfRun(rid),
       }
     );
     streams.set(runId, { abort: st.abort, live });
@@ -1324,7 +1502,20 @@ export function useChatStore() {
     // 本轮什么都没产出（例如服务端拒绝继续、连接立刻失败）→ 撤掉空气泡，把错误挂到上一条回复。
     // 要在**这条流自己那份**消息数组里做：人可能已经切到别的会话，state.messages 是别人的列表
     const ownerArr = state.msgBuf[finalKey] || state.msgBuf[runId] || state.messages;
-    const liveIdx = ownerArr.indexOf(live);
+    let liveIdx = ownerArr.indexOf(live);
+    if (!accepted && attachments.length) {
+      if (liveIdx > 0 && ownerArr[liveIdx - 1].role === 'user' && !ownerArr[liveIdx - 1].id) {
+        ownerArr.splice(liveIdx - 1, 1);
+        liveIdx--;
+      }
+      if ((state.chatId || 'tmp') === runId) {
+        state.attachments = [...attachments, ...state.attachments];
+        if (!state.draft) state.draft = original;
+      } else {
+        state.attachmentsByChat[runId] = [...attachments, ...(state.attachmentsByChat[runId] || [])];
+        if (original && !state.drafts[runId]) state.drafts[runId] = original;
+      }
+    }
     if (liveIdx >= 0 && !live.content.trim() && !(live.reasoning || '').trim() && !(live.steps || []).length) {
       const errText = live.errorText;
       ownerArr.splice(liveIdx, 1);
@@ -1353,7 +1544,6 @@ export function useChatStore() {
     // 队列里属于这条会话的下一条：接着发（人已经切走时 flushQueue 自己会拦，不会把话发到别处）
     await flushQueue(finalKey || busyId);
     // 监工交棒过来的这一轮跑完了：等队列里的用户消息也发完，再回叫监工接下一棒
-    if (opts.fromSupervisor) superviseStore.onMainDone();
   }
 
   function stop() {
@@ -1361,6 +1551,8 @@ export function useChatStore() {
     const key = state.chatId || 'tmp';
     const cur = streams.get(key) || streams.get('tmp');
     cur?.abort();
+    // 光断 SSE 不够：服务端要收到明确指令才 abort 上游（工具跑着的时候它根本不看 SSE 断没断）
+    if (state.chatId) aiApi.stopChat(state.chatId).catch(() => { /* 已经结束，忽略 */ });
     state.runningCmd = null;
     // 这条会话派出去、还在跑的分身也要一起停（他第七十五轮点的那条）。
     // 在跑的回合那边 SSE 一断，服务端 onAbort 已经会连带 killChat；但人工从右栏下发的任务
@@ -1405,7 +1597,6 @@ export function useChatStore() {
         const want = parts[1] || 'on';
         const switches = {
           plan: ['planMode', 'Plan 规划'],
-          auto: ['autoMode', '模型池先点'],
           agent: ['agentMode', 'Agent 工具'],
           readonly: ['readonlyMode', '只读'],
           'read-only': ['readonlyMode', '只读'],
@@ -1414,16 +1605,12 @@ export function useChatStore() {
           const on = (v) => (v ? '开' : '关');
           return toast(
             `Agent ${on(state.agentMode)} · Plan ${on(state.planMode)} · 只读 ${on(state.readonlyMode)} · `
-            + `先点 ${uiPrefs.state.poolOn ? on(state.autoMode) : '关（实验室没开）'} · 审批 ${state.approvalMode}`,
+            + `审批 ${state.approvalMode}`,
             'info', 6000
           ), true;
         }
         if (switches[flag]) {
           const [key, label] = switches[flag];
-          if (key === 'autoMode' && !uiPrefs.state.poolOn) {
-            toast('多模型池「先点优先」已半废弃、默认关闭。要用请在 设置 → 实验室功能 → 多模型池 打开。', 'warn');
-            return true;
-          }
           const next = want === 'on' ? true : want === 'off' ? false : !state[key];
           await setModeFlag(key, next);
           toast(`${label}：${state[key] ? '开' : '关'}`, 'success');
@@ -1434,19 +1621,11 @@ export function useChatStore() {
           await setApprovalMode(flag);
           // FULL-SEND 那条确认框被点了「取消」时值不会变，别 toast 成功
           if (state.approvalMode === before && flag !== before) return true;
-          toast(`本会话审批模式：${{ strict: '严格', default: '默认', exempt: '免除', fullsend: 'FULL-SEND' }[flag]}`, 'success');
+          toast(`本会话审批模式：${approvalLabels[flag]}`, 'success');
           return true;
         }
-        return toast('用法：/mode [plan|auto|agent|readonly] [on|off|toggle]，或 /mode strict|default|exempt|fullsend', 'warn'), true;
+        return toast('用法：/mode [plan|agent|readonly] [on|off|toggle]，或 /mode strict|default|exempt|fullsend', 'warn'), true;
       }
-      case 'pool':
-        // 多模型池已半废弃：实验室那道闸（pool_enabled）关着就不开选择器，只指路
-        if (!uiPrefs.state.poolOn) {
-          toast('多模型池「先点优先」已半废弃、默认关闭。要用请在 设置 → 实验室功能 → 多模型池 打开。', 'warn');
-          return true;
-        }
-        state.poolPicker = true;
-        return true;
       case 'insert':
         if (args === '--clear') {
           await clearInserts();
@@ -1458,17 +1637,6 @@ export function useChatStore() {
       case 'skills-load':
         state.skillsPicker = true;
         return true;
-      case 'supervise': {
-        // 监工已半废弃：实验室开关（supervisor_enabled）关着就不跑，也不去敲后端那条 403
-        if (!uiPrefs.state.supervisorOn) {
-          toast('AI 监工已半废弃、默认关闭。要用请在 设置 → 实验室功能 → AI 监工 打开。', 'warn');
-          return true;
-        }
-        // 监工：翻到右栏那一页并按 kh.checks.md 跑一轮（只读，不改代码）
-        superviseStore.focus();
-        superviseStore.run({ chatId: state.chatId, modelRowId: currentModel.value?.id });
-        return true;
-      }
       case 'press':
         await pressChat();
         return true;
@@ -1496,30 +1664,20 @@ export function useChatStore() {
   async function loadGlobalApproval() {
     try {
       const r = await aiApi.getApprovalMode();
-      // 库里存的是原值。实验室总闸关着时 FULL-SEND 根本不生效（服务端也会把存量降回 default），
-      // 界面不能写着一个没在跑的危险档 —— 显示必须等于生效值
       const raw = r?.mode || 'default';
-      const masked = raw === 'fullsend' && !uiPrefs.state.fullSend ? 'default' : raw;
-      state.approvalGlobal = masked;
-      if (!state.approvalExplicit && !state.chatId) state.approvalMode = masked;
+      state.approvalGlobal = raw;
+      if (!state.approvalExplicit && !state.chatId) state.approvalMode = raw;
     } catch { /* 拿不到就沿用当前显示 */ }
   }
 
   /** 本会话显式选一个审批模式。会话还没 id（新会话没发过话）时先记在内存，第一条消息会把它落库 */
   async function setApprovalMode(mode) {
-    if (!['strict', 'default', 'exempt', 'fullsend'].includes(mode)) return;
+    if (!APPROVAL_MODES.includes(mode)) return;
     // FULL-SEND 什么都不问，所以换上去之前必须让人看清跳过了什么（他定的口径：弹一次确认）
     if (mode === 'fullsend') {
       const okGo = await confirmDialog(
-        'FULL-SEND 生效后，这一会话里的每一次操作都直接执行，不再弹审批卡。会一并跳过：\n'
-        + '· 权限黑名单 / 关键词与工具黑名单\n'
-        + '· 高权限底线（关机重启类命令、盘符与系统目录操作、全屏截取）\n'
-        + '· Computer Use 的进程/窗口放行\n'
-        + '· 项目根与工作目录边界（可以越级写到项目外的位置）\n'
-        + '· MCP 未声明只读 / 自声明破坏性的确认\n\n'
-        + '唯一还挡着的是 KHarness 自己的数据目录（主库 kh.db 里有真实密钥、日志、截图、撤销快照）。\n'
-        + '随时可以在同一个下拉里切回「默认审批」。',
-        { title: '切到 FULL-SEND', danger: true, okText: '切到这一档' }
+        exemptionWarning('chat'),
+        { title: '启用免除审批', danger: true, okText: '启用免除审批' }
       );
       if (!okGo) return;
     }
@@ -1623,7 +1781,7 @@ export function useChatStore() {
     if (!p?.id) return;
     const always = allow === 'always';
     const okFlag = always || allow === true;
-    if (always && !p.target) toast('该操作没有可固定的目标，将只允许本次', 'info', 2500);
+    if (always && !p.target) toast('该操作无固定目标，仅本次允许', 'info', 2500);
     // 卡片一律先出队再报错：服务端那半边的挂起项可能已经超时删掉了（审批超时 / 换页断流 / 后端重启），
     // 这时请求回 404。以前 404 会抛出去、卡片一条不减，于是每次点都弹一版全量报错窗且永远点不掉。
     state.approvals = state.approvals.filter((x) => x.id !== p.id);
@@ -1679,7 +1837,7 @@ export function useChatStore() {
 
   async function saveSkills(loaded) {
     if (!state.chatId) {
-      toast('先选择或新建会话再加载技能', 'warn');
+      toast('请先选择或新建会话', 'warn');
       return false;
     }
     await aiApi.setChatSkills(state.chatId, loaded);
@@ -1701,9 +1859,9 @@ export function useChatStore() {
    *  以前它连 disabled 都没有，90 秒里可以反复点。 */
   async function pressChat(modelRowId) {
     if (state.pressing) return;
-    if (!state.chatId) return toast('还没有会话，没有历史可压缩', 'warn', 4000);
+    if (!state.chatId) return toast('暂无会话，没有可压缩的历史', 'warn', 4000);
     const chatId = state.chatId;
-    if (state.busyChats[chatId]) return toast('本轮还在生成，先停止再压缩', 'warn', 4000);
+    if (state.busyChats[chatId]) return toast('生成中，请先停止', 'warn', 4000);
     state.pressing = true;
     state.pressingChatId = chatId;
     // 这张卡要钉在**按下按钮那一刻所属的那份消息数组**上：中途切了会话，
@@ -1711,22 +1869,27 @@ export function useChatStore() {
     const msgArr = state.messages;
     msgArr.push({
       id: null, role: 'assistant', content: '', reasoning: '',
-      steps: [{ type: 'compress', name: '压缩上下文', phase: 'start', manual: true, used: state.contextUsed, limit: state.contextLimit, percent: 0 }],
+      steps: [{ type: 'compress', name: '压缩上下文', phase: 'start', manual: true, used: state.contextUsed, limit: state.contextLimit, percent: 0, out: '', chars: 0 }],
       timeline: null, usage: null, model_name: '', unfinished: false, local: true,
     });
     // 必须从响应式数组里取引用：直接改推进去的那个原始对象不会触发渲染（Vue 只代理拿到的那条路径），
     // 表现就是「进度条一直转、数字永远停在按下那一刻」—— 有用例守着（client/__tests__/press-progress.test.js）
-    const card = () => msgArr[msgArr.length - 1]?.steps?.[0];
+    const entry = msgArr.at(-1);
+    const c = entry.steps[0];
     let failed = '';
     let result = null;
-    openPressStream({ chat_id: chatId, model_row_id: modelRowId || undefined }, {
+    const reportFailure = (e) => {
+      failed = String(e?.message || e);
+      Object.assign(c, { phase: 'failed', message: failed });
+    };
+    const stream = openPressStream({ chat_id: chatId, model_row_id: modelRowId || undefined }, {
       onEvent: (evt) => {
         if (evt.t !== 'compress') return;
-        const c = card();
-        if (c) {
-          if (evt.phase === 'running') c.elapsed_ms = evt.elapsed_ms;   // 心跳只更新用时，不改阶段
-          else Object.assign(c, evt);
-        }
+        if (evt.phase === 'running') {
+          c.elapsed_ms = evt.elapsed_ms;
+          if (evt.out) { c.out = (c.out || '') + evt.out; c.chars = evt.chars ?? c.out.length; c.streaming = true; }
+          if (evt.retry) { c.retry = true; c.note = evt.note || '正在重写摘要'; c.out = ''; }
+        } else Object.assign(c, evt);
         // 界面那一格用量只在「还在看这条会话」时跟着走，而且压完取的是压缩后的 after
         // （以前写的是 evt.used = 压缩**前**的量 —— 他报的「压完百分比一动不动」，第七十三轮 ②）
         if (state.chatId === chatId) {
@@ -1735,51 +1898,51 @@ export function useChatStore() {
           if (Number(evt.limit) > 0) state.contextLimit = Number(evt.limit);
           if (Number(evt.configured) > 0) state.contextConfigured = Number(evt.configured);
         }
-        if (evt.phase === 'failed') failed = evt.message || '压缩失败';
-        else result = evt;
+        if (evt.phase === 'failed') reportFailure(evt.message || '压缩失败');
+        else if (['done', 'cancelled', 'skipped'].includes(evt.phase)) result = evt;
       },
-      // 校验类失败（没模型 / 会话不存在）服务端回的是 JSON，openStreamAt 会把它变成 onError
-      onError: (e) => {
-        failed = String(e?.message || e);
-        const c = card();
-        if (c) Object.assign(c, { phase: 'failed', message: failed });
-      },
-      onDone: async () => {
-        state.pressing = false;
-        state.pressingChatId = 0;
-        if (state.chatId !== chatId) return;   // 中途切了会话：用量与消息都不许再动（别把那边的拉掉）
-        if (result?.after != null) state.contextUsed = result.after;
-        await openChat(chatId);
-        // 压缩期间攒下的话现在放行（占用解除，成败都一样，别让它们烂在队列里）
-        await flushQueue(chatId);
-        if (failed) return toastErr(new Error(failed), '压缩失败');
-        if (result?.phase === 'cancelled') return toast(result.message || '已取消压缩，历史保持原样', 'info', 4000);
-        if (result?.phase === 'skipped') return toast(result.message || '没有可压缩的内容', 'warn');
-        const arch = result?.archived ?? 0;
-        const chars = result?.chars ?? 0;
-        const after = result?.after;
-        toast(`已压缩：归档 ${arch} 条、摘要 ${chars} 字${after != null ? `，上下文降到 ${after}/${state.contextLimit || '?'}` : ''}`, 'success', 6000);
-        return undefined;
-      },
+      onError: reportFailure,
+      onAbort: () => { Object.assign(c, { phase: 'cancelled' }); result = { phase: 'cancelled' }; },
     });
-    return undefined;
+    try {
+      await stream.done;
+      if (!failed && !result) reportFailure('压缩连接结束，没收到最终结果');
+      if (state.chatId !== chatId) return;
+      if (result?.phase === 'done' && !failed) {
+        const seq = openSeq + 1;
+        try { await openChat(chatId, { flush: false }); }
+        catch (e) { toastErr(e, '压缩已完成，刷新会话失败'); }
+        if (seq !== openSeq || state.chatId !== chatId) return;
+        // 不把 A 的压缩卡加到用户刚切过去的 B，也不把排队消息插到卡片前面。
+        if (!state.messages.includes(entry)) state.messages.push(entry);
+        if (result.after != null) state.contextUsed = result.after;
+      }
+      if (failed) return toastErr(new Error(failed), '压缩失败');
+      if (result.phase === 'cancelled') return toast(result.message || '已取消压缩', 'info', 4000);
+      if (result.phase === 'skipped') return toast(result.message || '没有可压缩的内容', 'warn');
+      toast(`已压缩：归档 ${result.archived ?? 0} 条、摘要 ${result.chars ?? 0} 字`, 'success', 6000);
+    } finally {
+      state.pressing = false;
+      state.pressingChatId = 0;
+      if (state.chatId === chatId) void flushQueue(chatId);
+    }
   }
 
   /** 取消正在跑的压缩（手动 / 自动都能取消）：只中止摘要那一发上游请求，历史原样保留。
    *  以前压缩一旦开跑就只能等 —— 界面上连一颗能点的按钮都没有（他这轮点名的那条）。 */
   async function cancelPress() {
     const chatId = state.pressingChatId || state.chatId;
-    if (!chatId) return toast('还没有会话', 'warn', 3000);
+    if (!chatId) return toast('请先选择会话', 'warn', 3000);
     try {
       const d = await aiApi.cancelPress({ chat_id: chatId });
-      toast(d?.message || (d?.cancelled ? '已取消压缩' : '当前没有在跑的压缩'), d?.cancelled ? 'success' : 'info', 4000);
+      toast(d?.message || (d?.cancelled ? '已取消压缩' : '当前无进行中的压缩'), d?.cancelled ? 'success' : 'info', 4000);
     } catch (e) {
       toastErr(e, '取消压缩失败');
     }
   }
 
   async function setContext(limit) {
-    if (!state.chatId) return toast('还没有会话，无法设定上下文窗口', 'warn', 4000);
+    if (!state.chatId) return toast('请先选择会话', 'warn', 4000);
     const chatId = state.chatId;
     // 窗口数字本地就能定：先立刻写进状态，右侧百分比当场按新分母重算。
     // 以前要等服务端那趟「设窗口 + 顺手压缩」（可能几十秒）回来才动，看着就像「没生效，得强刷」。
@@ -1807,6 +1970,13 @@ export function useChatStore() {
       await openChat(chatId);   // 压过了：历史条数变了，不重拉一遍界面还是旧的
       if (d.compressed.error) toastErr(new Error(d.compressed.error), '窗口已改，但压缩失败');
       else toast('窗口已更新，并压缩了一轮历史', 'success');
+    }
+    /* 到了压缩线：服务端只把窗口落地，压缩交给 /chat/press（SSE）。
+     * 这样「设窗口顺带压缩」这件事一样会发生，但过程中看得到实时摘要正文、也能点取消 ——
+     * 原来它是在这个请求里同步压的，一等就是几分钟，界面上一个字都没有。 */
+    if (d && d.compress_pending) {
+      if (state.chatId !== chatId) return;
+      return pressChat();
     }
   }
 
@@ -1846,8 +2016,169 @@ export function useChatStore() {
     return list;
   }
 
-  return {
+  /* ── 订阅服务端全局事件流：别的端（手机）发起的那一轮，这里也要实时看到 ──────────
+   *
+   * 为什么必须有这条：一轮生成由**发起方**的 HTTP 请求驱动，SSE 只写给发起方。
+   * 手机发消息时，电脑端这边既没有 SSE 也没有任何通知 —— 表现就是「状态一直就绪、
+   * 什么都看不到」，等落库再轮询也只能看到最终结果、看不到流式。
+   *
+   * 服务端在 /chat 的每一帧上顺带广播一份（见 utils/aibroadcast.js），这里订它；
+   * 自己发起的那一轮带 from=desktop，直接跳过（自己那条已经有 SSE 了）。
+   */
+  /** 列表页订阅它来重拉会话列表（别的端新建/删除了会话） */
+  const reloadChatsSignal = ref(0);
+  let peerStream = null;
+  /* 本端发起过的轮次 id（服务端在 SSE 响应头 X-KH-Run-Id 里回）。全局事件流里带同样
+     run_id 的帧是本端的回声，必须丢掉 —— 光靠 x-kh-client 头不够，头一旦被代理吞掉，
+     同一轮就会被本地 SSE 和事件流各渲染一遍，界面里叠出好几张一样的回复。 */
+  const selfRuns = [];
+  const rememberSelfRun = (id) => {
+    if (!id || selfRuns.includes(id)) return;
+    selfRuns.push(id);
+    if (selfRuns.length > 60) selfRuns.shift();
+  };
+  let peerLive = null;
+  let peerCtx = null;
+  /** run_id → 这一轮的气泡。同一轮被推到多次（重连/重复广播）时复用，不再新建第二个 */
+  const peerByRun = new Map();
+
+  function ensurePeerStream() {
+    if (peerStream || typeof EventSource === 'undefined') return;
+    peerStream = new EventSource('/api/ai/events');
+    peerStream.onmessage = (e) => {
+      let p = null;
+      try { p = JSON.parse(e.data); } catch (err) { return; }
+      // 全局审批事件不带 chat_id（chat_id=0），别把它一并丢掉
+      if (!p || !p.evt) return;
+      if (!p.chat_id && p.evt.t !== 'approval') return;
+      if (p.from === 'desktop') return;                                  // 自己发起的
+      if (p.run_id && selfRuns.includes(p.run_id)) return;               // 自己这轮的回声
+      const t = p.evt.t;
+
+      /* 控制类事件：不是某一轮生成的帧，而是「这条会话本身变了」。
+         以前这些全都靠「重进会话」才刷新，现在收到就当场改。 */
+      if (t === 'chat_created') {
+        reloadChatsSignal.value = reloadChatsSignal.value + 1;   // 列表页据此重拉
+        return;
+      }
+      if (t === 'chat_deleted') {
+        if (Number(p.chat_id) === Number(state.chatId)) {
+          // 正开着被删掉：清空并把「这条没了」交给页面去回到列表
+          state.messages = [];
+          state.deletedChatId = Number(p.chat_id);
+        }
+        reloadChatsSignal.value = reloadChatsSignal.value + 1;
+        return;
+      }
+      if (t === 'stopped') {
+        if (Number(p.chat_id) === Number(state.chatId)) {
+          // 别的端按了停止：这一轮在服务端已经中止，本地别再把「重度中」挂着
+          peerLive = null;
+          peerCtx = null;
+          const next = { ...state.busyChats };
+          delete next[String(state.chatId)];
+          state.busyChats = next;
+          const own = streams.get(state.chatId);
+          if (own) { try { own.abort(); } catch (e) { /* 已经停了 */ } }
+        }
+        return;
+      }
+      if (t === 'retract') {
+        if (Number(p.chat_id) === Number(state.chatId)) {
+          // 另一端撤回了提问：本地把那条及其之后一并抹掉，再按服务端结果校正
+          const mid = Number(p.evt.message_id) || 0;
+          if (mid > 0) {
+            const keep = state.messages.filter((m) => !(Number(m.id) >= mid));
+            if (keep.length !== state.messages.length) state.messages = keep;
+          }
+          // 那一轮如果还挂着（流没停、气泡还在长），必须一起收掉：
+          // 否则撤掉提问之后，屏幕上还剩一张 AI 气泡在继续产出（看着像「撤回没生效」）
+          const own = streams.get(Number(p.chat_id));
+          if (own) { try { own.abort(); } catch (e) { /* 已经停了 */ } streams.delete(Number(p.chat_id)); }
+          peerLive = null;
+          peerCtx = null;
+          const busyNext = { ...state.busyChats };
+          delete busyNext[String(state.chatId)];
+          state.busyChats = busyNext;
+          openChat(Number(p.chat_id)).catch(() => {});
+        }
+        return;
+      }
+      if (t === 'approval') {
+        // 另一端（手机）改了全局审批等级：头顶那排按钮直接跟着走
+        if (p.evt.scope === 'global' && p.evt.mode) {
+          state.approvalGlobal = p.evt.mode;
+          // 本会话没有显式选过等级时，显示的就是全局那档
+          if (!state.approvalExplicit) state.approvalMode = p.evt.mode;
+        }
+        return;
+      }
+      if (t === 'config') {
+        if (Number(p.chat_id) === Number(state.chatId)) {
+          applyChatMeta(p.evt.chat || {});
+          if (p.evt.approval_effective) state.approvalMode = p.evt.approval_effective;
+        }
+        return;
+      }
+
+      if (Number(p.chat_id) !== Number(state.chatId)) return;             // 不是屏幕上这条
+      // 对端发起的那一轮：本地没有「自己点发送」那一刻，用户气泡得从 chat 帧的 user_content 补出来，
+      // 否则屏幕上只有 AI 在自言自语（他报的「发消息用户侧气泡不同步」）。
+      if (t === 'chat' && typeof p.evt.user_content === 'string' && p.evt.user_content) {
+        // 去重按 user_message_id 而不是「最后一条是不是同内容」：
+        // 流式过程中 AI 已经吐了半句时最后一条是 assistant，旧写法会再插一条同样的提问
+        //（看着像「发出去了两遍」，还会把消息序打乱）。
+        const uid = Number(p.evt.user_message_id) || 0;
+        const exists = uid > 0
+          ? state.messages.some((m) => Number(m.id) === uid)
+          : (state.messages[state.messages.length - 1] || {}).content === p.evt.user_content;
+        if (!exists) pushMessage({ role: 'user', content: p.evt.user_content, id: uid || null, prompt_bypass: p.evt.user_prompt_bypass ? 1 : 0 });
+      }
+      const rid = String(p.run_id || '');
+      if (!peerLive && rid && peerByRun.has(rid)) peerLive = peerByRun.get(rid);   // 同一轮的重播
+      if (!peerLive) {
+        // 第一帧就建一张「AI 正在说话」的卡片，并把这轮挂进 busyChats ——
+        // 界面那个「就绪」就是读 busyChats 的，不设它状态永远不动
+        peerLive = {
+          role: 'assistant', content: '', reasoning: '', steps: [],
+          usage: null, model_name: '', unfinished: false,
+          _buf: [], _bufQueued: false,
+        };
+        pushMessage(peerLive);
+        // 必须从响应式数组里取回代理引用：直接改推进去的那个原始对象不会触发渲染
+        // （Vue 只代理从 state 拿到的路径）。这个坑仓库里早有注释，我在这里又踩了一次 ——
+        // 表现就是「AI 气泡建出来了，但一直是空的」。
+        peerLive = state.messages[state.messages.length - 1];
+        if (rid) peerByRun.set(rid, peerLive);
+        peerCtx = { chatId: state.chatId };
+        state.busyChats = { ...state.busyChats, [String(state.chatId || 'tmp')]: true };
+        state.lastEventAt = Date.now();
+      }
+      try { handleEvent(p.evt, peerLive, peerCtx); } catch (err) { console.warn('[peer-stream] 帧处理失败', p.evt && p.evt.t, err); }
+      if (t === 'done' || t === 'error' || t === 'end') {
+        // 这一轮什么都没产出（比如刚建气泡就被撤回/停掉）：把空气泡从列表里摘掉，
+        // 否则多来几次屏幕上就堆一串只有「AI」两个字的空壳
+        if (peerLive && !peerLive.content && !peerLive.reasoning && !(peerLive.steps || []).length) {
+          const i = state.messages.indexOf(state.messages.find((m) => m === peerLive));
+          if (i >= 0) state.messages.splice(i, 1);
+        }
+        if (rid) peerByRun.delete(rid);
+        peerLive = null; peerCtx = null;
+        const next = { ...state.busyChats };
+        delete next[String(state.chatId || 'tmp')];
+        state.busyChats = next;
+      }
+    };
+    // EventSource 断线自己会重连，这里不用管
+    peerStream.onerror = () => {};
+  }
+
+  // 应用一启动就订阅（幂等）：不必等用户点进某条会话
+  try { ensurePeerStream(); } catch (e) { /* 非浏览器环境忽略 */ }
+
+  _storeInstance = {
     state,
+    reloadChatsSignal,
     activeChat,
     activeProject,
     freeChats,
@@ -1862,6 +2193,7 @@ export function useChatStore() {
     refreshModels,
     refreshTasks,
     openChat,
+    loadEarlier,
     newProject,
     editProject,
     newChat,
@@ -1871,6 +2203,10 @@ export function useChatStore() {
     openInExplorer,
     send,
     stop,
+    removeQueued,
+    updateQueued,
+    moveQueued,
+    interjectQueued,
     // SSE 事件分发器：正常只有 send() 内部在调，导出是为了给测试直接灌事件序列
     // （#243 那条「思考被 note 切成两段」只能从这一层验）
     handleEvent,
@@ -1898,4 +2234,5 @@ export function useChatStore() {
     filesFromMessages,
     historyFromMessages,
   };
+  return _storeInstance;
 }

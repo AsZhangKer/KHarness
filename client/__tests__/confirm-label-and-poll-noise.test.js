@@ -99,7 +99,10 @@ describe('后台长轮询不许刷报错窗', () => {
     expect(line).toBeTruthy();
     expect(line).toMatch(/silent:\s*true/);
     const ms = Number((line.match(/timeout:\s*(\d+)/) || [])[1]);
-    expect(ms).toBeGreaterThanOrEqual(60000);
+    const poll = fs.readFileSync(path.resolve(SRC, '../../server/utils/inapp.js'), 'utf8');
+    const serverMs = Number(poll.match(/const POLL_HOLD = (\d+)/)?.[1]);
+    expect(serverMs).toBeGreaterThan(0);
+    expect(ms - serverMs).toBeGreaterThanOrEqual(5000);
   });
 
   it('另两条长轮询（Computer Use 事件流）也保持 silent', () => {

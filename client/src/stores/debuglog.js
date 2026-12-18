@@ -24,6 +24,24 @@ const state = reactive({
 });
 
 let es = null;
+let openGeneration = 0;
+let incoming = [];
+let flushTimer = null;
+function queueLine(line) {
+  incoming.push(line);
+  if (flushTimer != null) return;
+  flushTimer = setTimeout(() => {
+    flushTimer = null;
+    const batch = incoming;
+    incoming = [];
+    for (const record of batch) pushLine(record);
+  }, 32);
+}
+function cancelFlush() {
+  clearTimeout(flushTimer);
+  flushTimer = null;
+  incoming = [];
+}
 let localSeq = 0;
 let detachWebLog = null;
 // 快照与实时流会重几条（订阅那刻服务端把历史也发一遍），按 id 去重；
@@ -69,7 +87,7 @@ function connect() {
     let j = null;
     try { j = JSON.parse(ev.data); } catch (e) { return; }
     if (j?.t === 'hello') { state.connected = true; state.version = j.version || state.version; return; }
-    if (j?.t === 'log') pushLine(j.line);
+    if (j?.t === 'log') queueLine(j.line);
   };
 }
 
@@ -79,24 +97,29 @@ function disconnect() {
 }
 
 async function open() {
+  const generation = ++openGeneration;
   state.open = true;
   if (!detachWebLog) detachWebLog = addErrLogSink(onWebLog);
   try {
     const { aiApi } = await import('../api');
     const r = await aiApi.debugLogs(800);
+    if (generation !== openGeneration) return;
     for (const line of (r?.lines || [])) pushLine(line);
     state.version = r?.version || state.version;
   } catch (e) { /* 正式版或后端没起来：窗照样开，只是空的 */ }
-  connect();
+  if (generation === openGeneration) connect();
 }
 
 function close() {
   state.open = false;
+  ++openGeneration;
+  cancelFlush();
   disconnect();
   if (detachWebLog) { detachWebLog(); detachWebLog = null; }
 }
 
 async function clear() {
+  cancelFlush();
   state.lines.splice(0, state.lines.length);
   ids.clear();          // 服务端重新发同一批时要认得出来不是重复
   try {
@@ -137,14 +160,14 @@ function textOf(list) {
 }
 
 /**
- * 「调试」板块只在开发版出现，判据就一条：关于页上那串版本号结尾带 d。
- * 不在这里再问一遍环境变量 —— 界面显示的和他点到的必须是同一件事。
+ * 启动时总是先隐藏调试：无论正式版还是开发版，都要在 设置 → 关于 连点版本号五次才临时开启，
+ * 下一次启动（前端重新加载）自动恢复隐藏。这里只记版本号，不再用版本号结尾是否带 d 自动打开。
  */
 export function readAppInfoForDev() {
   return import('../api').then(({ settingsApi }) => settingsApi.appInfo())
     .then((i) => {
       const display = String(i?.display || '');
-      debugLog.setDev(display.endsWith('d'), display);
+      debugLog.setDev(false, display);
       return !!i;
     })
     .catch(() => false);

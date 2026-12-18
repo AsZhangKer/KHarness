@@ -18,7 +18,19 @@ export default defineConfig({
       { test: { name: 'server', environment: 'node', include: ['server/__tests__/**/*.test.js'] } },
       {
         root: 'client',
-        plugins: [vue()],
+        plugins: [
+          {
+            name: 'test-source-reading',
+            enforce: 'pre',
+            resolveId(id, importer) {
+              // These tests run in Node, even when Vue sees a simulated browser.
+              if (importer?.includes('/__tests__/') && /^(?:node:)?(?:fs|path)$/.test(id)) {
+                return { id: id.startsWith('node:') ? id : `node:${id}`, external: true };
+              }
+            },
+          },
+          vue(),
+        ],
         // 组件模板里的绝对资源（<img src="/icon.png">）在这里会被当成模块去 fs 读，
         // root 挪到 client/ 之后它拼出的是 file:///icon.png —— 直接炸。指到 public 里那份真文件。
         resolve: {

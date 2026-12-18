@@ -83,18 +83,18 @@ afterAll(async () => {
 }, 20000);
 
 describe('并发上限读设置（subagent_max_parallel）', () => {
-  it('库里没种过这一项时是 5，不是以前写死的 4', () => {
+  it('库里没种过这一项时是 0（不限）', () => {
     clearCap();
-    expect(subagent.maxParallelPerChat()).toBe(5);
+    expect(subagent.maxParallelPerChat()).toBe(0);
   });
 
   it('0 / 3 / 空串 / 非数各按口径来（0 是有效值「不限」，不能被当成没填）', () => {
     setCap('0'); expect(subagent.maxParallelPerChat()).toBe(0);
     setCap('3'); expect(subagent.maxParallelPerChat()).toBe(3);
     setCap('12'); expect(subagent.maxParallelPerChat()).toBe(12);
-    setCap(''); expect(subagent.maxParallelPerChat()).toBe(5);
-    setCap('abc'); expect(subagent.maxParallelPerChat()).toBe(5);
-    setCap('-1'); expect(subagent.maxParallelPerChat()).toBe(5);
+    setCap(''); expect(subagent.maxParallelPerChat()).toBe(0);
+    setCap('abc'); expect(subagent.maxParallelPerChat()).toBe(0);
+    setCap('-1'); expect(subagent.maxParallelPerChat()).toBe(0);
   });
 
   it('上限 2 时第三颗被拒，且错误文案指向设置页那一条', () => {
@@ -125,7 +125,7 @@ describe('并发上限读设置（subagent_max_parallel）', () => {
 
   it('改完立刻生效，不用重启（同一进程内连续两次取值不一样）', () => {
     clearCap();
-    expect(subagent.maxParallelPerChat()).toBe(5);
+    expect(subagent.maxParallelPerChat()).toBe(0);
     setCap('1');
     expect(subagent.maxParallelPerChat()).toBe(1);
     clearCap();
@@ -166,7 +166,7 @@ describe('名称不许为空（侧栏卡片只显示名称）', () => {
     const src = fs.readFileSync(path.resolve(__dirname, '../utils/extools.js'), 'utf8');
     const run = src.slice(src.indexOf('agent_run: {'), src.indexOf('agent_wait: {'));
     expect(run).toMatch(/name: \{ type: 'string', required: true/);
-    expect(run).toMatch(/上限默认 5 个/);
+    expect(run).toMatch(/上限默认 0 个/);
     expect(run).not.toMatch(/本会话同时在跑的上限 4 个/);
   });
 });

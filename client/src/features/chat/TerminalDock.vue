@@ -11,7 +11,7 @@
       <div v-if="!st.open && ef" class="tabq td-slot" :style="{ left: pillLeft }">
         <button
           type="button"
-          :title="st.sessions.length ? `${st.sessions.length} 个终端会话，点开浮出终端窗口` : '打开终端（本地 cmd / PowerShell / Git Bash，远程 SSH shell，可开多个标签）'"
+          :title="st.sessions.length ? `${st.sessions.length} 个终端会话` : '打开终端'"
           @click="term.toggle(true)"
         >
           <i class="fas fa-terminal"></i>
@@ -24,7 +24,7 @@
         class="td-pill"
         type="button"
         :style="{ left: pillLeft }"
-        :title="st.sessions.length ? `${st.sessions.length} 个终端会话，点开浮出终端窗口` : '打开终端（本地 cmd / PowerShell / Git Bash，远程 SSH shell，可开多个标签）'"
+        :title="st.sessions.length ? `${st.sessions.length} 个终端会话` : '打开终端'"
         @click="term.toggle(true)"
       >
         <i class="fas fa-terminal"></i>
@@ -35,8 +35,8 @@
 
     <Transition name="tdk" @after-enter="onPanelShown">
       <section v-show="st.open" class="td" :style="panelStyle">
-        <div class="td-grip" title="拖动调整终端浮窗高度" @mousedown.prevent="startGrip"></div>
-        <header class="td-bar" title="拖动边缘可移动窗口位置" @mousedown="startPanelDrag">
+        <div class="td-grip" title="拖动调整高度" @mousedown.prevent="startGrip"></div>
+        <header class="td-bar" title="拖动移动窗口" @mousedown="startPanelDrag">
           <button class="icon-btn sm" type="button" title="收起" @click="term.toggle(false)">
             <i class="fas fa-angles-down"></i>
           </button>
@@ -60,7 +60,7 @@
           </div>
           <span class="grow"></span>
           <KDropdown :items="newItems" :model-value="''" label="新建终端" width="250px" :disabled="st.loading" @change="onNew" />
-          <button class="icon-btn sm" type="button" title="选项卡" @click="toggleSettings">
+          <button class="icon-btn sm" type="button" title="终端设置" aria-label="终端设置" @click="toggleSettings">
             <i class="fas fa-sliders"></i>
           </button>
           <button class="icon-btn sm" type="button" title="刷新会话列表" @click="term.refreshList()">
@@ -75,7 +75,7 @@
             :key="s.id"
             v-show="s.id === st.activeId"
             class="td-host"
-            title="右键：有选区就复制、没选区就粘贴（Ctrl+Shift+C / V 同义）；标签右键可一次复制全部输出"
+            title="右键打开终端菜单。Ctrl+C 有选区时复制，否则中断；Ctrl+V 粘贴；Ctrl+Shift+A 全选输出。"
             :ref="(el) => bindSession(s.id, el)"
           ></div>
           <div v-if="!st.sessions.length" class="td-empty muted">
@@ -97,10 +97,22 @@
         :style="{ left: menuPos.x + 'px', top: menuPos.y + 'px' }"
         @contextmenu.prevent="term.closeMenu()"
       >
-        <button type="button" @click="doCopyAll"><i class="fas fa-clipboard"></i> 复制全部输出</button>
-        <button type="button" @click="doRename"><i class="fas fa-pen"></i> 重命名</button>
-        <button type="button" @click="doExport"><i class="fas fa-file-export"></i> 导出</button>
-        <button type="button" class="danger" @click="doClose"><i class="fas fa-xmark"></i> 关闭</button>
+        <template v-if="st.menu.kind === 'output'">
+          <button type="button" :disabled="!st.menu.selected" @click="doAction('copy')">复制选中内容</button>
+          <button type="button" :disabled="!activeAlive" @click="doAction('paste')">粘贴</button>
+          <button type="button" @click="doAction('selectAll')">全选输出</button>
+          <button type="button" @click="doCopyAll">复制全部输出</button>
+          <button type="button" @click="doAction('top')">滚到顶部</button>
+          <button type="button" @click="doAction('bottom')">滚到底部</button>
+          <button type="button" @click="doAction('clear')">清除屏幕上的输出</button>
+          <button type="button" :disabled="!activeAlive" @click="doAction('interrupt')">发送中断（Ctrl+C）</button>
+        </template>
+        <template v-else>
+          <button type="button" @click="doCopyAll"><i class="fas fa-clipboard"></i> 复制全部输出</button>
+          <button type="button" @click="doRename"><i class="fas fa-pen"></i> 重命名</button>
+          <button type="button" @click="doExport"><i class="fas fa-file-export"></i> 导出</button>
+          <button type="button" class="danger" @click="doClose"><i class="fas fa-xmark"></i> 关闭</button>
+        </template>
       </div>
 
       <div v-if="st.settings" class="ctx-mask" @mousedown="st.settings = false"></div>
@@ -112,7 +124,7 @@
       >
         <div class="td-set-row">
           <label class="lb">字体</label>
-          <input v-model="prefs.termFont" class="nu-input sm grow" list="kh-term-fonts" placeholder="留空 = 默认等宽" @change="term.applyFont()" />
+          <input v-model="prefs.termFont" class="nu-input sm grow" list="kh-term-fonts" placeholder="留空 = 默认（优先 Cascadia Mono）" @change="term.applyFont()" />
           <datalist id="kh-term-fonts">
             <option v-for="f in fontList" :key="f" :value="f"></option>
           </datalist>
@@ -169,6 +181,7 @@ const customList = ref([]);
 const bodyEl = ref(null);
 
 const ptyBlocked = computed(() => st.options && st.options.pty_ok === false);
+const activeAlive = computed(() => st.sessions.some(s => s.id === st.activeId && s.alive));
 const fontList = computed(() => st.fonts || []);
 /** 终末地：收起那颗按母本 ai/WINDOW/整体 · hk设计 第 138–139 行的 .tabq 画；面板（.term）不搬 */
 const ef = computed(() => themeState.id === 'endfield');
@@ -176,7 +189,8 @@ const ef = computed(() => themeState.id === 'endfield');
 const menuPos = computed(() => {
   const m = st.menu || { x: 0, y: 0 };
   // 贴着窗口右/下边缘时把菜单挪进来，别让「关闭」只剩半截能点
-  return { x: Math.min(m.x, window.innerWidth - 260), y: Math.min(m.y, window.innerHeight - 150) };
+  const height = m.kind === 'output' ? 290 : 150;
+  return { x: Math.max(8, Math.min(m.x, window.innerWidth - 220)), y: Math.max(8, Math.min(m.y, window.innerHeight - height)) };
 });
 
 /** 当前会话挂的远程主机：有 = 远程项目，初始终端开在那台机器上 */
@@ -193,10 +207,11 @@ const newItems = computed(() => {
   const o = st.options || {};
   const items = [];
   for (const s of o.shells || []) {
-    items.push({ value: `local:${s.id}`, label: s.detected ? `本地 · ${s.label}` : `本地 · ${s.label}（未检测到）` });
+    items.push({ value: `local:${s.id}`, disabled: !s.detected || o.pty_ok === false,
+      label: s.detected ? `本地 · ${s.label}` : `本地 · ${s.label}（未检测到）` });
   }
   for (const h of o.hosts || []) items.push({ value: `remote:${h.id}`, label: `远程 · ${h.name}（${h.username}@${h.host}）` });
-  if (!items.length) items.push({ value: '', label: '加载中…' });
+  if (!items.length) items.push({ value: '', label: '加载中…', disabled: true });
   return items;
 });
 
@@ -226,6 +241,7 @@ function bindSession(id, el) {
 /** 弹起动画走完再量一次：transform 期间容器尺寸没变，ResizeObserver 不会替我们触发 fit */
 function onPanelShown() {
   term.fitActive();
+  if (!st.settings && !st.menu) term.focusActive();
 }
 
 /**
@@ -306,6 +322,14 @@ function startPanelDrag(e) {
 watch(() => st.open, (v) => { if (v) panelPos.value = null; });
 
 /** 标签右键菜单里的「复制全部输出」：整块缓冲区（含回滚）一次进剪贴板 */
+function doAction(action) {
+  const id = st.menu?.id;
+  term.closeMenu();
+  if (!id) return;
+  term.focusActive();
+  void term.terminalAction(id, action);
+}
+
 function doCopyAll() {
   const id = st.menu?.id;
   term.closeMenu();
@@ -408,7 +432,9 @@ onUnmounted(() => {
 
 watch(() => st.activeId, async () => {
   await nextTick();
+  if (!st.open) return;
   term.fitActive();
+  if (!st.settings && !st.menu) term.focusActive();
 });
 
 // 展开抽屉：一个终端都没有就按当前项目（本地用设置里的 Shell / 远程用挂的那台机器）自动开一个
@@ -420,9 +446,10 @@ watch(() => st.open, async (on) => {
     ro.observe(bodyEl.value);
   }
   await term.refreshList();
-  if (!st.sessions.length) await term.openDefault({ remoteHost: remoteHost.value, cwd: store.state.cwd });
+  if (!st.open) return;
+  if (!st.sessions.length && !st.loading) await term.openDefault({ remoteHost: remoteHost.value, cwd: store.state.cwd });
   await nextTick();
-  term.fitActive();
+  if (st.open) term.fitActive();
 });
 </script>
 
@@ -470,7 +497,9 @@ watch(() => st.open, async (on) => {
   flex-direction: column;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  background: var(--bg);
+  --td-surface: rgb(from var(--codex-panel, var(--bg-elev)) r g b / 1);
+  background: var(--bg-elev);
+  background: var(--td-surface);
   box-shadow: var(--shadow);
   overflow: hidden;
 }
@@ -501,7 +530,7 @@ watch(() => st.open, async (on) => {
   display: inline-flex; align-items: center; gap: 6px;
   padding: 3px 8px; border-radius: 999px;
   border: 1px solid var(--border);
-  background: var(--bg);
+  background: var(--codex-active, var(--bg-panel));
   font-size: 11px; color: var(--text-2);
   max-width: 190px;
 }
@@ -513,41 +542,20 @@ watch(() => st.open, async (on) => {
 .td-tab .dead-i { color: var(--warn, #c9a227); font-size: 10px; }
 .td-none { font-size: 11px; padding: 0 6px; }
 .td-body { flex: 1; min-height: 0; position: relative; padding: 4px 8px 8px; }
-/* ---- 云母·蓝 / 云母·紫：终端浮窗改磨砂玻璃 ------------------------------------
-   面板本身是半透明的（--bg），但 xterm 的 .xterm-viewport 默认刷了一层不透明黑，
-   不挑明它，浮窗永远是一块贴在极光上的黑板。
-   挑明之后靠 backdrop-filter 把底下的极光糊成一片柔光，再叠一层主题色渐变：
-   字仍落在足够深的底上（对比度没丢），但能看出是玻璃不是墨。
-   只给这两套主题加 —— 亮色主题下面板是浅的，透明掉 viewport 会让 xterm 的浅色字看不见。 */
-:root[data-theme='aurora-blue'] .td,
-:root[data-theme='aurora-purple'] .td {
-  background: linear-gradient(180deg, rgba(18, 28, 48, 0.34), rgba(8, 13, 24, 0.5));
-  /* 只写不带前缀的那一条：和 -webkit- 版一起写，构建时的 CSS 压缩会把不前缀的当成重复项丢掉，
-     而 Chromium 早就不认 -webkit-backdrop-filter 了 —— 结果是模糊整个失效，玻璃变回黑板子。 */
-  backdrop-filter: blur(26px) saturate(165%);
-  border-color: var(--border-strong);
+/* The panel and xterm use the same opaque theme surface. Don't stack a second black canvas. */
+.td-host {
+  position: absolute; inset: 4px 8px 8px; overflow: hidden;
+  background-color: inherit;
+  caret-color: var(--accent);
 }
-:root[data-theme='aurora-purple'] .td {
-  background: linear-gradient(180deg, rgba(28, 18, 50, 0.34), rgba(12, 8, 26, 0.5));
-}
-:root[data-theme='aurora-blue'] .td :deep(.xterm-viewport),
-:root[data-theme='aurora-purple'] .td :deep(.xterm-viewport) {
-  background: transparent !important;
-}
-:root[data-theme='aurora-blue'] .td-tab,
-:root[data-theme='aurora-purple'] .td-tab { background: var(--bg-panel); }
-/* 关掉动画的人也不想要每帧重算的高斯模糊 */
-  
-  html[data-motion='off'] :root[data-theme='aurora-blue'] .td,
-
-  html[data-motion='off'] :root[data-theme='aurora-purple'] .td{ backdrop-filter: none; }
-
-.td-host { position: absolute; inset: 4px 8px 8px; overflow: hidden; }
+.td-body { background-color: inherit; }
 .td-empty { position: absolute; inset: 8px; display: flex; align-items: center; justify-content: center; font-size: 12px; text-align: center; padding: 0 24px; }
 .td-warn { padding: 6px 10px; font-size: 11px; color: var(--danger); border-top: 1px solid var(--border-soft); }
 .grow { flex: 1; }
 
-.td-menu { z-index: 121; }
+.td-menu { z-index: 121; max-height: calc(100vh - 16px); overflow-y: auto; }
+.td-menu button:disabled { opacity: .45; cursor: not-allowed; }
+.td-menu button:disabled:hover { background: transparent; color: var(--text-2); }
 .td-set {
   /* 位置由 setStyle 现算（跟着浮窗右上角走），这里只定尺寸与外观 */
   position: fixed;

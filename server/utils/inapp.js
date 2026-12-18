@@ -80,7 +80,8 @@ function call(name, args, timeoutMs = PENDING_TTL) {
 }
 
 /** 窗口那头取下一个动作（没动作就挂住一会儿，避免空转请求） */
-function poll() {
+function poll(signal) {
+  if (signal?.aborted) return Promise.resolve(null);
   lastPollAt = Date.now();
   if (queue.length) { deliveredAt = Date.now(); return Promise.resolve(queue.shift()); }
   return new Promise((resolve) => {
@@ -93,12 +94,16 @@ function poll() {
       stale.resolve(null);
     }
     const entry = { resolve: null, timer: null };
+    const cancel = () => entry.resolve(null);
     entry.resolve = (v) => {
+      clearTimeout(entry.timer);
+      signal?.removeEventListener('abort', cancel);
       if (holder === entry) holder = null;
       resolve(v);
     };
-    entry.timer = setTimeout(() => { if (holder === entry) holder = null; resolve(null); }, POLL_HOLD);
+    entry.timer = setTimeout(cancel, POLL_HOLD);
     holder = entry;
+    signal?.addEventListener('abort', cancel, { once: true });
   });
 }
 

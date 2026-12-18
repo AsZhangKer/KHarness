@@ -9,6 +9,12 @@ const netclient = require('./netclient');
 // 这个模块是所有上游请求的必经之路（聊天、压缩、跑分、拉列表、ping、侧栏、子智能体、监工、托管都过它），
 // 所以在它被 require 的时候就把连接策略装上 —— 装在这里比装在 index.js 更保险：
 // 任何一条能打到上游的路径，必然先加载过这里。
+// 先读设置里的「上游响应超时」（默认 600 秒），再装：undici 的超时是建 Agent 时定的，
+// 装完再改就得重建 Agent（setUpstreamTimeoutMs 负责这件事）。
+try {
+  const v = parseInt((db.prepare("SELECT value FROM settings WHERE key = 'upstream_timeout_sec'").get() || {}).value, 10);
+  if (Number.isInteger(v) && v > 0) netclient.setUpstreamTimeoutMs(v * 1000);
+} catch (e) { /* 旧库没有这条设置就用默认值 */ }
 netclient.install();
 
 let cachedDisabled = null;

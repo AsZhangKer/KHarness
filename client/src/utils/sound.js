@@ -8,7 +8,9 @@ export function configureSound({ enabled, volume } = {}) {
   if (enabled !== undefined) audio.enabled = !!enabled;
   if (volume !== undefined) {
     const v = Number(volume);
-    if (Number.isFinite(v)) audio.volume = Math.min(1, Math.max(0, v));
+    // 上限 200%（用户要的）：100% 以上是增益放大，WebAudio 这边本来就是线性乘 gain，
+    // 超过 1 会削波，但那是用户自己选的响度，不是我们该替他拦的
+    if (Number.isFinite(v)) audio.volume = Math.min(2, Math.max(0, v));
   }
 }
 

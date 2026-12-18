@@ -17,8 +17,12 @@ const toolgate = require('./toolgate');
 
 const PROTOCOL_VERSION = '2025-06-18';
 const CLIENT_INFO = { name: 'KHarness', version: '1.0.0' };
-const INIT_TIMEOUT_MS = 20000;
-const LIST_TIMEOUT_MS = 20000;
+/* 超时：20 秒对 npx 起步的 server 太短。
+ * chrome-devtools-mcp 这类第一次跑要 `npx -y` 现场拉包（几十 MB），
+ * 冷启动动辄 60~120 秒 —— 20 秒一到就报「连接失败」，用户看到的就是「重连发现 0 个工具」。
+ * 现在分两段给：握手（要等包下载完并起进程）给 120 秒，列工具给 30 秒。 */
+const INIT_TIMEOUT_MS = 120000;
+const LIST_TIMEOUT_MS = 30000;
 const CALL_TIMEOUT_MS = 120000;
 const RESULT_CAP = 24000;          // 单个工具结果回喂模型的字符上限
 const ERR_CAP = 400;
@@ -288,38 +292,38 @@ function setStatus(row, status, error) {
     .run(status, String(error || '').slice(0, 800), row.id);
 }
 
-async function connect(row) {
-  disconnect(row.id, { keepTools: false });
+async function connect(row, { spawnProcess = spawnStdio } = {}) {
+  // 校验先于替换：配置信息不全时不要拆掉一条还在工作的连接。
   const transport = String(row.transport || 'stdio');
+  if (transport === 'stdio' && !String(row.command || '').trim()) throw new Error('stdio 方式必须填 command');
+  if (transport === 'http' && !/^https?:\/\//i.test(String(row.url || ''))) throw new Error('http 方式必须填 http(s) 地址');
+  if (!['stdio', 'http'].includes(transport)) throw new Error(`不支持的 transport：${transport}（可选 stdio / http）`);
+  disconnect(row.id, { keepTools: false });
   const s = {
     row, transport, pending: new Map(), nextId: 1, toolNames: [],
     status: 'connecting', error: '', sessionId: '', headers: parseJson(row.headers, {}) || {},
     child: null, rl: null, stderrTail: '',
   };
   if (transport === 'stdio') {
-    if (!String(row.command || '').trim()) throw new Error('stdio 方式必须填 command');
-    s.child = spawnStdio(row);
+    try { s.child = spawnProcess(row); }
+    catch (e) {
+      if (db.open) setStatus(row, 'error', e.message);
+      throw e;
+    }
     s.rl = readline.createInterface({ input: s.child.stdout });
     s.rl.on('line', (line) => onMessage(s, line));
     s.child.stderr.on('data', (b) => { s.stderrTail = (s.stderrTail + String(b)).slice(-2000); });
-    s.child.on('exit', (code, sig) => {
-      const why = `MCP 子进程退出 code=${code} signal=${sig}${s.stderrTail ? ' | ' + s.stderrTail.slice(-260) : ''}`;
+    const childStopped = (status, why) => {
+      // 删除、重连或退出后，旧进程的迟到事件不能再修改库或移除新连接。
+      if (live.get(row.id) !== s) return;
       for (const w of s.pending.values()) { clearTimeout(w.timer); w.reject(new Error(why)); }
       s.pending.clear();
-      toolgate.unregister(s.toolNames);
-      setStatus(row, 'dead', why);
-      live.delete(row.id);
-      s.child = null;
-    });
-    s.child.on('error', (e) => {
-      setStatus(row, 'error', e.message);
-      toolgate.unregister(s.toolNames);
-      live.delete(row.id);
-    });
-  } else if (transport === 'http') {
-    if (!/^https?:\/\//i.test(String(row.url || ''))) throw new Error('http 方式必须填 http(s) 地址');
-  } else {
-    throw new Error(`不支持的 transport：${transport}（可选 stdio / http）`);
+      disconnect(row.id);
+      if (db.open) setStatus(row, status, why);
+    };
+    s.child.on('exit', (code, sig) => childStopped('dead',
+      `MCP 子进程退出 code=${code} signal=${sig}${s.stderrTail ? ' | ' + s.stderrTail.slice(-260) : ''}`));
+    s.child.on('error', (e) => childStopped('error', e.message));
   }
 
   let listed;
@@ -332,22 +336,36 @@ async function connect(row) {
       capabilities: {},
       clientInfo: CLIENT_INFO,
     }, INIT_TIMEOUT_MS);
+    if (live.get(row.id) !== s) throw new Error('连接已关闭或替换');
     await notify(s, 'notifications/initialized', {});
+    if (live.get(row.id) !== s) throw new Error('连接已关闭或替换');
     listed = await request(s, 'tools/list', {}, LIST_TIMEOUT_MS);
   } catch (e) {
-    // 握手失败：先把原因落到库里（设置页要靠 status + last_error 显示红字），再断开收子进程
-    const why = String((e && e.message) || e).slice(0, 400);
-    try { setStatus(row, 'error', why); } catch (e2) { /* 写库失败不掩盖原错 */ }
-    disconnect(row.id);
-    throw e;
+    // 握手失败：先把原因落到库里（设置页要靠 status + last_error 显示红字），再断开收子进程。
+    // 一定要把子进程的 stderr 尾巴带上 —— 「0 个工具」最常见的原因是 npx 拉包失败/版本不存在/
+    // 端口被占，而这些只会打在 stderr 里，只报一句「超时」等于让用户自己猜。
+    const base = String((e && e.message) || e).slice(0, 300);
+    const tail = s.stderrTail ? ` | stderr: ${s.stderrTail.replace(/\s+/g, ' ').slice(-400)}` : '';
+    const why = (base + tail).slice(0, 700);
+    if (live.get(row.id) === s) {
+      disconnect(row.id);
+      try { if (db.open) setStatus(row, 'error', why); } catch { /* 保留原始握手错误 */ }
+    }
+    throw new Error(why);
   }
+  if (live.get(row.id) !== s || !db.open) throw new Error('MCP 连接已关闭或替换');
   s.serverInfo = info && info.serverInfo ? info.serverInfo : null;
-  const names = syncTools(s, (listed && listed.tools) || []);
+  const rawTools = (listed && listed.tools) || [];
+  const names = syncTools(s, rawTools);
   // live.set 已在握手前做过（见上），这里只把状态改成可用
   s.status = 'live';
   ensureTable();
-  db.prepare("UPDATE ai_mcp_servers SET status = 'live', last_error = '', tools = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
-    .run(JSON.stringify(((listed && listed.tools) || []).map(t => ({ name: t.name, title: (t.annotations || {}).title || '', desc: String(t.description || '').slice(0, 200), read_only: !!(t.annotations && t.annotations.readOnlyHint), destructive: !!(t.annotations && t.annotations.destructiveHint) }))), row.id);
+  /* 连上了但一个工具都没有：这是「发现 0 个工具」的另一半原因（握手是成功的）。
+   * 把 server 自报的名字/版本、原始返回的键都记下来，否则设置页只会显示一个 0，
+   * 用户无从判断是对面没注册工具、还是我们把结果丢了。 */
+  const zeroHint = rawTools.length ? '' : `连上了（${s.serverInfo ? `${s.serverInfo.name || '?'} ${s.serverInfo.version || ''}`.trim() : '未自报名称'}），但 tools/list 返回 0 个工具；原始返回键：${listed && typeof listed === 'object' ? (Object.keys(listed).join(',') || '空对象') : String(listed).slice(0, 80)}`;
+  db.prepare("UPDATE ai_mcp_servers SET status = 'live', last_error = ?, tools = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+    .run(zeroHint, JSON.stringify(rawTools.map(t => ({ name: t.name, title: (t.annotations || {}).title || '', desc: String(t.description || '').slice(0, 200), read_only: !!(t.annotations && t.annotations.readOnlyHint), destructive: !!(t.annotations && t.annotations.destructiveHint) }))), row.id);
   return { tools: names, serverInfo: s.serverInfo };
 }
 
@@ -359,11 +377,18 @@ function disconnect(id, opts = {}) {
   if (s.rl) { try { s.rl.close(); } catch (e) { /* 忽略 */ } s.rl = null; }
   if (s.child && !s.child.killed) {
     const pid = s.child.pid;
-    try { s.child.kill(); } catch (e) { /* 已退出 */ }
-    // Windows 上 kill 只到直接子进程，npx 起的 node 会留在外面，必须杀整棵树
-    if (process.platform === 'win32' && pid) {
-      execFile('taskkill', ['/PID', String(pid), '/T', '/F'], () => {});
-    }
+    // 先收整棵树，不能先杀 npx 根进程再查它的子进程。
+    if (process.platform === 'win32' && pid && s.child.exitCode == null && s.child.signalCode == null) {
+      const args = ['/PID', String(pid), '/T', '/F'];
+      const settings = { windowsHide: true, timeout: 8000 };
+      if (opts.shutdown) {
+        try { require('node:child_process').execFileSync('taskkill', args, { ...settings, stdio: 'ignore' }); }
+        catch { try { s.child.kill(); } catch { /* 已退出 */ } }
+      } else {
+        const child = s.child;
+        execFile('taskkill', args, settings, (error) => { if (error) { try { child.kill(); } catch { /* 已退出 */ } } });
+      }
+    } else { try { s.child.kill(); } catch { /* 已退出 */ } }
     s.child = null;
   }
   for (const w of s.pending.values()) { clearTimeout(w.timer); w.reject(new Error('MCP 连接已关闭')); }
@@ -371,10 +396,25 @@ function disconnect(id, opts = {}) {
 }
 
 async function callTool(id, mcpToolName, args) {
-  const s = live.get(Number(id));
+  let s = live.get(Number(id));
   if (!s || s.status !== 'live') {
+    /* 掉线先自愈一次：MCP server 是独立子进程，它会因为 npx 更新、内存、自己崩而退出，
+     * 那时用户看到的永远是「当前没连上，去设置里重连」—— 每次都要人工点一下。
+     * 这里先按库里的配置重连一次，成功了就继续执行；失败才把真实原因报出去。 */
     const row = rowOf(id);
-    return { error: `MCP server「${row ? row.name : id}」当前没连上。到设置 → MCP 服务器里重连，或让它在启动时自动连接。` };
+    if (row && row.enabled) {
+      try {
+        await connect(row);
+        s = live.get(Number(id));
+      } catch (e) {
+        return { error: `MCP server「${row.name}」重连失败：${String((e && e.message) || e).slice(0, 400)}` };
+      }
+    } else {
+      return { error: `MCP server「${row ? row.name : id}」当前没连上。到设置 → MCP 服务器里重连，或让它在启动时自动连接。` };
+    }
+  }
+  if (!s || s.status !== 'live') {
+    return { error: `MCP server「${rowOf(id)?.name || id}」重连后仍不可用，请到设置 → MCP 服务器里查看状态与错误。` };
   }
   try {
     const result = await request(s, 'tools/call', { name: mcpToolName, arguments: args && typeof args === 'object' ? args : {} }, CALL_TIMEOUT_MS);
@@ -395,15 +435,77 @@ async function connectAll() {
   const out = [];
   for (const r of list) {
     try { out.push({ id: r.id, name: r.name, ...(await connect(r)) }); } catch (e) {
-      setStatus(r, 'error', (e && e.message) || String(e));
+      // connect 自己处理状态；这里的旧错误不能覆写用户刚建立的新连接。
       out.push({ id: r.id, name: r.name, error: String((e && e.message) || e).slice(0, 300) });
     }
   }
   return out;
 }
 
+/**
+ * 解析用户粘贴的 MCP 配置 JSON，返回 [{ name, body }]（body 直接喂 create/update）。
+ *
+ * 兼容这几种写法（用户从各客户端复制过来的都该能用）：
+ *   {"mcpServers": {"argus": {"command": "...", "args": ["--mcp"]}}}
+ *   {"argus": {"command": "..."}}                       // 没有外层包装
+ *   [{"name": "argus", "command": "..."}]               // 数组 + name 字段
+ * 每条支持 command/args/env/cwd（stdio）或 url/headers/type|transport（http）。
+ * 名字非法（空、重复、超长）一律明确报错，不静默改名。
+ */
+function parseImportJson(text) {
+  const src = String(text || '').trim();
+  if (!src) return { error: '内容为空：请粘贴 {\"mcpServers\": { ... }} 形式的 JSON' };
+  let obj;
+  try { obj = JSON.parse(src); } catch (e) {
+    return { error: 'JSON 解析失败：' + String((e && e.message) || e) };
+  }
+  let entries = [];
+  if (Array.isArray(obj)) {
+    for (const it of obj) {
+      if (!it || typeof it !== 'object') continue;
+      const name = String(it.name || it.id || '').trim();
+      if (!name) return { error: '数组写法里每一项都要有 name 字段' };
+      entries.push([name, it]);
+    }
+  } else if (obj && typeof obj === 'object') {
+    const inner = obj.mcpServers || obj.servers;
+    const map = (inner && typeof inner === 'object' && !Array.isArray(inner)) ? inner : obj;
+    for (const [name, it] of Object.entries(map)) {
+      if (name === 'mcpServers' || name === 'servers') continue;
+      if (!it || typeof it !== 'object' || Array.isArray(it)) continue;
+      entries.push([String(name).trim(), it]);
+    }
+  }
+  if (!entries.length) return { error: '里面没有找到任何 server 条目（应为 {"mcpServers": {"名字": {...}}}）' };
+
+  const seen = new Set();
+  const out = [];
+  for (const [name, it] of entries) {
+    if (!name) return { error: '有一个条目没写名字' };
+    if (seen.has(name)) return { error: `名字「${name}」重复出现` };
+    seen.add(name);
+    const type = String(it.type || it.transport || '').toLowerCase();
+    const isHttp = type === 'http' || type === 'sse' || (!it.command && it.url);
+    const body = {
+      name,
+      transport: isHttp ? 'http' : 'stdio',
+      command: it.command || '',
+      args: it.args === undefined ? [] : it.args,
+      cwd: it.cwd || '',
+      env: it.env || {},
+      url: it.url || it.serverUrl || '',
+      headers: it.headers || {},
+      enabled: it.enabled === undefined ? true : !!it.enabled,
+    };
+    const check = normalizeBody(body);
+    if (check.error) return { error: `「${name}」：${check.error}` };
+    out.push({ name, body: check });
+  }
+  return { servers: out };
+}
+
 function shutdownAll() {
-  for (const id of [...live.keys()]) disconnect(id);
+  for (const id of [...live.keys()]) disconnect(id, { shutdown: true });
 }
 
 /* ---------------- 给设置页 / REST 用 ---------------- */
@@ -595,5 +697,5 @@ module.exports = {
   connect, disconnect, connectAll, shutdownAll, callTool, namesOfServer,
   live, slug, toolNameFor, cleanSchema, flattenResult,
   // 输入解析（前端不再自己 parse，只把原文提交过来；这几个导出给单测用）
-  parseArgsInput, parseObjInput, normalizeTransport, normalizeBody,
+  parseArgsInput, parseObjInput, normalizeTransport, normalizeBody, parseImportJson,
 };

@@ -19,6 +19,23 @@ function readJson(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return null; }
 }
 
+function tableNames(conn) {
+  return new Set(conn.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name));
+}
+
+// 导入校验与运行时状态共用计数口径；只有导入校验需要检查整份文件的完整性。
+function tableCounts(conn, have = tableNames(conn)) {
+  const count = (t) => (have.has(t) ? conn.prepare(`SELECT COUNT(*) c FROM "${t}"`).get().c : 0);
+  return {
+    提供商: count('ai_providers'),
+    模型: count('ai_models'),
+    会话: count('ai_chats'),
+    消息: count('ai_chat_messages'),
+    用量: count('usage_log'),
+    MCP服务器: count('ai_mcp_servers'),
+  };
+}
+
 /** 只读体检：完整性 + 是不是 KHarness 的表结构，顺带报几行数给界面看 */
 function inspect(file) {
   let probe = null;
@@ -28,22 +45,10 @@ function inspect(file) {
     if (!integrity || integrity.integrity_check !== 'ok') {
       return { ok: false, error: `完整性检查未通过：${JSON.stringify(integrity)}` };
     }
-    const have = new Set(probe.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name));
+    const have = tableNames(probe);
     const missing = MIN_TABLES.filter((t) => !have.has(t));
     if (missing.length) return { ok: false, error: `不是一份 KHarness 库（缺少表 ${missing.join('、')}）` };
-    const count = (t) => (have.has(t) ? probe.prepare(`SELECT COUNT(*) c FROM "${t}"`).get().c : 0);
-    return {
-      ok: true,
-      tables: have.size,
-      counts: {
-        提供商: count('ai_providers'),
-        模型: count('ai_models'),
-        会话: count('ai_chats'),
-        消息: count('ai_chat_messages'),
-        用量: count('usage_log'),
-        MCP服务器: count('ai_mcp_servers'),
-      },
-    };
+    return { ok: true, tables: have.size, counts: tableCounts(probe, have) };
   } catch (e) {
     return { ok: false, error: `读不出来：${String((e && e.message) || e).slice(0, 200)}` };
   } finally {
@@ -128,6 +133,6 @@ function applyPendingFactoryReset() {
 }
 
 module.exports = {
-  inspect, applyPendingImport, applyPendingFactoryReset, markFactoryReset,
+  inspect, tableCounts, applyPendingImport, applyPendingFactoryReset, markFactoryReset,
   readJson, stamp, IMPORT_DIR, PENDING, RESULT, FACTORY_PENDING, FACTORY_RESULT, DB_PATH, DATA_DIR
 };

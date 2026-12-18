@@ -8,29 +8,19 @@ export function openSidebarStream(body, handlers) {
   return openStreamAt('/api/ai/sidebar/chat', body, handlers);
 }
 
-// 监工跑一轮：同一套帧格式（POST /api/ai/supervise/run）
-export function openSuperviseStream(body, handlers) {
-  return openStreamAt('/api/ai/supervise/run', body, handlers);
-}
-
-// 托管模式：监工 ⇄ 工作者那一整场（POST /api/ai/hosted/run）
-export function openHostedStream(body, handlers) {
-  return openStreamAt('/api/ai/hosted/run', body, handlers);
-}
-
 // 手动压缩（POST /api/ai/chat/press）：一次摘要要等上游几十秒，
 // 所以它也从普通请求改成流式，前端才有地方显示进度（t:'compress' 的 start→done/failed）
 export function openPressStream(body, handlers) {
   return openStreamAt('/api/ai/chat/press', body, handlers);
 }
 
-function openStreamAt(url, body, { onEvent, onError, onDone, onAbort } = {}) {
+function openStreamAt(url, body, { onEvent, onError, onDone, onAbort, onRunId } = {}) {
   const ctrl = new AbortController();
   const run = (async () => {
     try {
       const res = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-KH-Client': 'desktop' },
         body: JSON.stringify(body),
         signal: ctrl.signal,
       });
@@ -39,6 +29,9 @@ function openStreamAt(url, body, { onEvent, onError, onDone, onAbort } = {}) {
         try { msg = (await res.json()).message || msg; } catch { /* ignore */ }
         throw new Error(msg);
       }
+      // 记下这一轮的 run_id：全局事件流里带同一个 id 的帧就是本端的回声，要丢掉
+      const runId = res.headers.get('x-kh-run-id') || '';
+      if (runId) onRunId?.(runId);
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';

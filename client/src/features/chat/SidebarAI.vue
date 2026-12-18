@@ -2,10 +2,10 @@
   <aside class="sb">
     <header class="sb-head">
       <span class="t"><i class="fas fa-comment-dots"></i> 侧栏会话</span>
-      <span v-if="st.busy" class="busy"><i class="fas fa-circle-notch fa-spin"></i> 思考中</span>
+      <span v-if="st.busy" class="busy"><BusyIcon :size="12" /> 思考中</span>
       <span v-else-if="st.messages.length" class="idle muted">仅只读</span>
       <span class="grow"></span>
-      <button class="icon-btn" type="button" title="关闭侧栏提问，回到右侧面板" @click="store.setOpen(false)">
+      <button class="icon-btn" type="button" title="关闭侧栏提问" @click="store.setOpen(false)">
         <i class="fas fa-xmark"></i>
       </button>
     </header>
@@ -31,14 +31,14 @@
     </div>
 
     <div class="sb-dir">
-      <span class="ellip" :title="st.cwd || '缺省工作目录将同步项目主会话工作目录'">
+      <span class="ellip" :title="st.cwd || '默认同步主会话目录'">
         <i class="fas fa-folder-open"></i> {{ st.cwd || '（默认目录，仅询问一次即要确定）' }}
       </span>
       <button
         class="k-btn xs"
         :class="st.follow ? 'ghost' : 'solid'"
         type="button"
-        :title="st.follow ? '正在跟随主会话的工作目录，点这里固定当前目录' : '已固定，点这里恢复跟随主会话'"
+        :title="st.follow ? '跟随主会话目录（点击固定）' : '已固定（点击恢复跟随）'"
         @click="store.setFollow(!st.follow)"
       >{{ st.follow ? '跟随主会话' : '已锁定' }}</button>
     </div>
@@ -47,7 +47,7 @@
       <div v-if="st.loading" class="sb-empty muted">载入中…</div>
       <div v-else-if="!st.messages.length" class="sb-empty">
         <p>主 Agent 正在干活时，有什么想问的可以在这里问；侧栏会话仅<b>只读权限、无编辑权限</b>。</p>
-        <p class="muted">仅可用工具 read_file / list_dir / grep / glob / web_fetch，且仅限工作目录内。</p>
+        <p class="muted">仅可用 read_file / list_dir / grep / glob / web_fetch，限工作目录内。</p>
         <p class="muted">回答不会进主会话的上下文；必要插入上下文时可以点「插入主对话」。</p>
       </div>
 
@@ -63,7 +63,7 @@
               <div v-for="(s, i) in m.steps" :key="i" class="trace-row" :class="{ bad: s.ok === false }">
                 <code>{{ s.name }}</code>
                 <span class="muted ellip">{{ argsBrief(s) }}</span>
-                <i v-if="s.pending" class="fas fa-circle-notch fa-spin"></i>
+                <BusyIcon v-if="s.pending" :size="12" />
                 <i v-else-if="s.ok" class="fas fa-check"></i>
                 <i v-else class="fas fa-ban" title="被拒绝或出错"></i>
               </div>
@@ -73,7 +73,7 @@
           <span v-if="m.streaming" class="caret"></span>
           <div v-if="m.stopped" class="muted small">（已停止）</div>
           <div v-if="!m.streaming && m.content" class="acts">
-            <button class="k-btn xs ghost" type="button" title="作为临时指示投递给主对话，在下一个工具边界生效" @click="store.insertToMain(m)">
+            <button class="k-btn xs ghost" type="button" title="作为临时指示，于下一工具边界生效" @click="store.insertToMain(m)">
               <i class="fas fa-arrow-right-to-bracket"></i> 插入主对话
             </button>
             <button class="k-btn xs ghost" type="button" @click="copy(m.content)"><i class="fas fa-copy"></i> 复制</button>
@@ -84,7 +84,7 @@
 
     <div v-if="st.error" class="sb-err">
       <i class="fas fa-triangle-exclamation"></i> {{ st.error }}
-      <button class="icon-btn sm" type="button" title="知道了" @click="st.error = ''"><i class="fas fa-xmark"></i></button>
+      <button class="icon-btn sm" type="button" title="关闭" @click="st.error = ''"><i class="fas fa-xmark"></i></button>
     </div>
 
     <footer class="sb-foot">
@@ -92,7 +92,7 @@
         v-model="draft"
         class="k-input sb-input"
         rows="2"
-        :placeholder="st.busy ? '侧栏正在回答…' : '问点什么，Enter 发送，Shift+Enter 换行'"
+        :placeholder="st.busy ? '正在回答…' : 'Enter 发送，Shift+Enter 换行'"
         @keydown="imeSendEnter"
       ></textarea>
       <button v-if="!st.busy" class="icon-btn send" type="button" title="发送" :disabled="!draft.trim()" @click="send">
@@ -107,6 +107,7 @@
 
 <script setup>
 import { computed, nextTick, reactive, ref, watch } from 'vue';
+import BusyIcon from '../../ui/BusyIcon.vue';
 import KDropdown from '../../ui/KDropdown.vue';
 import { renderMarkdown } from '../../utils/format';
 import { toast } from '../../stores/toast';

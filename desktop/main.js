@@ -12,12 +12,18 @@
  *    origin 带端口，端口一变所有存在 localStorage 的界面偏好就全回默认值了。
  *    拿不到稳定端口时才回 PORT=0 交给系统，避免和你手动跑在 8317 的那个实例抢地址。
  */
-const { app, BrowserWindow, BrowserView, clipboard, dialog, desktopCapturer, ipcMain, nativeImage, nativeTheme, screen, shell, webContents } = require('electron');
+const { app, BrowserWindow, BrowserView, clipboard, dialog, desktopCapturer, ipcMain, Menu, Notification, Tray, nativeImage, nativeTheme, screen, shell, webContents } = require('electron');
 const { spawn, execFile } = require('child_process');
 const crypto = require('crypto');
 const net = require('net');
 const path = require('path');
 const fs = require('fs');
+const { release } = require('node:os');
+const { applyWindowMaterial, initialMaterialOptions } = require('./window-material');
+const materialPlatform = { platform: process.platform, release: release() };
+const materialWindowOptions = initialMaterialOptions(materialPlatform);
+const { stopOwnedServer, terminateTree } = require('./server-shutdown');
+const { createTrayController } = require('./tray');
 
 /**
  * 打包后（app.isPackaged）三样东西都在asar外的 resources 目录里，随包的 Node 运行时也在：
@@ -107,6 +113,11 @@ const clampZoom = (f) => Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(f * 10
 let serverUrl = '';
 let stopRequested = false;
 let restarting = false;
+let shutdown;
+const tray = createTrayController({ Tray, Menu, Notification,
+  icon: app.isPackaged ? path.join(process.resourcesPath, 'client', 'dist', 'icon.png') : path.join(ROOT, 'icon.png'),
+  getWindow: () => win, getBrowserWindow: () => bwin, quit: () => app.quit(), log,
+});
 
 function log(line) {
   try {
@@ -167,6 +178,7 @@ function startServer() {
       forceRandomOnce = false;                     // 只让这一次随机，下次重启仍先试稳定端口
       canRetryRandom = pref > 0;
     }
+    if (stopRequested) return reject(new Error('应用正在退出'));
     const env = {
       ...process.env,
       PORT: String(pref || 0),
@@ -183,7 +195,7 @@ function startServer() {
     log(`[desktop] boot node=${NODE_BIN} dataDir=${DATA_DIR} port=${pref || '随机'}`);
     child = spawn(NODE_BIN, ['index.js'], {
       cwd: SERVER_DIR, env, windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
 
     let settled = false;
@@ -202,11 +214,14 @@ function startServer() {
         dead.removeAllListeners('exit');
         dead.stdout && dead.stdout.removeListener('data', onData);
         dead.stderr && dead.stderr.removeListener('data', onData);
-        try { dead.kill(); } catch (e) { /* 已经退了 */ }
       }
-      child = null;
-      forceRandomOnce = true;
-      resolve(startServer());
+      resolve((async () => {
+        if (dead?.pid && !(await terminateTree(dead, process.platform))) throw new Error('旧后端未退出');
+        if (stopRequested) throw new Error('应用正在退出');
+        child = null;
+        forceRandomOnce = true;
+        return startServer();
+      })());
       return true;
     };
     const timer = setTimeout(() => {
@@ -298,7 +313,7 @@ function createWindow(url) {
     height: 840,
     minWidth: 900,
     minHeight: 560,
-    backgroundColor: '#141414',
+    ...materialWindowOptions,
     title: 'KHarness',
     // 自绘顶栏：系统那条标题栏整个去掉，窗口按钮与拖拽区由前端画（client/src/ui/WindowControls.vue
     // + styles/framebar.css）。拖动靠 CSS `-webkit-app-region: drag`（Chromium 把它翻成 WM_NCHITTEST
@@ -313,6 +328,7 @@ function createWindow(url) {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      backgroundThrottling: false,
       spellcheck: false,
       // 内置浏览器：右栏那一栏里真的是个 <webview>，AI 的动作最终落到它身上
       webviewTag: true,
@@ -341,7 +357,15 @@ function createWindow(url) {
      就在 before-input-event 里自己落 —— 和菜单项同一份实现，不会出现「菜单能用、快捷键不能用」。
      只接窗口级这几个（关闭 / 刷新 / 缩放）；复制·剪切·粘贴·全选·撤销留给 Chromium 自己处理，
      它在输入框里本来就能用，抢过来反而会把「在非编辑区按 Ctrl+A」这类原生行为改掉。 */
-  win.webContents.on('before-input-event', (e, input) => {
+  const mainContents = win.webContents;
+  let terminalFocused = false;
+  mainContents.ipc.on('kh:terminal-focus', (event, focused) => {
+    if (event.senderFrame === mainContents.mainFrame) terminalFocused = focused === true;
+  });
+  mainContents.on('did-start-navigation', (_event, _url, sameDocument, mainFrame) => {
+    if (mainFrame && !sameDocument) terminalFocused = false;
+  });
+  mainContents.on('before-input-event', (e, input) => {
     if (input.type !== 'keyDown' || input.altKey || !(input.controlKey || input.metaKey)) return;
     /* 输入法合成中（候选词还没上屏）一个组合键都不抢。
        这条是桌面端独有的链路：这里 preventDefault 会让 Chromium 不再补发 compositionend，
@@ -351,9 +375,8 @@ function createWindow(url) {
     if (input.isComposing) return;
     const wc = win.webContents;
     const k = String(input.key || '').toLowerCase();
-    // 关闭不自己动手：发一句让页面裁决（它还知道有没有会话正在回答中），页面问完人再调 winCtl('close')。
-    // 菜单项与那颗 X 本来就都在页面里，这样三条路用的是同一句确认，不会出现「按钮拦、快捷键不拦」。
-    if (k === 'w') { e.preventDefault(); wc.send('kh:ask-close'); return; }
+    if (terminalFocused && input.controlKey && (k === 'w' || k === 'r')) return;
+    if (k === 'w') { e.preventDefault(); win.close(); return; }
     if (k === 'r') { e.preventDefault(); wc.reload(); return; }
     if (k === '=' || k === '+') { e.preventDefault(); wc.setZoomFactor(clampZoom(wc.getZoomFactor() + ZOOM_STEP)); bviewResync(); return; }
     if (k === '-') { e.preventDefault(); wc.setZoomFactor(clampZoom(wc.getZoomFactor() - ZOOM_STEP)); bviewResync(); return; }
@@ -369,6 +392,7 @@ function createWindow(url) {
     } catch (err) { /* 老版本没这些 API，忽略 */ }
   });
 
+  win.on('close', (event) => { if (!stopRequested) tray.hide(event); });
   win.on('closed', () => {
     win = null; bview = null;
     // 独立窗口还开着的话一起关掉：留着它会变成「主窗口没了、只剩一块网页」的孤儿，
@@ -449,16 +473,16 @@ let khResizeBase = { id: null, b: null };
  * 直接塞给 setBounds 就会错位（他实测：视图·放大 / 改屏幕分辨率之后网页块压不住栏位）。
  * 所以进来先存一份原始 CSS 值，出去一律按当前缩放换算；缩放变了再用存的这份重算一次。
  */
-function bviewDip(b) {
+function bviewDip(b, host = win) {
   if (!b) return b;
-  const z = (win && !win.isDestroyed() ? win.webContents.getZoomFactor() : 1) || 1;
+  const z = (host && !host.isDestroyed() ? host.webContents.getZoomFactor() : 1) || 1;
   const k = (v) => Math.round((Number(v) || 0) * z);
   return { x: k(b.x), y: k(b.y), width: k(b.width), height: k(b.height) };
 }
 
 /** 缩放或分辨率变了：拿存着的 CSS 洞位重算一遍（浏览器栏正在显示才有意义） */
 function bviewResync() {
-  if (!bview || bview.detached || !bview.cssBounds || !win || win.isDestroyed()) return;
+  if (!bview || bview.layoutHold || bview.detached || !bview.cssBounds || !win || win.isDestroyed()) return;
   if (!bview.shown) return;
   const b = bviewDip(bview.cssBounds);
   try {
@@ -468,7 +492,7 @@ function bviewResync() {
 }
 
 function bviewDetachLayout() {
-  if (!bwin || bwin.isDestroyed() || !bview) return;
+  if (!bwin || bwin.isDestroyed() || !bview || bview.layoutHold) return;
   const c = bwin.getContentBounds();
   bview.view.setBounds({
     x: DETACHED_SIDE,
@@ -520,7 +544,7 @@ async function bviewDetach(bounds) {
     y: Math.round(area.y + (area.height - h) / 2),
     minWidth: 480,
     minHeight: 360,
-    backgroundColor: '#141414',
+    ...materialWindowOptions,
     title: 'KHarness 内嵌浏览器',
     frame: !FRAMELESS,
     autoHideMenuBar: true,
@@ -611,8 +635,9 @@ async function handleBview(msg = {}, sender = null) {
       if (!bview) return { error: '窗口还没准备好' };
       if (msg.bounds) {
         bview.cssBounds = msg.bounds;
-        if (fromOwner) { const b = bviewDip(msg.bounds); bview.view.setBounds(b); bview.shown = b; }
-        else bview.sidebarBounds = msg.bounds;   // 视图活在另一扇窗里：只登记洞位（CSS 原值），搬回来时再按当时缩放换算
+        if (fromOwner) {
+          if (!bview.layoutHold) { const b = bviewDip(msg.bounds, owner); bview.view.setBounds(b); bview.shown = b; }
+        } else if (host === win) bview.sidebarBounds = msg.bounds;   // 视图活在另一扇窗里：只登记洞位（CSS 原值），搬回来时再按当时缩放换算
       }
       // UA 要在第一次导航前就位（建视图时就带上），否则首页还是电脑版渲染的
       if (msg.ua !== undefined) applyUserAgent(bview, msg.ua);
@@ -627,12 +652,35 @@ async function handleBview(msg = {}, sender = null) {
     if (!bview) return { error: '内置浏览器还没创建' };
     const wc = bview.wc;
     switch (op) {
-      case 'detach': return await bviewDetach(msg.bounds);
-      case 'attach': bviewReattach(); return { ok: true, detached: false };
+      case 'hold-layout': {
+        if (!fromOwner || !Number.isSafeInteger(msg.id)) return { error: '浏览器面板已切换，未执行操作。' };
+        const view = bview;
+        clearTimeout(view.layoutHold?.timer);
+        const hold = { id: msg.id, timer: setTimeout(() => {
+          if (bview !== view || view.layoutHold !== hold) return;
+          view.layoutHold = null;
+          if (view.detached) bviewDetachLayout(); else bviewResync();
+        }, 30000) };
+        view.layoutHold = hold;
+        return { ok: true, bounds: view.view.getBounds() };
+      }
+      case 'release-layout': {
+        if (fromOwner && bview.layoutHold?.id === msg.id) {
+          clearTimeout(bview.layoutHold.timer);
+          bview.layoutHold = null;
+        }
+        return { ok: true };
+      }
+      case 'detach':
+      case 'attach':
+        if (bview.layoutHold) return { error: '请等待当前浏览器操作完成后切换窗口。' };
+        if (op === 'detach') return await bviewDetach(msg.bounds);
+        bviewReattach(); return { ok: true, detached: false };
       case 'bounds': {
         if (!fromOwner) return { ok: true, ignored: 'not-host', detached: !!(bview && bview.detached) };
-        const b = bviewDip(msg.bounds || {});
-        bview.cssBounds = msg.bounds || bview.cssBounds;
+        if (bview.layoutHold || !msg.bounds) return { ok: true, ignored: 'layout-held' };
+        const b = bviewDip(msg.bounds, owner);
+        bview.cssBounds = msg.bounds;
         bview.view.setBounds(b);
         if (Number(b.width) > 0 && Number(b.height) > 0) bview.shown = b;
         return { ok: true };
@@ -649,7 +697,7 @@ async function handleBview(msg = {}, sender = null) {
         return { ok: true, detached: !!bview.detached };
       }
       case 'show':
-        if (!fromOwner) return { ok: true, ignored: 'not-host' };
+        if (!fromOwner || bview.layoutHold) return { ok: true, ignored: 'not-host-or-layout-held' };
         if (bview.detached) { bviewDetachLayout(); return { ok: true, detached: true }; }
         // 优先按存着的 CSS 洞位重算：收起期间可能改过缩放/分辨率，拿旧的 DIP 值直接放回去就是错位
         {
@@ -664,11 +712,15 @@ async function handleBview(msg = {}, sender = null) {
       // （调了会抛错，界面看起来就是「收不起来、悬浮在其他控件上」），
       // removeBrowserView() 会连带销毁 webContents，页面全没。
       case 'hide':
-        if (!fromOwner) return { ok: true, ignored: 'not-host', detached: !!(bview && bview.detached) };
+        if (!fromOwner || bview.layoutHold) return { ok: true, ignored: 'not-host-or-layout-held', detached: !!bview.detached };
         bview.shown = bview.view.getBounds();
         bview.view.setBounds({ x: 0, y: 0, width: 0, height: 0 });
         return { ok: true };
-      case 'nav': wc.loadURL(String(msg.url || 'about:blank')); return { ok: true };
+      case 'nav': {
+        // 并发导航或销毁会拒绝 loadURL。导航进度由视图事件回报，不能让拒绝变成主进程未处理异常。
+        wc.loadURL(String(msg.url || 'about:blank')).catch(() => {});
+        return { ok: true };
+      }
       // UA 切换：只在导航时生效，所以设完要重载一次；msg.reload=false 时交给调用方自己导航
       case 'ua': {
         applyUserAgent(bview, msg.ua);
@@ -682,6 +734,8 @@ async function handleBview(msg = {}, sender = null) {
       case 'exec': return { ok: true, result: await wc.executeJavaScript(String(msg.code || ''), true) };
       case 'state': return { ok: true, detached: !!bview.detached, ...bviewNav(wc), bounds: bview.view.getBounds() };
       case 'destroy':
+        clearTimeout(bview.layoutHold?.timer);
+        bview.layoutHold = null;
         log(`[desktop] 浏览器视图销毁（独立窗口=${!!(bview && bview.detached)}）`);
         bviewReattach();   // 独立窗口先关掉，否则它带着一个已经作废的视图挂在桌上
         if (win) win.removeBrowserView(bview.view);
@@ -701,7 +755,7 @@ async function handleBview(msg = {}, sender = null) {
  * 是为了不必把「后端与外壳之间的秘密」（KH_SHUTDOWN_TOKEN）暴露给渲染进程。
  */
 async function restartServer() {
-  if (restarting) return;
+  if (restarting || stopRequested) return;
   restarting = true;
   log('[desktop] 重启后端中…');
   if (win) win.setTitle('KHarness（重启中…）');
@@ -709,6 +763,7 @@ async function restartServer() {
     child = null;                       // 旧进程已退出，交给下一次 startServer
     // 页面要重载，浏览器视图先收掉：新页面挂起来时会重新建，不然它会浮在重加载的界面上
     await handleBview({ op: 'destroy' });
+    if (stopRequested) return;
     const url = await startServer();
     serverUrl = url;
     if (win) win.loadURL(url);
@@ -722,39 +777,19 @@ async function restartServer() {
   }
 }
 
-/** 先让后端自己退出（好回收 AI 起的后台任务），超时才强杀整棵进程树 */
-async function stopServer() {
-  if (!child) return;
-  const pid = child.pid;
-  const token = global.__khToken;
-  const gone = new Promise((r) => child.once('exit', r));
-  try {
-    const res = await fetch(`${serverUrl}/api/desktop/shutdown`, {
-      method: 'POST',
-      headers: { 'x-kh-shutdown-token': String(token || '') },
-    });
-    log(`[desktop] shutdown ack=${res.status}`);
-  } catch (e) {
-    log(`[desktop] shutdown 请求失败：${e.message}`);
-  }
-  const timed = await Promise.race([gone.then(() => 'exit'), new Promise((r) => setTimeout(() => r('timeout'), 3000))]);
-  if (timed === 'timeout' && pid) {
-    log(`[desktop] 后端 3s 未退出，强杀进程树 pid=${pid}`);
-    execFile('taskkill', ['/PID', String(pid), '/T', '/F'], () => {});
-  }
-}
-
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
-    if (!win) return;
-    if (win.isMinimized()) win.restore();
-    win.focus();
-  });
+  app.on('second-instance', tray.show);
+  if (process.platform === 'win32') app.setAppUserModelId('dev.kharness.desktop');
 
   app.whenReady().then(async () => {
+    tray.init();
+    ipcMain.handle('kh:notify', (event, msg) => {
+      if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame) return { handled: true };
+      return tray.notify(msg);
+    });
     ipcMain.handle('kh:restart', async () => {
       // 让后端自己退出（退出码 2 会触发 restartServer），比在这儿重拉一遍干净
       const pid = child && child.pid;
@@ -765,7 +800,6 @@ if (!gotLock) {
           headers: { 'x-kh-shutdown-token': String(global.__khToken || '') },
         });
         log(`[desktop] restart ack=${res.status}`);
-        if (!res.ok) restartServer();
         return { ok: res.ok };
       } catch (e) {
         log(`[desktop] restart 请求失败：${e.message}`);
@@ -839,8 +873,9 @@ if (!gotLock) {
 
     try {
       const url = await startServer();
-      createWindow(url);
+      if (!stopRequested) createWindow(url);
     } catch (e) {
+      if (stopRequested) return;
       log(`[desktop] 启动失败：${e && e.stack ? e.stack : e}`);
       dialog.showErrorBox('KHarness 启动失败', String((e && e.message) || e));
       app.quit();
@@ -1207,6 +1242,15 @@ if (!gotLock) {
       return { ok: true, themeSource: nativeTheme.themeSource };
     });
 
+    ipcMain.handle('kh:window-material', (e, payload) => {
+      const w = BrowserWindow.fromWebContents(e.sender);
+      if (!w || (w !== win && w !== bwin) || e.senderFrame !== e.sender.mainFrame) return { native: false, material: 'off' };
+      return applyWindowMaterial(w, payload, {
+        ...materialPlatform,
+        reducedTransparency: nativeTheme.prefersReducedTransparency || nativeTheme.inForcedColorsMode,
+      });
+    });
+
     // 剪贴板：终端右键复制/粘贴用。读写都限长度（2MB），防止整块 4000 行 buffer 塞进 IPC 卡主进程。
     ipcMain.handle('kh:clipboard-read', () => {
       try {
@@ -1327,7 +1371,7 @@ if (!gotLock) {
       }
       if (act === 'minimize') w.minimize();
       else if (act === 'toggle-maximize') { if (w.isMaximized()) w.restore(); else w.maximize(); }
-      else if (act === 'close') w.close();   // 和原生 X 同一条路：走 close → window-all-closed → 停后端
+      else if (act === 'close') w.close();   // 主窗收进托盘；独立浏览器仍走原来的合并路径
       else if (act === 'resize') {
         // 独立浏览器窗口的加宽缩放边：页面只报「哪条边 + 从按下点算起的累计位移 + 本次拖动的 id」，
         // 起始边界由这边按 id 记住 —— 报累计量而不是增量，掉帧也不会把窗口越拖越大。
@@ -1371,18 +1415,21 @@ if (!gotLock) {
     });
 
     app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0 && serverUrl) createWindow(serverUrl);
+      if (win) tray.show();
+      else if (!stopRequested && serverUrl) createWindow(serverUrl);
     });
   });
 
   app.on('window-all-closed', () => app.quit());
 
-  let stopped = false;
   app.on('before-quit', (e) => {
-    if (stopped || !child) return;
     e.preventDefault();
+    if (shutdown) return;
     stopRequested = true;
-    stopped = true;
-    stopServer().finally(() => app.exit(0));
+    shutdown = stopOwnedServer(child, { url: serverUrl, token: global.__khToken, platform: process.platform, log })
+      .then(gone => {
+        if (!gone) log('[desktop] 未能确认后端已经退出');
+        app.exit(gone ? 0 : 1);
+      }, error => { log(`[desktop] 退出失败：${error.message}`); app.exit(1); });
   });
 }

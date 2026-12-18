@@ -13,13 +13,18 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 let chatStreams = [];
 let pressCalls = [];
 let pressHandlers = null;
+let finishPress;
 
 vi.mock('../src/features/chat/chatStream', async (importOriginal) => {
   const actual = await importOriginal();
   return {
     ...actual,
     openChatStream: (body) => { chatStreams.push(body); return { abort() {}, done: Promise.resolve() }; },
-    openPressStream: (body, handlers) => { pressCalls.push(body); pressHandlers = handlers; return { abort() {}, done: Promise.resolve() }; },
+    openPressStream: (body, handlers) => {
+      pressCalls.push(body);
+      pressHandlers = handlers;
+      return { abort() {}, done: new Promise(resolve => { finishPress = resolve; }) };
+    },
   };
 });
 // 替身一律回 []：send 走到底会调 refreshTree/getTasks 那一串，它们只接受数组，
@@ -64,8 +69,8 @@ describe('压缩占用这条会话', () => {
     expect(chatStreams).toHaveLength(0);
     pressHandlers.onEvent({ t: 'compress', phase: 'start', used: 9000, limit: 10000, percent: 90 });
     pressHandlers.onEvent({ t: 'compress', phase: 'done', used: 9000, after: 1200, limit: 10000, chars: 300, archived: 6 });
-    pressHandlers.onDone();
-    await tick(); await tick();
+    finishPress();
+    await vi.waitFor(() => expect(s.pressing).toBe(false));
     expect(chatStreams.map((b) => b.content)).toEqual(['压完再发']);
     expect(s.pressing).toBe(false);
   });
@@ -83,8 +88,7 @@ describe('压缩占用这条会话', () => {
     await tick();
     expect(running.count).toBe(1);   // 只有压缩在跑
     pressHandlers.onEvent({ t: 'compress', phase: 'skipped', message: '没东西可压' });
-    pressHandlers.onDone();
-    await tick();
-    expect(running.count).toBe(0);
+    finishPress();
+    await vi.waitFor(() => expect(running.count).toBe(0));
   });
 });

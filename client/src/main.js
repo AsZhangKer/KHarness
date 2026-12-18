@@ -3,12 +3,21 @@ import App from './App.vue';
 import router from './router';
 import './styles/tokens.css';
 import './styles/themes.css';
+import './styles/quiet-surfaces.css';
+import './stores/ui-style';
 import './styles/framebar.css';
 import './styles/endfield.css';   // 终末地（第八套）：令牌与形状层，只在 [data-theme='endfield'] 下生效
 import './styles/endfield-parts.css';   // 件表（旧）：只剩左栏树与状态条两段，它们的母本还没切进来
 import './styles/endfield-masters.css';   // 母本原文：由 design/endfield/ef_port.js 按行号从母本目录切出来，禁止手打
 import './styles/endfield-dialogs.css';   // 弹窗四份母本的 CSS 逐字搬入（外壳 --k 等比缩放）
 import './styles/endfield-overrides.css'; // 覆盖层：必须最后一份（同特异度时后加载者赢，见文件头注释）
+import './styles/codex-surfaces.css';
+import './styles/material.css'; // Native material has the last word on shell surfaces.
+import './stores/material';
+import { applyFonts } from './stores/fonts';
+import './styles/selectable.css';   // 全局选中策略：装饰性文字不可选，正文/代码/输入照常可选
+import './styles/tooltip.css';
+import { installTooltip } from './utils/tooltip';
 import './stores/theme'; // 副作用：把上次选的主题写到 <html data-theme>
 import './stores/motion'; // 副作用：把「界面动效」开关写到 <html data-motion>（降级不再由系统自动决定）
 import { installErrLog } from './utils/errlog';
@@ -27,6 +36,7 @@ if (window.khDesktop && window.khDesktop.frameless) document.documentElement.cla
 
 // 第一件事就装报错台账：启动阶段的未捕获异常与 console.error 也要能进「点击复制」的报告里
 installErrLog();
+installTooltip();
 
 /* 输入法合成卡死的兜底自愈（详见 utils/ime.js 末尾那一段）。
    装在这么早的位置，是因为卡死的框恰恰是「已经打不进字」的那个，越早兜住越好。
@@ -38,6 +48,7 @@ installImeSelfHeal({
   },
 });
 
+applyFonts();
 const app = createApp(App);
 // 浏览器独立窗口（?kh=browser）不参与路由：装了 router 会照着当前路径去懒加载整页聊天界面，
 // 那一扇窗只要浏览器栏，多拉的那些 chunk 还会跟它抢浏览器视图的动作队列

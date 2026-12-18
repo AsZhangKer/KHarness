@@ -6,7 +6,7 @@
  * 而那正是他报的三件事（「去掉步数限制和输出文本限制」「允许并发多个」「主会话停了子智能体也要停」）。
  * 所以这里用**假上游（stub global.fetch）+ 假 host**跑真的 drive 循环，量真落库的那一行。
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -21,6 +21,8 @@ process.env.KH_DATA_DIR = T;      // config.js 在 require 时读它，必须先
 // 收尾 rmSync 会因 kh.db 仍被占而重试满 11 秒（实测同一份文件 esm.db !== cjs.db）。
 const { db, initDatabase } = require('../database.js');
 initDatabase();
+// 默认并发上限已改为 0（不限）；这组用例要量「占满后拒绝」，显式设成有限值 2。
+db.prepare("INSERT INTO settings (key, value) VALUES ('subagent_max_parallel', '2') ON CONFLICT(key) DO UPDATE SET value = excluded.value").run();
 const subagent = require('../utils/subagent.js');
 
 const PROVIDER = db.prepare("INSERT INTO ai_providers (name, base_url, api_key) VALUES ('t', 'http://127.0.0.1:9/v1', 'k')").run().lastInsertRowid;
@@ -42,13 +44,12 @@ subagent.setHost({
 /** 假上游：前 deep 次都回一个 tool_call，最后一次回正文。全程不走真网络 */
 let plan = { deep: 0, text: '' };
 let calls = 0;
+let heldRequests;
 const realFetch = global.fetch;
 beforeAll(() => {
-  global.fetch = async () => {
-    calls++;
-    const i = calls;
-    // 每趟留一点间隔：「还在跑」这件事要能被观察到（停止那两条用例就靠它）
-    await new Promise((r) => setTimeout(r, 25));
+  global.fetch = async (_url, { signal }) => {
+    const i = ++calls;
+    if (heldRequests) await heldRequests(signal);
     if (i <= plan.deep) {
       return {
         ok: true,
@@ -120,15 +121,20 @@ describe('① 没有步数上限，也没有文本截断', () => {
 
 describe('② 并发按会话算', () => {
   it('一条会话占满就不再收，另一条会话不受影响', async () => {
-    // 深到 60 步 + 每趟 25ms：这几颗在断言时必须真的还在跑（否则上限这道门根本量不到）
-    plan = { deep: 60, text: '不该到这一步' };
+    // 假上游等到停止信号，不按真实耗时猜测它是否还在跑。
+    heldRequests = (signal) => new Promise((_, reject) => {
+      if (signal.aborted) reject(signal.reason);
+      else signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+    plan = { deep: 0, text: '' };
     calls = 0;
     const held = [];
     for (let i = 0; i < subagent.maxParallelPerChat(); i++) {
       const c = subagent.create({ name: `hold-${i}`, task: '占位', chatId: CHAT_A, cwd: T });
       expect(c.error).toBeFalsy();
-      held.push(c.id);
-      expect(subagent.start(c.id).error).toBeFalsy();
+      const started = subagent.start(c.id);
+      held.push({ id: c.id, promise: started.promise });
+      expect(started.error).toBeFalsy();
     }
     const over = subagent.create({ name: 'over', task: '再多一个', chatId: CHAT_A, cwd: T });
     expect(over.error).toContain('本会话同时在跑的子智能体已达上限');
@@ -136,9 +142,10 @@ describe('② 并发按会话算', () => {
     expect(other.error).toBeFalsy();
     // 没带会话身份（设置页试跑那类）不该被这道上限挡住
     expect(subagent.create({ name: 'no-chat', task: '无归属', cwd: T }).error).toBeFalsy();
-    for (const id of held) subagent.kill(id, CHAT_A);
+    for (const { id } of held) subagent.kill(id, CHAT_A);
     subagent.kill(other.id, CHAT_B);
-    await new Promise((r) => setTimeout(r, 400));   // 让那几颗收尾，别把 running 漏给下一个用例
+    await Promise.allSettled(held.map(x => x.promise));
+    heldRequests = null;
   }, 20000);
 });
 
@@ -151,23 +158,31 @@ describe('④ 停止链路：归属 + 主会话停了连带停', () => {
   });
 
   it('killChat 只停这条会话还在跑的，并标成 killed', async () => {
-    // 让它们真在跑：假上游每趟留 25ms，深到 60 步，200ms 后一定还没收尾
-    plan = { deep: 60, text: '不该到这一步' };
+    const waiting = [];
+    heldRequests = (signal) => new Promise((resolve, reject) => {
+      waiting.push(resolve);
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+    plan = { deep: 0, text: '乙没有被停止' };
     calls = 0;
     const a = subagent.create({ name: 'cascade-a', task: '慢慢跑', chatId: CHAT_A, cwd: T });
     const b = subagent.create({ name: 'cascade-b', task: '慢慢跑', chatId: CHAT_B, cwd: T });
     const sa = subagent.start(a.id);
     const sb = subagent.start(b.id);
-    // 等它们真进入 running（不然 runningCount 那侧还没记上）
-    await new Promise((r) => setTimeout(r, 200));
-    const res = subagent.killChat(CHAT_A);
-    expect(res.killed).toEqual([a.id]);
-    await sa.promise.catch(() => {});
-    await sb.promise.catch(() => {});
-    expect(db.prepare('SELECT status FROM ai_subagents WHERE id = ?').get(a.id).status).toBe('killed');
-    const bs = db.prepare('SELECT status FROM ai_subagents WHERE id = ?').get(b.id).status;
-    expect(['done', 'killed', 'failed']).toContain(bs);   // B 那条不该被 A 的停止牵连（它自己会跑完）
-    expect(frames.some((f) => f.id === a.id && f.phase === 'killed')).toBe(true);
+    try {
+      await vi.waitFor(() => expect(waiting).toHaveLength(2));
+      const res = subagent.killChat(CHAT_A);
+      expect(res.killed).toEqual([a.id]);
+      for (const release of waiting) release();
+      await sa.promise;
+      await sb.promise;
+      expect(db.prepare('SELECT status FROM ai_subagents WHERE id = ?').get(a.id).status).toBe('killed');
+      expect(db.prepare('SELECT status FROM ai_subagents WHERE id = ?').get(b.id).status).toBe('done');
+      expect(frames.some((f) => f.id === a.id && f.phase === 'killed')).toBe(true);
+    } finally {
+      for (const release of waiting) release();
+      heldRequests = null;
+    }
   }, 30000);
 });
 
@@ -239,7 +254,8 @@ describe('接线：派发那一枪与工具层都跟着改了', () => {
 
   it('交回的两个消费点都接上了：跨轮上文与安全边界各取一次', () => {
     expect(routes).toContain('subagent.takeDeliveries(chatId)');
-    const bm = routes.slice(routes.indexOf('const buildBaseMsgs = () =>'), routes.indexOf('await maybeAutoCompress'));
+    // buildBaseMsgs 现在带 skipTurnId 参数（重建基底时跳过本轮部件），切片锚点跟着改
+    const bm = routes.slice(routes.indexOf('const buildBaseMsgs = (skipTurnId) =>'), routes.indexOf('await maybeAutoCompress'));
     expect(bm.match(/takeDeliveries/g)).toHaveLength(1);
     const ib = routes.slice(routes.indexOf('const injectAtBoundary = () =>'), routes.indexOf('const ROUND_TOOL_BUDGET_TOKENS'));
     expect(ib.match(/takeDeliveries/g)).toHaveLength(1);

@@ -83,7 +83,7 @@
       .kb-chev::before { top: 0; }
       .kb-chev::after { top: 0.09em; }
       .kb-sub::before {
-        content: 'SINGLE USER · 127.0.0.1';
+        content: 'ENTERING THE K.H. AREA';
         display: block; color: #8a8d88;
         font-size: max(9px, 0.135em); font-weight: 500; letter-spacing: 0.12em; white-space: nowrap;
       }
@@ -94,7 +94,7 @@
       .kb-squares i[data-on] { background: #fff500; }
       .kb-tag { display: block; font-size: var(--kb-word); }
       .kb-tag::before {
-        content: '本地优先的单用户智能体工作台';
+        content: '无商业化自由多平台智能体';
         display: block; margin-top: 1.05em; color: #f5f5f0;
         font-size: max(10px, 0.22em); font-weight: 500; letter-spacing: 0.06em; white-space: nowrap;
       }
@@ -138,7 +138,12 @@
         if (!el) return;
         // 浏览器独立窗口（?kh=browser）是附属小窗，给它播开机动画只会闪一下莫名黑屏
         var bare = /[?&]kh=/.test(location.search);
-        if (cfg.on === false || bare) { el.parentNode.removeChild(el); window.__khBoot = null; return; }
+        var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)');
+        var motionOff = function () {
+          if (reduced && reduced.matches) return true;
+          try { return localStorage.getItem('kh.motion') === 'off'; } catch (_) { return false; }
+        };
+        if (cfg.on === false || bare || motionOff()) { el.parentNode.removeChild(el); window.__khBoot = null; return; }
         if (cfg.v) { var seq = el.querySelector('.kb-seq'); if (seq) seq.textContent = String(cfg.v).toUpperCase(); }
 
         var fill = el.querySelector('.kb-fill');
@@ -190,12 +195,32 @@
         function timedValue() {
           return Math.min(TIME_CAP, Math.round(ease(Math.min(1, (now() - t0) / DURATION)) * 100));
         }
+        /* 整块板子至少活这么久。里程碑齐得太快时（缓存热、bundle 秒到）以前会当场收尾，
+           整段不到 2 秒一闪而过。这里不给「跳 100 再干等」，那看着像卡在结尾；
+           而是用同一根 ease 曲线把剩下的进度**平缓**补上去，到点再扫光淡出。 */
+        var MIN_TOTAL_MS = 2000;
+        // 进度段至少这么长（余下的 hold/扫光/淡出是固定开销），保证整体 >= MIN_TOTAL_MS
+        var MIN_LIVE_MS = Math.max(700, MIN_TOTAL_MS - (HOLD_MS + WIPE_MS + EXIT_MS));
+        function scheduleFrame() {
+          if (raf !== null || !window.requestAnimationFrame) return;
+          raf = requestAnimationFrame(function () { raf = null; step(); });
+        }
         function step() {
           if (finished || removed) return;
-          // 里程碑到齐才允许真的 100%，也才允许开始收尾
-          if (allDone()) { finish(); return; }
+          if (motionOff()) { destroy(); return; }
+          var elapsed = now() - t0;
+          if (allDone()) {
+            // 里程碑到齐才允许真的 100%，也才允许开始收尾；
+            if (elapsed < MIN_LIVE_MS) {
+              var tt = Math.min(1, elapsed / MIN_LIVE_MS);
+              render(Math.min(99, Math.max(pct ? parseInt(pct.textContent, 10) || 0 : 0, Math.round(ease(tt) * 100))), 'READY');
+              scheduleFrame();
+              return;
+            }
+            finish(); return;
+          }
           render(Math.max(milestoneValue(), timedValue()), waitingFor());
-          raf = window.requestAnimationFrame ? requestAnimationFrame(step) : null;
+          scheduleFrame();
         }
         function render(value, label) {
           var e = value / 100;
@@ -231,8 +256,7 @@
                  allDone() ? 'READY' : waitingFor());
           cancelClocks();
           if (removed) return;
-          var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-          if (reduce || !window.requestAnimationFrame) { destroy(); return; }
+          if (motionOff() || !window.requestAnimationFrame) { destroy(); return; }
           /* 先停在 100% 一拍再动手：扫光一起来数字就没人看得见了，
              没有这 220ms，"读到了 100%"这件事其实没发生。 */
           var startFlourish = function () {

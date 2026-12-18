@@ -106,10 +106,12 @@ describe('renderIndex：按 mtime 缓存原文，重新构建后必须重读', (
     fs.writeFileSync(file, '<p>__A__ window.__KH_BOOT__ = "__KH_BOOT__";</p>', 'utf8');
     expect(bootinject.renderIndex(dir, { on: true })).toContain('__A__');
 
-    // mtime 只精确到毫秒，连写两次之间挪一下时钟基准，确保缓存真的被判定为过期
-    const t = Date.now() + 5;
-    fs.utimesSync(file, new Date(t), new Date(t));
+    // mtime 粒度在不同文件系统上不一样（豪秒/秒级都见过），所以先写内容、再把 mtime 明确往前推 5 秒，
+    // 保证「新 mtime > 缓存里记着的旧 mtime」是确定的 —— 之前先推时钟再写，写入会把 mtime 拉回现在，
+    // 在秒级粒度的盘上就偶发「判成没变」而挂掉。
     fs.writeFileSync(file, '<p>__B__ window.__KH_BOOT__ = "__KH_BOOT__";</p>', 'utf8');
+    const t = Date.now() + 5000;
+    fs.utimesSync(file, new Date(t), new Date(t));
     const again = bootinject.renderIndex(dir, { on: false });
     expect(again).toContain('__B__');
     expect(again).not.toContain('__A__');

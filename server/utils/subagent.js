@@ -37,7 +37,7 @@ const LIMITS = {
 /* 并发上限挪到「选项 → 设置 → 常规 → 子智能体并发上限」（键 subagent_max_parallel）。
    第七十五轮它是写死的 4，他要按机器情况调；0 = 不限。
    每次派发现读一次（一条 SQLite 查询），改完不用重启，也和后台任务那些设置项一个口径。 */
-const DEFAULT_MAX_PARALLEL = 5;
+const DEFAULT_MAX_PARALLEL = 0;
 function maxParallelPerChat() {
   try {
     const v = db.prepare('SELECT value FROM settings WHERE key = ?').get('subagent_max_parallel')?.value;
@@ -228,11 +228,11 @@ function toolText(res) {
   return parts.join('\n') || '(无输出)';
 }
 
-async function callOnce({ modelRow, messages, tools, signal }) {
+async function callOnce({ modelRow, messages, tools, signal, sessionId }) {
   const protocols = require('./protocols');
   const req = protocols.buildChatRequest(modelRow, {
     model: modelRow.model_id, messages, tools: tools.length ? tools : undefined, stream: false,
-  });
+  }, { sessionId });
   const resp = await fetch(req.url, {
     method: req.method, headers: req.headers, body: JSON.stringify(req.body),
     dispatcher: makeDispatcher(modelRow), signal,
@@ -360,7 +360,12 @@ async function drive(id) {
     for (let i = 0; ; i++) {
       if (handle.status === 'killed') break;
       patch(id, { iter: i + 1 });
-      const r = await callOnce({ modelRow, messages, tools, signal: handle.controller.signal });
+      // 子智能体属于父对话的一次内部任务：会话头跟父会话走同一个 ID，
+      // 这样它的请求和主线落在同一台后端上，缓存也能接着复用（缺这个头 opencode 直接 400）。
+      const r = await callOnce({
+        modelRow, messages, tools, signal: handle.controller.signal,
+        sessionId: rec.parent_chat_id ? `kh-chat-${rec.parent_chat_id}` : '',
+      });
       if (r.error) {
         const msg = `第 ${i + 1} 步请求失败：${r.error}`;
         saveSteps(id, steps);
@@ -533,8 +538,53 @@ async function wait(id, timeoutMs) {
   return { pending: true, id, status: now?.status || 'running', iter: now?.iter || 0, message: `等了 ${Math.round(cap / 1000)} 秒还没结束（已跑 ${now?.iter || 0} 步）。再等用 agent_wait("${id}")；它结束时结论也会自己回到本会话。` };
 }
 
-function list(chatId) {
+/**
+ * 等**一批**子智能体全部终止（done / failed / killed）。
+ * timeoutMs <= 0 表示不设上限 —— 这是 wait_subagent 工具的语义（「等到都终止为止」），
+ * 与 wait() 那条「当场拿一个结果、有上限」的老路径分开，避免把两者的超时口径搞混。
+ * 结论由本次调用带走（takeDelivery），所以 finish 时不会再往会话里补一条汇报。
+ */
+async function waitAll(ids, timeoutMs = 0) {
   ensureTable();
+  const list = [...new Set((Array.isArray(ids) ? ids : String(ids || '').split(/[\s,]+/)).map((s) => String(s).trim()).filter(Boolean))];
+  if (!list.length) return { error: 'wait_subagent:至少要给一个子智能体 id（用 agent_list 看有哪些）' };
+  const TERMINAL = new Set(['done', 'failed', 'killed']);
+  const missing = list.filter((id) => !rowOf(id));
+  if (missing.length) return { error: `wait_subagent:子智能体 ${missing.join(', ')} 不存在（用 agent_list 看有哪些）` };
+
+  const pendingAtStart = list.filter((id) => !TERMINAL.has(rowOf(id).status));
+  for (const id of pendingAtStart) noteWaiting(id);
+  const cap = Number(timeoutMs) > 0 ? Number(timeoutMs) : 0;
+  const deadline = cap ? Date.now() + cap : Infinity;
+  let timedOut = false;
+  try {
+    for (;;) {
+      const rows = list.map((id) => rowOf(id));
+      if (rows.every((r) => r && TERMINAL.has(r.status))) break;
+      if (Date.now() >= deadline) { timedOut = true; break; }
+      await new Promise((r) => setTimeout(r, 600));
+    }
+  } finally {
+    // 结束的：结论归这次调用；没结束的（超时）：把等待标记撤掉，让它照常回会话
+    for (const id of pendingAtStart) {
+      const r = rowOf(id);
+      if (r && TERMINAL.has(r.status)) takeDelivery(id);
+      else undoWaiting(id);
+    }
+  }
+  const rows = list.map((id) => rowOf(id));
+  return {
+    items: rows.map((r) => ({
+      id: r.id, name: r.name, status: r.status,
+      result: r.status === 'done' ? String(r.result || '') : '',
+      error: r.status === 'failed' ? String(r.error || '') : '',
+      ms: r.finished_at ? Date.parse(r.finished_at) || 0 : 0,
+    })),
+    timedOut,
+  };
+}
+
+function list(chatId) {
   const rows = allRows(200);
   const scoped = chatId ? rows.filter(r => r.parent_chat_id === chatId) : rows;
   return scoped.map(r => ({
@@ -591,6 +641,38 @@ function killChat(chatId) {
   return { killed: ids };
 }
 
+/**
+ * 清掉「已经交回、且已经终止」的旧记录。
+ * 用户的抱怨：上一个回合里子智能体已经把结论交回来了，却一直挂在数据库中与右栏里，
+ * 越用越多，全是没用的历史。
+ * 口径：交付过（delivered=1）**并且**已经终止（done/failed/killed）→ 删。
+ * 没交付的、还在跑的一律不动（它们还要把结论送回会话）。
+ * @param {string[]} keepIds 本轮刚产生的，先留一手（侧栏这一轮里还能看）
+ */
+function purgeFinished(keepIds = []) {
+  ensureTable();
+  const keep = new Set((keepIds || []).map(String));
+  let rows = [];
+  try {
+    rows = db.prepare("SELECT id FROM ai_subagents WHERE COALESCE(delivered,0) = 1 AND status IN ('done','failed','killed')").all();
+  } catch (e) { return 0; }
+  let n = 0;
+  for (const r of rows) {
+    if (keep.has(String(r.id))) continue;
+    try { db.prepare('DELETE FROM ai_subagents WHERE id = ?').run(r.id); live.delete(String(r.id)); n += 1; } catch (e) { /* 单条失败不影响别的 */ }
+  }
+  return n;
+}
+
+/** 关服务时调用：进程要退了，这些记录再留着就是下一位打开时的幽灵（状态还写着「运行中」）。 */
+function purgeAll() {
+  ensureTable();
+  let n = 0;
+  try { const r = db.prepare('DELETE FROM ai_subagents').run(); n = Number(r.changes) || 0; } catch (e) { return 0; }
+  live.clear();
+  return n;
+}
+
 function remove(id, chatId) {
   ensureTable();
   const rec = rowOf(id);
@@ -605,6 +687,6 @@ function remove(id, chatId) {
 
 module.exports = {
   setHost, ensureTable,
-  create, start, spawn, wait, list, detail, kill, killChat, remove,
+  create, start, spawn, wait, waitAll, list, detail, kill, killChat, remove, purgeFinished, purgeAll,
   BUILTIN_ALLOW, LIMITS, maxParallelPerChat, DEFAULT_MAX_PARALLEL, takeDeliveries,
 };

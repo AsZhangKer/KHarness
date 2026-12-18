@@ -36,6 +36,19 @@ describe('公式摘取', () => {
     expect(html).not.toContain('md-math');
   });
 
+  it('支持单字符公式、括号分隔符，并忽略缩进代码', () => {
+    const html = renderMarkdown('单字符 $x$ 和 \\(y\\)\n\n    $z$');
+    expect(html).toContain('data-src="x"');
+    expect(html).toContain('data-src="y"');
+    expect(html).not.toContain('data-src="z"');
+  });
+
+  it('链接标题中的美元分隔符仍然是普通文本', () => {
+    const html = renderMarkdown('[链接](https://example.com "$x$")');
+    expect(html).toContain('title="$x$"');
+    expect(html).not.toContain('md-math');
+  });
+
   it('混排：代码块 + 公式各归各', () => {
     const html = renderMarkdown('见 $a^2$：\n```\n$env:PATH\n```\n');
     expect(html).toContain('md-math');

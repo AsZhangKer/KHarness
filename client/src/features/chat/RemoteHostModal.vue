@@ -6,7 +6,7 @@
         <KInput v-model="form.username" label="用户名" placeholder="root" />
       </div>
       <div class="row2">
-        <KInput v-model="form.host" label="主机域名 / IP" placeholder="192.168.1.10" />
+        <KInput v-model="form.host" label="主机域名 / IP" placeholder="203.0.113.10" />
         <KInput v-model="form.port" label="端口" placeholder="22" type="number" />
       </div>
 
@@ -29,12 +29,12 @@
           <span>PEM私钥</span>
           <textarea v-model="form.private_key" rows="4" :placeholder="editing && form.has_key ? '留空以保持原PEM私钥' : '-----BEGIN OPENSSH PRIVATE KEY-----'" spellcheck="false"></textarea>
         </label>
-        <KInput v-model="form.secret" :label="passHint" placeholder="私钥没有口令就留空" />
+        <KInput v-model="form.secret" :label="passHint" placeholder="无口令可留空" />
       </template>
 
       <label class="field">
         <span>工作目录</span>
-        <input v-model="form.default_cwd" placeholder="/srv/app 或 /home/ker" spellcheck="false" />
+        <input v-model="form.default_cwd" placeholder="/srv/app 或 /home/user" spellcheck="false" />
         <button class="peek" type="button" title="浏览远端目录" :disabled="!hostId" @click="browse">
           <i class="fas fa-folder-open"></i>
         </button>
@@ -57,7 +57,7 @@
         </div>
       </div>
 
-      <div v-if="testing" class="muted tip"><i class="fas fa-circle-notch fa-spin"></i> 正在连接…</div>
+      <div v-if="testing" class="muted tip"><BusyIcon :size="12" /> 正在连接…</div>
       <div v-else-if="testResult" class="tip" :class="testResult.ok ? 'good' : 'bad'">
         <i class="fas" :class="testResult.ok ? 'fa-circle-check' : 'fa-triangle-exclamation'"></i>
         <span class="ellip">{{ testResult.ok ? testResult.info : testResult.error }}</span>
@@ -76,6 +76,7 @@
 
 <script setup>
 import { computed, reactive, ref, watch } from 'vue';
+import BusyIcon from '../../ui/BusyIcon.vue';
 import KModal from '../../ui/KModal.vue';
 import KButton from '../../ui/KButton.vue';
 import KInput from '../../ui/KInput.vue';

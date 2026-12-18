@@ -23,6 +23,7 @@ const DATA_DIR_ISOLATED = path.resolve(DATA_DIR) !== SERVER_DIR;
 
 const SHOT_DIRS = new Set(['screen-shots', 'browser-shots']);
 const PRIVATE_SEGS = new Set(['.kh-undo', '.kh-term']);
+const TMP_DIR = require('node:os').tmpdir();
 const LOG_EXT = '.log';
 
 const norm = (p) => (IS_WIN ? String(p).toLowerCase() : String(p));
@@ -37,6 +38,9 @@ function under(abs, root) {
 /** 命中了私人数据：返回相对哪个根、以及被切分的路径段 */
 function privateHit(abs, ctx = {}) {
   const a = path.resolve(String(abs || ''));
+  if (under(a, TMP_DIR) && /^kharness-doc-[\da-z]+$/i.test(path.relative(TMP_DIR, a).split(path.sep)[0])) {
+    return { abs: a, why: '临时粘贴文档（只通过本会话附件引用读取）' };
+  }
   const roots = DATA_DIR_ISOLATED ? [DATA_DIR, SERVER_DIR] : [SERVER_DIR];
   for (const root of roots) {
     if (!under(a, root)) continue;

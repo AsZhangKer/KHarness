@@ -16,9 +16,6 @@
       <button class="icon-btn" :class="{ on: readonlyMode }" type="button" title="只读模式" @click="toggle('readonlyMode')">
         <i class="fas fa-eye"></i>
       </button>
-      <button class="icon-btn" :class="{ on: autoMode }" type="button" title="模型池自动切换" @click="toggle('autoMode')">
-        <i class="fas fa-layer-group"></i>
-      </button>
       <button class="icon-btn" type="button" :title="'审批模式：' + approvalMode" @click="$emit('cycle-approval')">
         <i class="fas fa-shield-halved"></i>
       </button>
@@ -33,7 +30,6 @@ const props = defineProps({
   agentMode: Boolean,
   planMode: Boolean,
   readonlyMode: Boolean,
-  autoMode: Boolean,
   approvalMode: { type: String, default: 'default' },
 });
 

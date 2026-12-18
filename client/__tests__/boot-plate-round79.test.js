@@ -140,6 +140,8 @@ describe('进度是真的：里程碑没齐就不许谎报 100%', () => {
     const { doc, win } = mount();
     for (const id of ['module', 'app', 'prefs', 'route']) win.__khBoot.mark(id);
     vi.advanceTimersByTime(48);
+    expect(pctOf(doc)).toBeLessThan(100);
+    vi.advanceTimersByTime(720);
     expect(pctOf(doc)).toBe(100);
     expect(doc.querySelector('.kb-status').textContent).toBe('READY');
     // 100% 得先停一拍（HOLD_MS）才允许动扫光，否则这一格数字没人看得见
@@ -193,8 +195,7 @@ describe('两层保险栓：板子永远不能把应用盖住', () => {
   it('系统要少动效（prefers-reduced-motion）就直接拿走板子，不放扫光', () => {
     vi.useFakeTimers();
     const { doc, win } = mount({ reduce: true });
-    for (const id of ['module', 'app', 'prefs', 'route']) win.__khBoot.mark(id);
-    vi.advanceTimersByTime(48);
     expect(doc.getElementById('kh-boot')).toBeNull();
+    expect(win.__khBoot).toBeNull();
   });
 });

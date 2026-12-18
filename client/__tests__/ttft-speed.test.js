@@ -36,10 +36,13 @@ describe('首字：客户端那把表是权威，服务端 ttft_ms 只兜底', (
     const tool = store.slice(store.indexOf("} else if (t === 'tool')"), store.indexOf("} else if (t === 'tool_result')"));
     expect(tool).toMatch(/markArtifact\(p\);\s*\n\s*markFirstToken\(p, reply\);/);
   });
-  it('<1s 显示毫秒，没读数显示「—」', () => {
+  it('输入框上方显示提供商/模型、TTFT 秒数与 tok/s（不带中文前缀）；没读数显示「—」', () => {
     expect(composer).toMatch(/if \(!ms\) return '—';/);
-    expect(composer).toMatch(/ms < 1000 \? `\$\{Math\.round\(ms\)\}ms`/);
-    expect(composer).not.toMatch(/\/ 1000\)\.toFixed\(1\) \+ 's'/);
+    expect(composer).toMatch(/\(Math\.max\(1, ms\) \/ 1000\)\.toFixed\(1\)/);
+    expect(composer).toContain('TTFT:{{ firstTokenText }}');
+    expect(composer).not.toContain('首字延迟');
+    expect(composer).toContain('{{ tokPerSecText }} tok/s');
+    expect(composer).not.toMatch(/[\u4e00-\u9fa5]+\s*\{\{\s*tokPerSecText\s*\}\}/);
   });
 });
 

@@ -1,5 +1,5 @@
 <template>
-  <div class="backdrop" aria-hidden="true">
+  <div class="backdrop theme-backdrop" aria-hidden="true">
     <template v-if="backdrop === 'aurora-blue' || backdrop === 'aurora-purple'">
       <div class="aurora a1"></div>
       <div class="aurora a2"></div>

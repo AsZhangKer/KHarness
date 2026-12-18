@@ -85,7 +85,8 @@ describe('接线：两条打开路径都得回读配置', () => {
     expect(store).toMatch(/applyChatMeta,\s*\/\/|applyChatMeta,/g);
   });
   it('完整那条路径共用同一个 applyChatMeta（不留第二套口径）', () => {
-    expect(store).toMatch(/state\.tasks = res\?\.tasks \|\| \[\];\s*(tasksByChat\[id\] = state\.tasks;\s*)?applyChatMeta\(chat\);/);
+    const normal = store.slice(store.indexOf('const res = await aiApi.getChat(id, { limit: OPEN_LIMIT })'), store.indexOf('// 右栏那四格'));
+    expect(normal).toContain('applyChatMeta(chat);');
     // 那段回读只许存在一份：函数体一次，两处调用点
     expect(store.match(/state\.planMode = !!chat\.plan_mode;/g)?.length).toBe(1);
   });

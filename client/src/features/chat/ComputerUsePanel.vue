@@ -17,7 +17,7 @@
     <div v-else-if="!st.enabled" class="card">
       <p class="muted">
         {{ loaded
-          ? 'Computer Use 未启用，请到 设置 → 实验室功能 → Computer Use 打开。'
+          ? 'Computer Use 未启用，请到 设置 → 常规 → Computer Use 打开。'
           : '还没读到 Computer Use 的状态，上面就是原因。' }}
       </p>
     </div>
@@ -45,7 +45,7 @@
           </button>
         </div>
         <p v-if="!wins.length && !probing && !winErr" class="muted">
-          还没有清单。坐标引擎在跑就能列出当前所有窗口，点「刷新屏幕上的窗口」。
+          暂无清单。点击「刷新屏幕上的窗口」重新获取。
         </p>
         <p v-if="winErr" class="err-text">{{ winErr }}</p>
         <div v-for="w in wins" :key="w.hwnd" class="win">
@@ -69,7 +69,7 @@
           <span class="grow">已放行目标</span>
           <span class="muted">{{ (st.grants || []).length }} 个</span>
         </div>
-        <p v-if="!(st.grants || []).length" class="muted">现在没有任何目标被放行，AI 动不了东西。</p>
+        <p v-if="!(st.grants || []).length" class="muted">当前无已放行目标，AI 无法操作。</p>
         <div v-for="g in st.grants" :key="g.id" class="win">
           <div class="row">
             <span class="grow ellip mono" :title="g.exe || g.title || ''">{{ baseName(g.exe) || g.title || '（按窗口放行）' }}</span>
@@ -86,7 +86,7 @@
       <button class="k-btn danger stop" type="button" :disabled="busy" @click="emergencyStop">
         <i class="fas fa-hand"></i> 急停：撤销全部授权
       </button>
-      <p class="muted tip">快捷键（如果设了）在任意场合按下同样有效，包括别的程序在前台时。</p>
+      <p class="muted tip">快捷键在任意场合生效（含其他程序在前台）。</p>
     </template>
   </div>
 </template>
@@ -227,7 +227,9 @@ async function eventLoop() {
       evCtrl = new AbortController();
       const d = await aiApi.computerEvents(since, evCtrl.signal);
       if (stopped) break;
-      since = Number(d?.latest) || since;
+      // 空回包（例如后端升级中）不能让空转的请求一直占着页面。
+      if (!Array.isArray(d?.events)) { await sleep(4000); continue; }
+      since = Number(d.latest) || since;
       const evs = d?.events || [];
       if (evs.length) {
         const last = evs[evs.length - 1];
@@ -244,6 +246,7 @@ async function eventLoop() {
 
 onMounted(async () => {
   await refresh(true);
+  if (stopped) return;
   // 事件流只从现在这一刻开始要：服务端记着本次运行以来的全部急停，
   // 从 0 起读会把早就看过的那几次急停重新弹一遍 toast
   since = Date.now();

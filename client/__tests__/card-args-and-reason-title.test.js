@@ -87,7 +87,7 @@ describe('⑦ 工具卡看得见实际请求内容', () => {
       ],
     });
     const args = host.querySelector('.step .step-head .args');
-    expect(args.textContent).toContain('pattern=kh73');
+    expect(args.textContent).toContain('pattern: "kh73"');
     expect(host.querySelector('.step .step-head').textContent).toContain('D:\\proj');   // 路径仍在原来的位置
     unmount();
   });

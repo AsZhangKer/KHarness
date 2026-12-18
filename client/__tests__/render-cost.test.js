@@ -71,6 +71,8 @@ describe('渲染开销读数', () => {
       tl.value[tl.value.length - 1].text += '又长了一点。';
       await nextTick();
     }
+    // 直播 Markdown 每 100ms 提交一次；nextTick 只等 Vue，不等这颗定时器。
+    await vi.waitFor(() => expect(host.querySelector('.body-wrap:last-of-type .body')?.textContent || host.textContent).toContain('又长了一点'));
     const perDelta = (counters.markdown - baseline) / 30;
     console.log(`  [读数] 30 次增量共调用 renderMarkdown ${counters.markdown - baseline} 次：平均每次增量重算 ${perDelta.toFixed(1)} 个条目（本轮文本条目 10 个）`);
     // 先证明这一轮真的重渲染了（不然这条读数就是假的）。

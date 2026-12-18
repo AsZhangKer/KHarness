@@ -173,7 +173,6 @@ describe('源码守卫：所有「要发给上游的带 tool_calls 的 assistant
     'routes/ai.js',
     'utils/subagent.js',
     'utils/sidebar.js',
-    'utils/orchestrator.js',
   ])('%s 里每一处 tool_calls 推送都有 reasoning_content', (rel) => {
     const src = fs.readFileSync(path.join(HERE, '..', rel), 'utf8');
     const hits = src.match(RE) || [];

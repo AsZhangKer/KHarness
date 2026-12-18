@@ -8,6 +8,19 @@ const { contextBridge, ipcRenderer } = require('electron');
 // 而不是让页面去 invoke 一把才知道 —— 挂 CSS 类要在首帧前定下来，晚一帧就闪一下系统栏样式。
 const FRAMELESS = process.argv.includes('--kh-frameless=1');
 
+// R/W are shell shortcuts too. Report actual focus, not merely whether the terminal is open.
+let terminalFocused = false;
+function syncTerminalFocus() {
+  const focused = document.hasFocus() && !!document.activeElement?.closest('.td-host .xterm');
+  if (focused === terminalFocused) return;
+  terminalFocused = focused;
+  ipcRenderer.send('kh:terminal-focus', focused);
+}
+window.addEventListener('focusin', syncTerminalFocus);
+window.addEventListener('focusout', () => queueMicrotask(syncTerminalFocus));
+window.addEventListener('focus', syncTerminalFocus);
+window.addEventListener('blur', syncTerminalFocus);
+
 contextBridge.exposeInMainWorld('khDesktop', {
   isDesktop: true,
   platform: process.platform,
@@ -24,6 +37,8 @@ contextBridge.exposeInMainWorld('khDesktop', {
   screenList: () => ipcRenderer.invoke('kh:screen-list'),
   // 把界面主题的明暗报给主进程：内嵌网页只能靠 prefers-color-scheme 认深色，读不到我们的 CSS 变量
   setThemeScheme: (scheme) => ipcRenderer.invoke('kh:theme-scheme', { scheme }),
+  setWindowMaterial: (mode, transparency) => ipcRenderer.invoke('kh:window-material', { mode, transparency }),
+  notify: (title, body) => ipcRenderer.invoke('kh:notify', { title, body }),
   // 剪贴板读写走主进程：渲染进程里 navigator.clipboard.readText() 要权限、还常被静默拒绝，
   // 终端右键粘贴点三次没反应就是它。桌面端一律走这里；网页模式仍回落到 navigator.clipboard。
   clipboardRead: () => ipcRenderer.invoke('kh:clipboard-read'),
@@ -47,11 +62,5 @@ contextBridge.exposeInMainWorld('khDesktop', {
     ipcRenderer.on('kh:win-state', h);
     return () => ipcRenderer.removeListener('kh:win-state', h);
   },
-  /* 「要不要关这扇窗」的裁决交给页面：只有页面知道还有没有会话在回答中。
-     主进程按 Ctrl+W 时不再直接 close，而是发这一句，页面问完人再调 winCtl('close')。 */
-  onAskClose: (cb) => {
-    const h = () => cb();
-    ipcRenderer.on('kh:ask-close', h);
-    return () => ipcRenderer.removeListener('kh:ask-close', h);
-  },
+  // 主窗口关闭行为统一由桌面进程决定：有托盘时隐藏，退出另走托盘菜单。
 });

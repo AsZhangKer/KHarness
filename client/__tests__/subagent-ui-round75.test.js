@@ -116,7 +116,7 @@ describe('③ 卡片可点 + 步骤弹窗', () => {
     expect(text).toContain('查登录逻辑');
     expect(text).toContain('grep');
     expect(text).toContain('先看路由。');
-    expect(text).toContain('pattern=login');
+    expect(text).toContain('pattern: "login"');
     expect(text).toContain('运行中');
     // 「像主聊天窗，但没有发送消息按钮」：没有输入框、没有发送键
     expect(body.querySelector('textarea')).toBeFalsy();

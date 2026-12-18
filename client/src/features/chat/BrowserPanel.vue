@@ -21,7 +21,7 @@
   >
     <header class="bc-head">
       <span class="t"><i class="fas fa-globe"></i> 内嵌浏览器</span>
-      <span v-if="st.working" class="busy"><i class="fas fa-circle-notch fa-spin"></i> 智能体正在操作</span>
+      <span v-if="st.working" class="busy"><BusyIcon :size="12" /> 智能体正在操作</span>
       <span v-else-if="st.lastAction" class="idle" :title="st.lastArgs">上一步：{{ st.lastAction }}</span>
       <span v-if="isWin" class="grow"></span>
       <button
@@ -30,7 +30,7 @@
         type="button"
         :class="{ on: st.pinned }"
         :aria-pressed="st.pinned ? 'true' : 'false'"
-        :title="st.pinned ? '已固定' : '固定浏览器边栏(默认无操作20s收起)'"
+        :title="st.pinned ? '已固定' : '固定边栏（闲置 20 秒后收起）'"
         @click="togglePin"
       ><i class="fas fa-thumbtack"></i></button>
       <button v-if="!isWin" class="icon-btn" type="button" title="收起" @click="store.collapse()"><i class="fas fa-xmark"></i></button>
@@ -41,14 +41,14 @@
       <button class="icon-btn sm" type="button" :disabled="!st.canForward" @click="go(1)"><i class="fas fa-arrow-right"></i></button>
       <button class="icon-btn sm" type="button" @click="reload()"><i class="fas fa-rotate-right"></i></button>
       <!-- 关闭 = 回到默认空白页。「收起」只是藏起这一栏、网页还活着，之前没有真正的关闭入口 -->
-      <button class="icon-btn sm" type="button" title="关闭页面（回到空白页）" @click="closePage"><i class="fas fa-file-circle-xmark"></i></button>
-      <input class="k-input mono addr" v-model="addrInput" placeholder="输入域名、IP地址……" @keydown="imeEnter" />
+      <button class="icon-btn sm" type="button" title="清除页面" @click="closePage"><i class="fas fa-file-circle-xmark"></i></button>
+      <input class="k-input mono addr" v-model="addrInput" placeholder="输入网址" @keydown="imeEnter" />
       <!-- UA：一颗键管两种形态，图标就是当前形态（AI 的 browser_useragent 工具改的是同一个值） -->
       <button
         class="icon-btn sm ua-btn"
         type="button"
         :class="{ on: uaMode === 'mobile' }"
-        :title="uaMode === 'mobile' ? '当前：手机版 UA（点一下切回电脑版）' : '当前：电脑版 UA（点一下换成手机版）'"
+        :title="uaMode === 'mobile' ? '手机版 UA（点击切换）' : '电脑版 UA（点击切换）'"
         :aria-pressed="uaMode === 'mobile' ? 'true' : 'false'"
         @click="setUaMode(uaMode === 'mobile' ? 'desktop' : 'mobile')"
       >
@@ -59,7 +59,7 @@
       <button
         class="icon-btn sm detach-btn"
         type="button"
-        :title="isWin ? '还原到右侧浏览器栏' : '独立窗口（这一栏整条搬出去，可拖边改大小）'"
+        :title="isWin ? '还原到右侧浏览器栏' : '独立窗口'"
         @click="isWin ? attachToSidebar() : detachToWindow()"
       >
         <i class="fas" :class="isWin ? 'fa-down-left-and-up-right-to-center' : 'fa-up-right-and-down-left-from-center'"></i>
@@ -81,7 +81,7 @@
       <div v-if="blankPage" class="bc-blank">
         <i class="fas fa-globe"></i>
         <div class="bc-blank-t">空白页</div>
-        <div class="muted">在上方输入网址后回车，或者直接让 AI 打开网页。</div>
+        <div class="muted">输入网址后回车，或由 AI 打开。</div>
       </div>
     </div>
     <template v-if="isWin">
@@ -99,7 +99,7 @@
     <footer class="bc-foot">
       <span class="muted ellip" :title="st.url">{{ st.title || st.url || '空白页' }}</span>
       <span v-if="st.errors.length" class="errs" :title="st.errors.join('\n')"><i class="fas fa-triangle-exclamation"></i> {{ st.errors.length }}</span>
-      <span v-if="!viewportOk" class="errs" title="guest 页面视口刷新失败，请收起栏再展开重试">视口未就绪</span>
+      <span v-if="!viewportOk" class="errs" title="视口刷新失败，请收起后重新展开。">视口未就绪</span>
       <span class="muted">{{ online ? '在线' : '未连接' }} · 队列 {{ queued }}</span>
     </footer>
 
@@ -120,6 +120,7 @@
 
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import BusyIcon from '../../ui/BusyIcon.vue';
 import { txt } from '../../copy';
 import { aiApi } from '../../api';
 import { browserStore as store } from '../../stores/browser';
@@ -127,6 +128,7 @@ import { toast } from '../../stores/toast';
 import { uiPrefs as prefs } from '../../stores/prefs';
 import { imeKey } from '../../utils/ime';
 import { logErr } from '../../utils/errlog';
+import { completeBrowserAction, withinBrowserDeadline } from './browserAction';
 
 const st = store.state;
 const props = defineProps({ mode: { type: String, default: 'sidebar' } });
@@ -152,10 +154,24 @@ let ro = null;
 let offEvents = null;
 let idleWaiters = [];
 let viewReady = false;   // 主进程那边那个 BrowserView 建好了没
+let activeSignal = null;
+let heldBounds = null;
+let heldNativeBounds = null;
+let activeActionId = null;
+const pollController = new AbortController();
+
+function checkAction() {
+  if (stopped || activeSignal?.aborted) throw new Error('浏览器操作已结束或面板已关闭。');
+}
 
 /** 和主进程说话；那边用 { error } 表示失败，这里统一抛出去 */
 async function bv(msg) {
-  const r = await window.khDesktop.bview(msg);
+  const signal = activeSignal;
+  const r = await withinBrowserDeadline(() => {
+    if (signal?.aborted) throw new Error('浏览器操作已结束。');
+    return window.khDesktop.bview(msg);
+  }, 3500, '内嵌浏览器未响应。');
+  if (signal?.aborted) throw new Error('浏览器操作已结束。');
   if (r && r.error) {
     // 视图整个没了（独立窗口被强关、主进程重建过）：下次重新建一个，
     // 别一直拿着一具尸体，否则这一栏除了收起再展开没有别的救法
@@ -212,17 +228,25 @@ function holeBounds() {
  * 于是首次建视图直接抛「浏览器栏无法正确渲染」（他第七十四轮报的那条）。
  */
 async function waitForHole(ms = 1500) {
+  const signal = activeSignal;
   const deadline = Date.now() + ms;
+  let previous = '';
+  let stableSince = Date.now();
   for (;;) {
-    if (holeBounds()) return true;
-    if (Date.now() > deadline) return false;
+    if (stopped || signal?.aborted) throw new Error('浏览器操作已结束。');
+    const bounds = holeBounds();
+    const key = bounds ? `${bounds.x},${bounds.y},${bounds.width},${bounds.height}` : '';
+    const now = Date.now();
+    if (key !== previous) { previous = key; stableSince = now; }
+    if ((bounds && now - stableSince >= 120) || now >= deadline) return bounds;
     await new Promise((r) => setTimeout(r, 60));
   }
 }
 
 /** 第一次用到才建视图；之后每次用到都把窗口带回前台（挡住时点击与截图都会失效） */
 async function ensureView() {
-  const bounds = holeBounds();
+  checkAction();
+  const bounds = heldBounds || holeBounds();
   if (!viewReady) {
     // 建视图时就带上 UA：第一次导航之前设才算数
     // 洞量不到尺寸也照样要 create —— 主进程那边可能已经有一个视图活在独立窗口里，
@@ -235,8 +259,8 @@ async function ensureView() {
       throw new Error(txt('chat.browser.noHole', { w: r.w, h: r.h }));
     }
     viewReady = true;
-  } else if (bounds) {
-    // 没有 bounds 就什么都别发：bv({op:'bounds', bounds:null}) 在主进程那边等于 setBounds(0,0,0,0)
+  } else if (bounds && !heldNativeBounds) {
+    // 动作已经锁定原生边界时，导航只需聚焦，不重复设尺寸。
     await bv({ op: 'bounds', bounds });
   }
   await bv({ op: 'focus' }).catch(() => {});
@@ -273,6 +297,8 @@ async function attachToSidebar() {
  * 不是宿主窗口发来的 bounds/show/hide 一律忽略（侧栏和独立窗口同时活着的那几秒尤其需要）。
  */
 async function syncBounds() {
+  // 自动布局仅在动作之间更新，不能把在途动作的视图移走或设成 0×0。
+  if (stopped || actionHold.value) return;
   if (!shown.value) { await bv({ op: 'hide' }).catch(() => {}); return; }
   if (!viewReady) return;
   // 空白页：把原生视图藏起来，让那块 DOM 空状态露出来。视图本体留着（下次导航直接show回来），
@@ -309,8 +335,10 @@ async function execJs(expr) {
  * 另外：guest 里返回 Promise 不会被 await，所以异步等待一律放宿主侧轮询。
  */
 async function execJsSafe(expr, tries = 3) {
+  const signal = activeSignal;
   let lastErr = null;
   for (let i = 0; i < tries; i += 1) {
+    if (stopped || signal?.aborted) throw new Error('浏览器操作已结束。');
     try {
       const v = await execJs(expr);
       if (typeof v === 'string' && /could not be cloned|GUEST_VIEW_MANAGER_CALL/i.test(v)) {
@@ -361,7 +389,7 @@ async function guestBox() {
     if (s && s.bounds) real = { w: Number(s.bounds.width) || 0, h: Number(s.bounds.height) || 0 };
   } catch (e) { /* 问不到就当没尺寸，让上层报出来 */ }
   // 独立窗口里页面尺寸由那一扇说了算，洞照样量得到（就是它自己那块让出 10px 的洞）
-  const b = holeBounds();
+  const b = heldBounds || holeBounds();
   return { hw: b ? b.width : 0, hh: b ? b.height : 0, iw: inner.iw || 0, ih: inner.ih || 0, dpr: inner.dpr || 0, realW: real.w, realH: real.h, err };
 }
 
@@ -372,13 +400,21 @@ async function guestBox() {
  */
 async function settleForAction() {
   // 独立窗口那一扇没有「收起」状态，不用为它撑开侧栏（也绝不许把视图搬回侧边）
+  const signal = activeSignal;
   if (!shown.value) store.expand();
   await nextTick();
   // 展开是有 0.18s 宽度过渡的，等洞量得到再动视图 —— 不等就有第一次动作必抛错
-  await waitForHole();
+  const bounds = await waitForHole();
+  if (stopped || signal?.aborted) return false;
+  heldBounds = bounds;
   try {
-    if (!viewReady) await ensureView();
-    else await syncBounds();
+    if (!heldBounds) {
+      const { w, h } = holeRaw();
+      throw new Error(txt('chat.browser.noHole', { w, h }));
+    }
+    await ensureView();
+    if (stopped || signal?.aborted) return false;
+    heldNativeBounds = (await bv({ op: 'hold-layout', id: activeActionId })).bounds || null;
   } catch (e) {
     settleWhy.value = String((e && e.message) || e);
     flash(settleWhy.value);
@@ -387,11 +423,12 @@ async function settleForAction() {
   const deadline = Date.now() + 5000;
   for (;;) {
     const b = await guestBox();
+    if (stopped || signal?.aborted) return false;
     const z = mainZoom(b.dpr);
     // 洞是 CSS px、视图是 DIP，乘上缩放倍数才是同一个东西；
     // 容差按尺寸给（两边各自取整 + 缩放读数的浮点误差），但搬歪一格仍然过不了
-    const wantW = Math.round(b.hw * z);
-    const wantH = Math.round(b.hh * z);
+    const wantW = heldNativeBounds?.width ?? Math.round(b.hw * z);
+    const wantH = heldNativeBounds?.height ?? Math.round(b.hh * z);
     const tolW = Math.max(10, Math.round(wantW * 0.03));
     const tolH = Math.max(10, Math.round(wantH * 0.03));
     if (b.iw > 40 && b.ih > 40 && b.realW >= 40 && b.realH >= 40 && Math.abs(b.iw - wantW) <= tolW && Math.abs(b.ih - wantH) <= tolH) {
@@ -413,15 +450,17 @@ async function settleForAction() {
       flash(settleWhy.value);
       return false;
     }
-    // 视图还没建起来（第一轮就量不到洞）时得在这里重试建，不能只 syncBounds ——
-    // syncBounds 在 !viewReady 时是直接 return 的，那样五秒里其实什么都没做，最后必然超时
-    if (!viewReady) { await ensureView().catch(() => {}); } else { await syncBounds(); }
+    // 等 Chromium 提交刚设定的视口，不追着鼠标反复重设尺寸。
+    checkAction();
     await new Promise((r) => setTimeout(r, 150));
   }
 }
 
 async function cdp(method, params) {
-  const r = await window.khDesktop.cdp(guestId(), method, params);
+  const signal = activeSignal;
+  checkAction();
+  const r = await withinBrowserDeadline(() => window.khDesktop.cdp(guestId(), method, params), 3500, '页面未响应输入操作。');
+  if (signal?.aborted) throw new Error('浏览器操作已结束。');
   if (r && r.error) throw new Error(r.error);
   return r && r.result;
 }
@@ -447,11 +486,13 @@ function waitIdle(ms = 15000) {
 }
 
 async function nav(url) {
+  const signal = activeSignal;
   const raw = String(url || '').trim();
   if (!raw) throw new Error('url 不能为空');
   const full = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
   if (!/^https?:\/\//i.test(full)) throw new Error('只允许 http/https 地址');
   await ensureView();
+  if (stopped || signal?.aborted) throw new Error('浏览器操作已结束。');
   await bv({ op: 'nav', url: full });
   await waitIdle();
   return full;
@@ -822,10 +863,11 @@ Object.assign(ACTIONS, {
     const sel = String((a && a.selector) || '');
     const want = String((a && a.text) || '');
     // 默认 8 秒而不是 20 秒：监工跑清单时「元素没出现」是常态分支，等满 20 秒一轮清单就跑不动了
+    const signal = activeSignal;
     const budget = Math.min(Math.max(Number(a && a.timeout_ms) || 8000, 500), 20000);
     const deadline = Date.now() + budget;
     if (sel) {
-      while (Date.now() < deadline) {
+      while (!signal?.aborted && !stopped && Date.now() < deadline) {
         const hit = await execJsSafe(`(() => !!document.querySelector(${JSON.stringify(sel)}))()`).catch(() => false);
         if (hit) return ok(`出现：${sel}`);
         await new Promise((r) => setTimeout(r, 250));
@@ -833,7 +875,7 @@ Object.assign(ACTIONS, {
       return bad(`等超时（${Math.round(budget / 1000)}s）：没出现 ${sel}`);
     }
     if (want) {
-      while (Date.now() < deadline) {
+      while (!signal?.aborted && !stopped && Date.now() < deadline) {
         const hit = await execJsSafe(`(() => !!(document.body && document.body.innerText.includes(${JSON.stringify(want)})))()`).catch(() => false);
         if (hit) return ok(`出现文本：${want}`);
         await new Promise((r) => setTimeout(r, 300));
@@ -852,7 +894,8 @@ Object.assign(ACTIONS, {
   async browser_screenshot() {
     const b = await guestBox();
     if (b.hw < 40 || b.iw < 40) return bad('浏览器栏还没展开，抓不到画面');
-    const r = await window.khDesktop.screenshot(guestId(), false);
+    checkAction();
+  const r = await withinBrowserDeadline(() => window.khDesktop.screenshot(guestId(), false), 9000, '页面截图超时。');
     if (r && r.error) return bad(r.error);
     return shotResult('视口', b, r);
   },
@@ -861,7 +904,8 @@ Object.assign(ACTIONS, {
   async browser_screenshot_full() {
     const b = await guestBox();
     if (b.hw < 40 || b.iw < 40) return bad('浏览器栏还没展开，抓不到画面');
-    const r = await window.khDesktop.screenshot(guestId(), true);
+    checkAction();
+  const r = await withinBrowserDeadline(() => window.khDesktop.screenshot(guestId(), true), 18000, '整页截图超时。');
     if (r && r.error) return bad(r.error);
     const res = shotResult('整页', b, r);
     if (res.image_file) return { text: res.text, image_file: res.image_file };
@@ -909,10 +953,11 @@ async function runLoop() {
   while (!stopped) {
     let action = null;
     try {
-      action = await aiApi.browserPoll();
+      action = await aiApi.browserPoll(pollController.signal);
       online.value = true;
       pollErrLogged = false;
     } catch (e) {
+      if (stopped) return;
       // api 层把这条标成 silent（后台长轮询不该刷红色报错弹窗），失败原因在这里进台账，
       // 「点击复制报错」照样看得见，面板也照常显示离线并 2 秒后重试
       if (!pollErrLogged) {
@@ -928,37 +973,45 @@ async function runLoop() {
       await new Promise((r) => setTimeout(r, 2000));
       continue;
     }
-    if (!action || stopped) continue;
-    const fn = ACTIONS[action.name];
-    // 这一枪跟浏览器视图无关（拍的是整块屏幕）：既不为了它展开侧栏，也不为它把视图弄到前台
-    const offColumn = action.name === 'screen_capture';
-    // 动作期间不许空白页那条分支把视图收成 0×0，否则就位检查量到的永远是 0×0（syncBounds 里有账）
-    actionHold.value = true;
-    store.markWorking(true);
-    store.noteAction(action.name, JSON.stringify(action.args || {}), offColumn);
-    let payload;
-    try {
-      // 先保证这一栏展开、视图就位。视口不对时坐标全是 0，
-      // 与其回一个「成功但什么都没发生」，不如直说没执行
-      if (!offColumn && !(await settleForAction())) {
-        payload = bad(txt('chat.browser.initFail', { why: settleWhy.value || txt('chat.browser.notReady') }));
-      } else {
-        const run = fn ? fn(action.args || {}) : Promise.resolve(bad(`窗口不认识这个动作：${action.name}`));
-        // 万一 guest 卡死（executeJavaScript 永不返回），也不能把整个轮询循环拖住
-        payload = await Promise.race([
-          run,
-          new Promise((r) => setTimeout(() => r(bad('这个动作在窗口里执行超过 80 秒没返回，已放弃')), 80000)),
-        ]);
-      }
-    } catch (e) {
-      payload = bad(String((e && e.message) || e));
+    if (!action) continue;
+    if (stopped) {
+      await aiApi.browserReport({ id: action.id, result: bad('浏览器面板已关闭，未执行操作。') }).catch(() => {});
+      return;
     }
-    // 「空白页时不许藏视图」只是动作期间借用的规矩，跑完要还回去：
-    // 这一枪可能根本没导航（只截图、只读文本），那块 DOM 空状态得重新露出来，不能留一整块白。
-    actionHold.value = false;
-    if (!offColumn) await syncBounds().catch(() => {});
-    store.markWorking(false);
-    try { await aiApi.browserReport({ id: action.id, result: payload }); } catch (e) { /* 回填不上就让服务端超时 */ }
+    const fn = ACTIONS[action.name];
+    const offColumn = action.name === 'screen_capture';
+    activeActionId = action.id;
+    actionHold.value = !offColumn;
+    store.markWorking(true);
+    const report = async (result) => {
+      const body = { id: action.id, result };
+      // 重试的是幂等回执，不是浏览器操作本身。
+      try { await aiApi.browserReport(body); }
+      catch { await aiApi.browserReport(body); }
+    };
+    try {
+      await completeBrowserAction(async (signal) => {
+        activeSignal = signal;
+        store.noteAction(action.name, JSON.stringify(action.args || {}), offColumn);
+        if (!offColumn && !(await settleForAction())) {
+          return bad(txt('chat.browser.initFail', { why: settleWhy.value || txt('chat.browser.notReady') }));
+        }
+        checkAction();
+        return fn ? fn(action.args || {}) : bad('不支持的浏览器操作：' + action.name);
+      }, report, async () => {
+        const id = activeActionId;
+        activeActionId = null;
+        activeSignal = null;
+        heldBounds = null;
+        heldNativeBounds = null;
+        store.markWorking(false);
+        if (!offColumn) await bv({ op: 'release-layout', id }).catch(() => {});
+        actionHold.value = false;
+        if (!offColumn) onLayoutChange();
+      });
+    } catch (e) {
+      logErr({ kind: 'net', where: 'POST /ai/browser/report', summary: '浏览器操作回执提交失败', detail: String(e?.message || e) });
+    }
   }
 }
 
@@ -1061,6 +1114,10 @@ watch(blankPage, async () => {
 
 onBeforeUnmount(() => {
   stopped = true;
+  pollController.abort();
+  if (activeActionId !== null) {
+    aiApi.browserReport({ id: activeActionId, result: bad('浏览器面板已关闭，操作结果未能确认。') }).catch(() => {});
+  }
   if (statusTimer) clearInterval(statusTimer);
   if (ro) ro.disconnect();
   if (boundsTimer) clearTimeout(boundsTimer);

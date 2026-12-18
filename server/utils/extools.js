@@ -10,6 +10,7 @@ const memory = require('./memory');
 const subagent = require('./subagent');
 const toolgate = require('./toolgate');
 const optlist = require('./optlist');
+const mcp = require('./mcp');
 
 function parseOptions(raw) { return optlist.parseOptions(raw); }
 function splitQuestions(raw) { return optlist.splitQuestions(raw); }
@@ -108,6 +109,36 @@ const TOOLS = {
         output: `后台任务已启动。\nhandle：${r.id}\nPID：${r.pid}\nShell：${r.shell}\n日志：${r.log}\n` +
           '命令在后台异步运行，不会阻塞你；需要看输出用 background_status("' + r.id + '")，停止用 background_kill("' + r.id + '")。'
       };
+    }
+  },
+
+  wait_background: {
+    kind: 'builtin', provider: '内置增强', category: '后台任务',
+    label: '等待后台任务结束',
+    source: '本机进程表（进程状态轮询）',
+    doc: '—',
+    cost: '不消耗积分',
+    testArg: 'handles',
+    testHint: 'bg-xxxx（多个用逗号分隔）',
+    description: [
+      '等一批后台任务**全部**结束（成功退出或失败都可以），返回每一个的状态、退出码与日志尾部。',
+      'handles 至少给一个，多个用逗号或空格分隔（也认 JSON 数组）。',
+      'timeout_sec 选填：不填 = 一直等到它们都终止，不设上限；填了就等到超时并返回当前进度。',
+      '用它代替「反复 background_status 轮询」：一次调用就等到位，不浪费回合。'
+    ].join(''),
+    params: {
+      handles: { type: 'string', required: true, desc: '后台任务 handle 列表：逗号/空格分隔，或 JSON 数组 ["bg-xxx","bg-yyy"]' },
+      timeout_sec: { type: 'number', required: false, desc: '最多等多少秒；不填 = 无限等（直到全部终止）' }
+    },
+    configFields: [],
+    run: async (args, ctx = {}) => {
+      const r = await bg.waitAll(args?.handles, Number(args?.timeout_sec) > 0 ? Number(args.timeout_sec) * 1000 : 0, ctx?.chatId || null);
+      if (r.error) return { error: r.error };
+      const lines = r.items.map((it) => `- ${it.id}：${it.state}${it.exit != null ? `（退出码 ${it.exit}）` : ''} · 已运行 ${it.runtime}${it.tail ? `\n  日志尾部：\n${it.tail.split('\n').slice(-8).map((l) => '    ' + l).join('\n')}` : ''}`);
+      const head = r.timedOut
+        ? `等了 ${args.timeout_sec} 秒仍有任务没结束（下面是当前状态）：`
+        : `全部 ${r.items.length} 个后台任务已结束：`;
+      return { output: head + '\n' + lines.join('\n') };
     }
   },
 
@@ -256,6 +287,130 @@ const TOOLS = {
     }
   },
 
+  mcp_manage: {
+    kind: 'builtin', provider: '内置增强', category: 'MCP',
+    label: '管理 MCP Server',
+    source: '本机 SQLite（ai_mcp_servers）+ 按需拉起子进程',
+    doc: '—',
+    cost: '不消耗积分',
+    testArg: 'action',
+    testHint: 'list',
+    description: [
+      '增删改查用户的 MCP Server 配置（设置 → MCP 那一页）。',
+      'action：list 列出（含状态与工具数）／add 新增／update 修改／remove 删除／enable 启用／disable 停用／connect 连接／disconnect 断开／import 批量导入。',
+      'stdio 方式填 command + args；http 方式填 url（可用 headers）。',
+      'import 可以整段粘贴 {"mcpServers": {...}} 这种官方/各客户端通用的 JSON，一次导入多个；同名会更新而不是重建。',
+      '连接是后台做的：调用后立刻返回，随后用 list 看 status（live / error / connecting）与 last_error。'
+    ].join(''),
+    params: {
+      action: { type: 'string', required: true, desc: 'list | add | update | remove | enable | disable | connect | disconnect | import' },
+      name: { type: 'string', required: false, desc: 'server 名称（除 list/import 外基本都要）' },
+      transport: { type: 'string', required: false, desc: 'stdio 或 http；不填时按 command / url 自动判断' },
+      command: { type: 'string', required: false, desc: 'stdio 方式的命令，例如 C:\\Program Files\\Argus\\argus.exe' },
+      args: { type: 'string', required: false, desc: '参数：JSON 数组 ["--mcp"] 或空格分隔的字符串都行' },
+      cwd: { type: 'string', required: false, desc: '子进程工作目录（可选）' },
+      env: { type: 'string', required: false, desc: '环境变量，JSON 对象 {"KEY":"值"}（可选）' },
+      url: { type: 'string', required: false, desc: 'http 方式的地址（可选）' },
+      headers: { type: 'string', required: false, desc: 'http 方式的请求头，JSON 对象（可选）' },
+      enabled: { type: 'string', required: false, desc: '"true" / "false"：是否启用（默认 true）' },
+      json: { type: 'string', required: false, desc: 'import 用：整段 MCP 配置 JSON' }
+    },
+    configFields: [],
+    run: async (args = {}) => {
+      const action = String(args.action || '').trim().toLowerCase();
+      const name = String(args.name || '').trim();
+      const byName = (n) => mcp.rows().find((r) => r.name === n) || null;
+      const toolCount = (r) => {
+        try { const a = JSON.parse(r.tools || '[]'); return Array.isArray(a) ? a.length : 0; } catch (e) { return 0; }
+      };
+      const brief = (r) => `${r.name}｜${r.transport}${r.command ? '（' + r.command + '）' : r.url ? '（' + r.url + '）' : ''}｜${r.enabled ? '启用' : '停用'}｜状态 ${r.status || 'off'}｜工具 ${toolCount(r)}${r.last_error ? '｜错误：' + r.last_error : ''}`;
+      const tf = (v) => (typeof v === 'string' ? /^(1|true|yes|on)$/i.test(v.trim()) : !!v);
+
+      if (!action) return { error: 'action 必填：list / add / update / remove / enable / disable / connect / disconnect / import' };
+
+      if (action === 'list') {
+        const list = mcp.rows();
+        if (!list.length) return { output: '当前没有任何 MCP Server。' };
+        return { output: `共 ${list.length} 个 MCP Server：\n` + list.map((r) => '- ' + brief(r)).join('\n') };
+      }
+
+      if (action === 'import') {
+        const parsed = mcp.parseImportJson(args.json);
+        if (parsed.error) return { error: parsed.error };
+        const lines = [];
+        for (const { name: n, body } of parsed.servers) {
+          const has = byName(n);
+          const r = has ? mcp.update(has.id, body) : mcp.create(body);
+          const id = has ? has.id : r.id;
+          lines.push(`- ${n}：${r.error ? '失败（' + r.error + '）' : has ? '已更新' : '已新增'}`);
+          if (!r.error && id) {
+            const row = mcp.rowOf(id);
+            if (row && row.enabled) mcp.connect(row).catch(() => { /* 状态已落库 */ });
+          }
+        }
+        return { output: '导入完成：\n' + lines.join('\n') + '\n连接在后台进行，用 action=list 看状态。' };
+      }
+
+      const ACTIONS = ['add', 'update', 'remove', 'enable', 'disable', 'connect', 'disconnect'];
+      if (!ACTIONS.includes(action)) return { error: `不认识的 action：${action}（可用：list / add / update / remove / enable / disable / connect / disconnect / import）` };
+      if (!name) return { error: `action=${action} 需要 name` };
+      const cur = byName(name);
+
+      if (action === 'add' || action === 'update') {
+        if (action === 'update' && !cur) return { error: `没有名为「${name}」的 MCP Server` };
+        if (action === 'add' && cur) return { error: `「${name}」已存在；要改请用 update` };
+        const body = {
+          name,
+          transport: args.transport || undefined,
+          command: args.command,
+          args: args.args,
+          cwd: args.cwd,
+          env: args.env,
+          url: args.url,
+          headers: args.headers,
+          enabled: args.enabled === undefined ? true : tf(args.enabled),
+        };
+        Object.keys(body).forEach((k) => body[k] === undefined && delete body[k]);
+        const r = cur ? mcp.update(cur.id, body) : mcp.create(body);
+        if (r.error) return { error: r.error };
+        const id = cur ? cur.id : r.id;
+        const row = mcp.rowOf(id);
+        if (row && row.enabled) mcp.connect(row).catch(() => { /* 状态已落库 */ });
+        return { output: `${action === 'add' ? '已新增' : '已更新'}「${name}」。连接在后台进行，用 action=list 看状态与工具数。` };
+      }
+
+      if (action === 'remove') {
+        if (!cur) return { error: `没有名为「${name}」的 MCP Server` };
+        mcp.remove(cur.id);
+        return { output: `已删除「${name}」，它的工具也已从本会话摘掉。` };
+      }
+
+      if (action === 'enable' || action === 'disable') {
+        if (!cur) return { error: `没有名为「${name}」的 MCP Server` };
+        mcp.update(cur.id, { enabled: action === 'enable' ? 1 : 0 });
+        const row = mcp.rowOf(cur.id);
+        if (action === 'enable') mcp.connect(row).catch(() => { /* 状态已落库 */ });
+        else mcp.disconnect(cur.id);
+        return { output: `「${name}」已${action === 'enable' ? '启用' : '停用'}。` };
+      }
+
+      if (action === 'connect') {
+        if (!cur) return { error: `没有名为「${name}」的 MCP Server` };
+        mcp.disconnect(cur.id);
+        mcp.connect(cur).catch(() => { /* 状态已落库 */ });
+        return { output: `正在连接「${name}」，稍后用 action=list 看状态。` };
+      }
+
+      if (action === 'disconnect') {
+        if (!cur) return { error: `没有名为「${name}」的 MCP Server` };
+        mcp.disconnect(cur.id);
+        return { output: `已断开「${name}」。` };
+      }
+
+      return { error: `不认识的 action：${action}` };
+    }
+  },
+
   memory_write: {
     kind: 'builtin', provider: '内置增强', category: '长期记忆',
     label: '写长期记忆',
@@ -312,7 +467,7 @@ const TOOLS = {
     testHint: '统计 client/src 下 .vue 文件的行数排名前 5，只给结论',
     description: [
       '把一个边界清楚的调查任务交给一个只读的子智能体去做，**派完立刻返回它的 id，你不用等它**。适合：读大目录/多文件找东西、通读一份长文档、交叉复核你刚写的代码——这些活会把你的上下文和步数吃光，交给分身更划算。',
-      '可以连着派好几路（同一条会话同时在跑的上限默认 5 个，可在「设置 → 常规 → 子智能体并发上限」改，0 = 不限），派完继续读文件、跑命令、说话都不受影响。',
+      '可以连着派好几路（同一条会话同时在跑的上限默认 0 个 = 不限，可在「设置 → 常规 → 子智能体并发上限」改），派完继续读文件、跑命令、说话都不受影响。',
       '它结束时结论会自己回到本会话里（一条标了「子智能体」的消息），你下一轮自然看得见；急着要就用 agent_wait(id) 当场等。',
       '子智能体没有写文件、删文件、执行命令的能力；需要改动时它会把「改哪里、改成什么」写进结论，由你执行。',
       'task 要写清：查什么、产出什么格式、结论给谁看。它看不到本会话的历史，必要背景要在 task 里交代。'
@@ -356,6 +511,43 @@ const TOOLS = {
       if (r.pending) return { output: r.message };
       if (r.status !== 'done') return { error: `子智能体 ${r.name || r.id} 以「${r.status}」结束：${r.error || '未给出原因'}` };
       return { output: `【子智能体 ${r.name || r.id} · 已完成】\n${r.result || '(无结论)'}` };
+    }
+  },
+
+  wait_subagent: {
+    kind: 'builtin', provider: '内置增强', category: '子智能体',
+    label: '等待子智能体结束',
+    source: '本机 SQLite（ai_subagents 状态轮询）',
+    doc: '—',
+    cost: '不消耗积分',
+    testArg: 'agents',
+    testHint: 'sa-xxx（多个用逗号分隔）',
+    description: [
+      '等一批子智能体**全部**终止（完成、失败或被停止都算终止），返回每一个的结论或错误。',
+      'agents 至少给一个，多个用逗号或空格分隔（也认 JSON 数组）；id 用 agent_list 查。',
+      'timeout_sec 选填：不填 = 一直等到它们都终止，不设上限；填了就等到超时并返回当前进度。',
+      '结论由这次调用带走，结束后不会再往会话里重复汇报一条。'
+    ].join(''),
+    params: {
+      agents: { type: 'string', required: true, desc: '子智能体 id 列表：逗号/空格分隔，或 JSON 数组 ["sa-xxx","sa-yyy"]' },
+      timeout_sec: { type: 'number', required: false, desc: '最多等多少秒；不填 = 无限等（直到全部终止）' }
+    },
+    configFields: [],
+    run: async (args) => {
+      const r = await subagent.waitAll(args?.agents, Number(args?.timeout_sec) > 0 ? Number(args.timeout_sec) * 1000 : 0);
+      if (r.error) return { error: r.error };
+      const label = { done: '已完成', failed: '失败', killed: '被停止' };
+      const lines = r.items.map((it) => {
+        const body = it.status === 'done'
+          ? (it.result || '(无结论)')
+          : (it.error || '未产出结论');
+        return `【${it.name || it.id}｜${label[it.status] || it.status}】(id=${it.id})\n${body}`;
+      });
+      const runLeft = r.items.filter((x) => !['done', 'failed', 'killed'].includes(x.status));
+      const head = r.timedOut
+        ? `等了 ${args.timeout_sec} 秒，还有 ${runLeft.length} 个没结束（下面是已结束的那些）：`
+        : `全部 ${r.items.length} 个子智能体已终止：`;
+      return { output: head + '\n\n' + lines.join('\n\n') };
     }
   },
 

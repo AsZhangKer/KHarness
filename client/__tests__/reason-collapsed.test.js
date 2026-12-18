@@ -6,13 +6,14 @@
  * 现在按他定的口径：流式期间也只显示一行标题（带转圈），内容照收、照入库、照进上下文，
  * 想细看自己点开。
  */
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { createApp, h, nextTick } from 'vue';
 import ChatMessage from '../src/features/chat/ChatMessage.vue';
 import { uiPrefs } from '../src/stores/prefs';
 
 let hosts = [];
-afterEach(() => { for (const x of hosts.splice(0)) x.host.remove(); uiPrefs.state.reasonOpen = false; });
+beforeEach(() => { uiPrefs.state.reasonMarkdown = false; });   // 这条量思考折叠，不掺 Markdown 解析分支
+afterEach(() => { for (const x of hosts.splice(0)) { x.app.unmount(); x.host.remove(); } uiPrefs.state.reasonOpen = false; uiPrefs.state.reasonMarkdown = true; });
 
 function mount({ busy, text = '在想先做什么，再做什么。' }) {
   const host = document.createElement('div');
@@ -38,7 +39,7 @@ describe('思考卡：默认折叠，流式期间也不摊开', () => {
     expect(d).toBeTruthy();
     expect(d.open).toBe(false);
     expect(d.querySelector('summary').textContent).toContain('思考中');
-    expect(d.querySelector('summary .fa-spin')).toBeTruthy();
+    expect(d.querySelector('summary .kh-busy:not(.pause)')).toBeTruthy();
   });
 
   it('折叠不等于没收到：整段思考文本仍在 DOM 里（只是看不见）', async () => {

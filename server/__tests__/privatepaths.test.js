@@ -31,8 +31,12 @@ describe('privatepaths：该挡住的', () => {
 });
 
 describe('privatepaths：不该误杀的', () => {
-  it('.env.example 是给人看的模板，不是密钥', () => {
-    expect(blocked(inData('.env.example'))).toBeNull();
+  it('代码目录的 .env.example 可以读取，但不能借同名文件打开独立数据目录', () => {
+    expect(blocked(path.join(SERVER_DIR, '.env.example'))).toBeNull();
+    expect(blocked(path.join(SERVER_DIR, '.env'))).toBeTruthy();
+    if (path.resolve(DATA_DIR) !== path.resolve(SERVER_DIR)) {
+      expect(blocked(inData('.env.example'))).toBeTruthy();
+    }
   });
   it('代码目录本身不挡（仓库跑法下 DATA_DIR 就是 server/，主人在里面开发）', () => {
     expect(blocked(path.join(SERVER_DIR, 'routes', 'ai.js'))).toBeNull();

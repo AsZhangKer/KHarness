@@ -15,14 +15,14 @@ import { createApp, h, nextTick } from 'vue';
 const CHAT = 42;
 
 const { fx, calls } = vi.hoisted(() => ({
-  fx: { agents: [] },
+  fx: { agents: [], getAgents: null },
   calls: { del: [], kill: [], confirm: [] },
 }));
 
 vi.mock('../src/api', () => ({
   aiApi: new Proxy({}, {
     get: (t, k) => (...a) => {
-      if (k === 'getSubagents') return Promise.resolve(fx.agents);
+      if (k === 'getSubagents') return fx.getAgents ? fx.getAgents(...a) : Promise.resolve(fx.agents);
       if (k === 'deleteSubagent') { calls.del.push(a); return Promise.resolve({ message: '已删除' }); }
       if (k === 'killSubagent') { calls.kill.push(a); return Promise.resolve({ message: '已请求停止' }); }
       if (k === 'getChat') return Promise.resolve({ chat: {}, messages: [], tasks: [], usage: {} });
@@ -43,6 +43,8 @@ vi.mock('../src/features/chat/chatStream', () => ({
 
 const ChatDock = (await import('../src/features/chat/ChatDock.vue')).default;
 const HistoryReviewModal = (await import('../src/features/chat/HistoryReviewModal.vue')).default;
+const { useChatStore } = await import('../src/features/chat/chatStore');
+const store = useChatStore();
 
 const alive = [];
 /** 只挂这个组件真正会发的那几颗事件，多传 Vue 会警告（测试日志里灌噪音等于给下次排查埋灰） */
@@ -74,7 +76,7 @@ const DONE = { id: 'sa-done-1', name: '查打包慢', status: 'done', running: f
 
 const HISTORY = [{
   tool: 'edit_file',
-  path: 'C:\\Users\\Admin\\project\\src\\long\\nested\\dir\\config.js',
+  path: 'C:\\Users\\<用户名>\\project\\src\\long\\nested\\dir\\config.js',
   undo_id: 'u1',
   undone: false,
   diff: [
@@ -88,6 +90,8 @@ const HISTORY = [{
 
 beforeEach(() => {
   calls.del.length = 0; calls.kill.length = 0; calls.confirm.length = 0;
+  fx.getAgents = null;
+  store.state.chatId = 42;
   fx.agents = [RUNNING, DONE];
   localStorage.setItem('kh.dock.tabs', JSON.stringify(['agents', 'history', 'plan']));
 });
@@ -158,7 +162,25 @@ describe('右栏子智能体卡片', () => {
     del.click();
     for (let i = 0; i < 6; i++) { await nextTick(); await new Promise((r) => setTimeout(r, 20)); }
     expect(calls.confirm.length).toBe(1);
-    expect(calls.del[0][0]).toBe('sa-done-1');
+    expect(calls.del[0]).toEqual(['sa-done-1', 42]);
+  });
+
+  it('一开始选中子智能体会立即加载；旧会话的迟到列表不能盖住新会话', async () => {
+    localStorage.setItem('kh.dock.tabs', JSON.stringify(['agents']));
+    localStorage.setItem('kh.dock.tabs.cu_backfilled', '1');
+    let finishOld;
+    fx.getAgents = (id) => id === 42
+      ? new Promise(resolve => { finishOld = resolve; })
+      : Promise.resolve([{ ...DONE, name: '新会话的任务' }]);
+    const dock = await mount(ChatDock, { tasks: [], history: [], files: [] });
+    expect(finishOld).toBeTypeOf('function');
+    store.state.chatId = 43;
+    await vi.waitFor(() => expect(dock.host.textContent).toContain('新会话的任务'));
+    finishOld([{ ...DONE, name: '旧会话的任务' }]);
+    await Promise.resolve();
+    await nextTick();
+    expect(dock.host.textContent).not.toContain('旧会话的任务');
+    expect(dock.host.textContent).toContain('新会话的任务');
   });
 
   it('人工派发那张卡已经整个拿掉（没有名称框、任务框、下发按钮）', async () => {
@@ -172,13 +194,14 @@ describe('右栏子智能体卡片', () => {
 });
 
 describe('右栏修改历史卡片', () => {
+  beforeEach(() => localStorage.setItem('kh.dock.tabs', JSON.stringify(['history'])));
   it('标题只有文件名，路径单独一行；两者都不换行', async () => {
     const dock = await mount(ChatDock, { tasks: [], history: HISTORY, files: [], cwd: 'D:/w' });
     const name = dock.host.querySelector('.hist-name');
     const path = dock.host.querySelector('.hist-path');
     expect(name.textContent).toBe('config.js');
     expect(name.textContent).not.toContain('\\');
-    expect(path.textContent).toBe('C:\\Users\\Admin\\project\\src\\long\\nested\\dir\\config.js');
+    expect(path.textContent).toBe('C:\\Users\\<用户名>\\project\\src\\long\\nested\\dir\\config.js');
   });
 
   it('「展开」改成了「审阅」，行里没有撤销那颗键（撤销在弹窗里）', async () => {
@@ -231,6 +254,6 @@ describe('审阅弹窗', () => {
 
   it('没有 diff 的改动说清楚「没留下逐行对照」，不是一片空白', async () => {
     await mount(HistoryReviewModal, { hist: { tool: 'delete_file', path: 'D:/a/b.txt', undo_id: 'u2', output: '已删除' } }, ['undo'])
-    expect(document.body.textContent).toContain('这次改动没有留下逐行对照');
+    expect(document.body.querySelector('.rv-empty')?.textContent).toContain('无逐行对照');
   });
 });

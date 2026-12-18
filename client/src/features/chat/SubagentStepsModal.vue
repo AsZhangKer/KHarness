@@ -12,7 +12,7 @@
       <span v-if="d.model" class="muted">{{ d.model }}</span>
       <span class="muted">{{ (d.iter || 0) }} 轮 / {{ (d.steps || []).length }} 条轨迹</span>
       <button v-if="running" class="k-btn sm danger" type="button" :disabled="stopping" @click="kill">
-        <i v-if="stopping" class="fas fa-circle-notch fa-spin"></i>
+        <BusyIcon v-if="stopping" :size="12" />
         {{ txt('chat.agent.stop') }}
       </button>
     </div>
@@ -52,6 +52,7 @@
 
 <script setup>
 import { computed, onUnmounted, ref, watch } from 'vue';
+import BusyIcon from '../../ui/BusyIcon.vue';
 import KModal from '../../ui/KModal.vue';
 import KButton from '../../ui/KButton.vue';
 import ChatMessage from './ChatMessage.vue';

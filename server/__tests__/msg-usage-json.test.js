@@ -97,11 +97,13 @@ describe('写入与读回', () => {
   });
 
   it('GET 那一路只把解析好的 usage 交给前端，原始 JSON 字符串不外泄', () => {
-    const src = fs.readFileSync(path.resolve(__dirname, '../routes/ai.js'), 'utf8');
-    const sec = src.slice(src.indexOf("router.get('/chats/:id'"), src.indexOf("router.get('/chats/:id'") + 3000);
-    expect(sec).toContain('msg.usage_json');
-    expect(sec).toMatch(/m\.usage = JSON\.parse\(m\.usage_json\)/);
-    expect(sec).toContain('delete m.usage_json');
+    const { readHistoryPage } = nodeRequire('../utils/chat-history');
+    const usage = { prompt_tokens: 42, completion_tokens: 5 };
+    insert.run(9, 'assistant', '正常回执', null, null, null, 0, JSON.stringify(usage));
+    insert.run(9, 'assistant', '损坏的历史回执', null, null, null, 0, '{');
+    const { messages } = readHistoryPage(db, 9, { limit: 20, before: 0 });
+    expect(messages.map(m => m.usage)).toEqual([usage, null]);
+    for (const row of messages) expect(row).not.toHaveProperty('usage_json');
   });
 
   it('回合结束与中断那两处插入都带上了这一列（不能只补正常收尾那条路）', () => {

@@ -1,0 +1,89 @@
+/* 全局文本选中策略（2026-12-10 用户要求）
+ *
+ * 目标：界面上的标题、标签、按钮、状态数字、时间戳、图标这些**不该被选中**的文本，
+ * 不要让用户用鼠标拖或 Ctrl+A 选到 —— 拖拽选中时会连带选中一堆按钮文字，看着很脏，
+ * 也容易在拖窗口/拖滑块时误选。
+ *
+ * 原则是「默认不许选，明确需要的地方单独放开」：
+ *   - 正文/代码/路径/值域（消息内容、pre、code、输入框、可复制字段）照常可选；
+ *   - 输入类控件（input / textarea / select / [contenteditable]）一律恢复；
+ *   - 段落里的文字仍然可以选中：所以这里只关掉**没有可复制价值**的容器，
+ *     而不是给 body 一刀切 —— 一刀切会让用户没法复制 AI 的回复，那才是真麻烦。
+ */
+
+/* 一刀切关掉全站，再逐个放开需要的地方（顺序很重要：放开的规则写在后面） */
+html,
+body {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* ── 需要能选中的：正文、代码、输入、可复制的值 ───────────────────── */
+input,
+textarea,
+select,
+option,
+[contenteditable='true'],
+[contenteditable=''],
+.k-input,
+.mono,
+pre,
+code,
+kbd,
+samp,
+.stream-inner,
+.msg .body,
+.msg-content,
+.md-body,
+.markdown-body,
+.tool-out,
+.bg-tail,
+.peek-q,
+.peek-a,
+.settings-card .desc,
+.helps,
+.help-text {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+/* 按钮、标签、徽标、图标、状态条这类「纯装饰/操作」一律不可选 */
+button,
+.k-btn,
+.btn,
+.icon-btn,
+.link-btn,
+kbd.badge,
+.badge,
+.tag,
+.chip,
+h1,
+h2,
+h3,
+h4,
+h5,
+h6,
+label > span,
+.muted,
+.dot,
+[role='button'],
+.tab,
+.rail-item,
+.dock-tab,
+.step-head,
+.meta,
+.who,
+.num,
+.num-pos,
+.num-neg,
+.caret-dot {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* 例外：这些按钮上的文字（例如「复制」「展开」）也不该被选，但如果整段是代码就得能选 */
+button .mono,
+button code {
+  -webkit-user-select: text;
+  user-select: text;
+}

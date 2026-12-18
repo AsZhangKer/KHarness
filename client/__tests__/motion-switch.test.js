@@ -1,11 +1,6 @@
-/**
- * 界面动效开关（第八十一轮，Linux「动画几乎全失效」那条的落点）。
- *
- * 判据是「谁来决定降级」：以前是系统的 prefers-reduced-motion（桌面一关动画，全站 16 处一起静帧，
- * 而且没有任何地方能关回来），现在只认 <html data-motion>，值由设置-外观那颗开关写。
- * 这里测开关本身；CSS 侧那 16 处门控由 motion-css.test 兜住（别让谁再顺手加回 @media）。
- */
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+
+afterEach(() => vi.unstubAllGlobals());
 
 async function freshMotion() {
   vi.resetModules();
@@ -41,18 +36,23 @@ describe('界面动效开关', () => {
     expect(document.documentElement.dataset.motion).toBe('on');
   });
 
-  it('全站不再有「自动跟随系统减少动效」的降级入口（这条只能扫源码：jsdom 不跑 @media）', async () => {
-    const fs = await import('node:fs');
-    const path = await import('node:path');
-    const ROOT = path.resolve(__dirname, '../src');
-    const hits = [];
-    (function walk(d) {
-      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-        const p = path.join(d, e.name);
-        if (e.isDirectory()) walk(p);
-        else if (/\.(css|vue)$/.test(e.name) && fs.readFileSync(p, 'utf8').includes('prefers-reduced-motion')) hits.push(p);
-      }
-    })(ROOT);
-    expect(hits).toEqual([]);
+  it('尊重系统的减少动效，但不替用户改掉开关；手动关闭优先', async () => {
+    let change;
+    const media = { matches: true, addEventListener: (name, cb) => { if (name === 'change') change = cb; } };
+    vi.stubGlobal('matchMedia', () => media);
+    const m = await freshMotion();
+    expect(m.motionState.enabled).toBe(true);
+    expect(document.documentElement.dataset.motion).toBe('off');
+    expect(localStorage.getItem('kh.motion')).toBeNull();
+    media.matches = false;
+    change();
+    expect(document.documentElement.dataset.motion).toBe('on');
+    m.setMotion(false);
+    media.matches = true;
+    change();
+    media.matches = false;
+    change();
+    expect(document.documentElement.dataset.motion).toBe('off');
+    expect(localStorage.getItem('kh.motion')).toBe('off');
   });
 });

@@ -67,21 +67,13 @@ import { computed, onMounted, ref } from 'vue';
 import { aiApi } from '../../api';
 import { toast } from '../../stores/toast';
 import { confirmDialog } from '../../stores/confirm';
-import { uiPrefs } from '../../stores/prefs';
+import { APPROVAL_MODES as modeChoices, approvalLabels, approvalHelp, exemptionWarning } from '../../utils/approval-modes';
 
 const status = ref({});
 const shell = ref('');
 const approvalMode = ref('default');
 
-// FULL-SEND 只有实验室总闸开着才摆出来（和会话那条下拉同一个判据，别在这儿另立一套）
-const modeChoices = computed(() =>
-  (uiPrefs.state.fullSend ? ['default', 'strict', 'exempt', 'fullsend'] : ['default', 'strict', 'exempt'])
-);
-
-onMounted(async () => {
-  await uiPrefs.load();
-  load();
-});
+onMounted(load);
 
 async function load() {
   try {
@@ -100,32 +92,18 @@ async function load() {
     const sh = await aiApi.getShell();
     shell.value = sh?.current || sh?.shell || sh?.path || '';
     const am = await aiApi.getApprovalMode();
-    // 库里存的是原值；实验室总闸关着时这一档根本不生效，界面不能还写着 FULL-SEND
-    const raw = am?.mode || 'default';
-    approvalMode.value = raw === 'fullsend' && !uiPrefs.state.fullSend ? 'default' : raw;
+    approvalMode.value = am?.mode || 'default';
   } catch { /* ignore */ }
 }
 
-function labelOf(m) {
-  return { default: '默认', strict: '严格', exempt: '免除', fullsend: 'FULL-SEND' }[m] || m;
-}
-
-function hintOf(m) {
-  return {
-    default: '默认：部分修改操作需审批',
-    strict: '严格：一切修改都需确认',
-    exempt: '免除：过高权限外自动放行',
-    fullsend: 'FULL-SEND：任何操作一律自动放行（含全屏截取），黑名单与系统关键位置、项目根边界全部越过；只保留 KHarness 自己数据目录的隐身墙',
-  }[m] || '';
-}
+const labelOf = (mode) => approvalLabels[mode] || mode;
+const hintOf = (mode) => approvalHelp[mode] || '';
 
 async function setMode(mode) {
   if (mode === 'fullsend') {
     const okGo = await confirmDialog(
-      '把「全局默认审批」设成 FULL-SEND：此后**每条没单独设过审批模式的会话**都直接执行一切操作，'
-      + '跳过黑名单、高权限底线（含全屏截取）、Computer Use 放行与项目根边界。'
-      + '只有 KHarness 自己的数据目录仍然挡着。\n\n确定要把全局默认设成这一档吗？',
-      { title: '全局默认 → FULL-SEND', danger: true, okText: '设为全局默认' }
+      exemptionWarning('global'),
+      { title: '将免除审批设为全局默认', danger: true, okText: '设为全局默认' }
     );
     if (!okGo) return;
   }

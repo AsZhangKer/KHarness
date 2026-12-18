@@ -20,6 +20,7 @@ const { db } = require('../database');
 const remote = require('./remote');
 const shellprobe = require('./shellprobe');
 const procguard = require('./procguard');
+const { outputFrame, terminalReplay } = require('./term-replay');
 
 const IS_WIN = process.platform === 'win32';
 const MAX_BUFFER = 200 * 1024;
@@ -170,7 +171,21 @@ function familyName(raw) {
  * Windows 读注册表的 Fonts 键（机器 + 用户），Linux 用 fc-list。拿不到就回一份常见等宽兜底，
  * 前端那个下拉允许直接输入，不会因为列表不全而卡住。
  */
+// 字体表缓存：reg query 是**同步**的（每条最多 6 秒），而字体装好之后基本不变。
+// 不缓存的话每开一次终端设置就同步跑两遍 reg，服务端事件循环被按住 → 别的请求全部排队。
+let FONTS_CACHE = null;
+let FONTS_AT = 0;
+const FONTS_TTL_MS = 10 * 60 * 1000;
+
+/** @returns {string[]} 系统字体名（缓存 10 分钟；拿不到就回常见等宽兜底） */
 function fonts() {
+  if (FONTS_CACHE && Date.now() - FONTS_AT < FONTS_TTL_MS) return FONTS_CACHE;
+  FONTS_CACHE = readFonts();
+  FONTS_AT = Date.now();
+  return FONTS_CACHE;
+}
+
+function readFonts() {
   const set = new Set();
   try {
     if (IS_WIN) {
@@ -202,7 +217,7 @@ function fonts() {
       for (const line of text.split(/\r?\n/)) for (const fam of line.split(',')) if (fam.trim()) set.add(fam.trim());
     }
   } catch (e) { /* 拿不到字体表不影响终端本身 */ }
-  for (const f of ['Consolas', 'Cascadia Code', 'JetBrains Mono', 'Fira Code', 'Menlo', 'Monaco', 'DejaVu Sans Mono', 'Courier New', 'Microsoft YaHei Mono', 'Sarasa Mono SC', 'Noto Sans Mono CJK SC', 'WenQuanYi Micro Hei Mono', 'Liberation Mono']) set.add(f);
+  for (const f of ['Consolas', 'Cascadia Mono', 'Cascadia Code', 'JetBrains Mono', 'Fira Code', 'Menlo', 'Monaco', 'DejaVu Sans Mono', 'Courier New', 'Microsoft YaHei Mono', 'Sarasa Mono SC', 'Noto Sans Mono CJK SC', 'WenQuanYi Micro Hei Mono', 'Liberation Mono']) set.add(f);
   return [...set].sort((a, b) => a.localeCompare(b));
 }
 
@@ -216,13 +231,11 @@ function push(s, chunk) {
   const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
   s.bytes += buf.length;
   s.chunks.push(buf);
-  let total = s.chunks.reduce((n, c) => n + c.length, 0);
-  while (total > MAX_BUFFER && s.chunks.length > 1) {
-    const drop = s.chunks.shift();
-    total -= drop.length;
-  }
+  s.bufferBytes += buf.length;
+  while (s.bufferBytes > MAX_BUFFER && s.chunks.length > 1) s.bufferBytes -= s.chunks.shift().length;
+  const frame = outputFrame(s.bytes, buf);
   for (const res of s.subs) {
-    try { res.write(`data: ${JSON.stringify({ t: 'out', data: buf.toString('base64') })}\n\n`); } catch (e) { /* 客户端走了 */ }
+    try { res.write(frame); } catch (e) { /* 客户端走了 */ }
   }
 }
 
@@ -281,7 +294,7 @@ async function open(opts = {}) {
   const cols = Math.min(Math.max(parseInt(opts.cols) || 100, 20), 400);
   const rows = Math.min(Math.max(parseInt(opts.rows) || 28, 6), 120);
   const s = {
-    id, kind: opts.kind === 'remote' ? 'remote' : 'local', chunks: [], bytes: 0, subs: new Set(),
+    id, kind: opts.kind === 'remote' ? 'remote' : 'local', chunks: [], bytes: 0, bufferBytes: 0, subs: new Set(),
     alive: true, exitCode: null, lastSeen: Date.now(), cwd: String(opts.cwd || ''), title: '',
     proc: null, stream: null, shellLabel: '', hostName: '',
   };
@@ -412,7 +425,7 @@ function resize(id, cols, rows) {
 }
 
 /** 挂一条 SSE：先把缓冲的尾巴补上（刷新页面看到的是同一场 shell），再跟直播 */
-function attach(id, res) {
+function attach(id, res, lastEventId) {
   const s = sessions.get(String(id));
   if (!s) return false;
   res.writeHead(200, {
@@ -421,10 +434,9 @@ function attach(id, res) {
     Connection: 'keep-alive',
     'X-Accel-Buffering': 'no',
   });
-  res.write(`data: ${JSON.stringify({ t: 'hello', id: s.id, replay_bytes: s.bytes, alive: s.alive })}\n\n`);
-  if (s.chunks.length) {
-    res.write(`data: ${JSON.stringify({ t: 'out', data: Buffer.concat(s.chunks).toString('base64') })}\n\n`);
-  }
+  const { resume, tail } = terminalReplay(s, lastEventId);
+  res.write(`data: ${JSON.stringify({ t: 'hello', id: s.id, replay_bytes: tail.length, alive: s.alive, resume })}\n\n`);
+  if (tail.length) res.write(outputFrame(s.bytes, tail));
   if (!s.alive) {
     res.write(`data: ${JSON.stringify({ t: 'exit', code: s.exitCode })}\n\n`);
     res.end();

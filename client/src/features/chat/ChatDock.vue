@@ -1,22 +1,28 @@
 <template>
   <aside ref="dockEl" class="dock" :class="{ collapsed, peek: collapsed && peek }">
-    <button ref="toggleEl" class="dock-toggle" type="button" :title="collapsed ? '展开面板（也可把鼠标贴到栏右边）' : '收起面板'" @click="collapsed = !collapsed">
+    <button ref="toggleEl" class="dock-toggle" type="button" :title="collapsed ? '展开面板' : '收起面板'" @click="collapsed = !collapsed">
       <i class="fas" :class="collapsed ? 'fa-chevron-left' : 'fa-chevron-right'"></i>
     </button>
     <div v-show="!collapsed || peek" class="dock-inner">
-      <!-- 标签条右键可勾选显示哪些面板：默认只留 计划 / 后台 / 电脑 / 用量参数，其余要用的人自己开 -->
+      <!-- 标签条右键可勾选显示哪些面板：默认显示 计划任务 / 后台任务 / 电脑操作 / 子智能体 / 文件列表 / 用量信息 -->
       <div class="dock-tabs" @contextmenu.prevent="openTabsMenu">
         <KTabs v-model="tab" :items="tabs" icons-only />
       </div>
       <div class="dock-body">
       <!-- 计划 -->
-      <section v-show="tab === 'plan'">
+      <section v-if="tabVisible('plan')" class="dock-panel" :class="{ 'is-active': tab === 'plan' }">
         <h4>计划任务</h4>
         <div class="card">
           <div v-if="!tasks.length" class="muted">{{ txt('chat.dock.planEmpty') }}</div>
           <div v-for="t in tasks" :key="t.id" class="task" :class="'is-' + t.status">
-            <i :class="taskIcon(t.status)"></i>
-            <div class="t" :title="t.error_summary || ''">{{ t.content }}</div>
+            <BusyIcon v-if="t.status === 'doing'" class="task-icon" :size="13" />
+            <i v-else :class="taskIcon(t.status)" class="task-icon"></i>
+            <div
+              class="t"
+              :class="{ open: expandedPlan.has(t.id) }"
+              :title="t.error_summary || t.content"
+              @click="toggleExpand(expandedPlan, t.id)"
+            >{{ t.content }}</div>
             <KDropdown
               class="task-status"
               :items="TASK_STATUS"
@@ -30,20 +36,28 @@
       </section>
 
       <!-- 后台任务 -->
-      <section v-show="tab === 'bg'">
+      <section v-if="tabVisible('bg')" class="dock-panel" :class="{ 'is-active': tab === 'bg' }">
         <h4>
           后台任务
           <button class="k-btn sm ghost refresh" type="button" @click="loadBg">刷新</button>
         </h4>
         <div class="card">
           <div v-if="bgErr" class="muted">{{ bgErr }}</div>
+          <div v-else-if="bgLoading && !bgTasks.length" class="muted loading-row">
+            <BusyIcon :size="12" /> 加载中…
+          </div>
           <div v-else-if="!bgTasks.length" class="muted">
             {{ txt('chat.dock.bgEmpty') }}
           </div>
           <div v-for="t in bgTasks" :key="t.id" class="bg-item">
             <div class="row">
               <span class="badge" :class="t.state === 'running' ? 'on' : ''">{{ bgState(t.state) }}</span>
-              <span class="mono grow" :title="t.command">{{ t.command }}</span>
+              <span
+                class="mono grow cmd"
+                :class="{ open: expandedCmd.has(t.id) }"
+                :title="t.command"
+                @click="toggleExpand(expandedCmd, t.id)"
+              >{{ t.command }}</span>
               <button
                 v-if="t.state === 'running'"
                 class="k-btn sm danger"
@@ -55,7 +69,13 @@
               <span>{{ t.id }}</span><span>PID {{ t.pid }}</span><span>{{ fmtDur(t.runtime_ms) }}</span>
               <span v-if="t.exit != null">退出码 {{ t.exit }}</span>
             </div>
-            <pre v-if="t.tail" class="bg-tail">{{ t.tail }}</pre>
+            <pre
+              v-if="t.tail"
+              class="bg-tail"
+              :class="{ open: expandedTail.has(t.id) }"
+              :title="expandedTail.has(t.id) ? '收起' : '展开全部'"
+              @click="toggleExpand(expandedTail, t.id)"
+            >{{ t.tail }}</pre>
           </div>
           <div v-if="bgHidden" class="muted small">{{ txt('chat.dock.bgHidden', { n: bgHidden }) }}</div>
         </div>
@@ -63,13 +83,13 @@
 
       <!-- 电脑操作（Computer Use）：总开关和急停快捷键在「设置 → 实验室功能」，
            这一栏看的是「屏幕上现在有什么、已经放行了什么」，并留一颗急停。 -->
-      <section v-show="tab === 'cu'">
+      <section v-if="tabVisible('cu')" class="dock-panel" :class="{ 'is-active': tab === 'cu' }">
         <!-- 只在这一页开着时挂着：面板自己 3 秒一轮状态 + 一条长轮询，切走就该把定时器和轮询一起停 -->
         <ComputerUsePanel v-if="tab === 'cu'" :chat-id="store.state.chatId || 0" :paused="collapsed" />
       </section>
 
       <!-- 子智能体 -->
-      <section v-show="tab === 'agents'">
+      <section v-if="tabVisible('agents')" class="dock-panel" :class="{ 'is-active': tab === 'agents' }">
         <h4>
           子智能体
           <button class="k-btn sm ghost refresh" type="button" @click="loadAgents">刷新</button>
@@ -97,10 +117,10 @@
       </section>
 
       <!-- 修改历史 -->
-      <section v-show="tab === 'history'">
+      <section v-if="tabVisible('history')" class="dock-panel" :class="{ 'is-active': tab === 'history' }">
         <h4>修改历史</h4>
         <div class="card">
-          <div v-if="!history.length" class="muted">本会话尚无文件修改/撤销记录。</div>
+          <div v-if="!history.length" class="muted">暂无修改记录。</div>
           <!-- 标题只显文件名（路径行单独放不下），第二行是它所在路径：都不换行，长了省略号。
                「展开」改成「审阅」：点开弹窗看彩色 diff（新增绿/删除红 + 语法高亮），撤销那颗红键在弹窗里。 -->
           <div v-for="(h, i) in history" :key="i" class="row hist">
@@ -115,15 +135,12 @@
         </div>
       </section>
 
-      <!-- 文件列表 -->
-      <section v-show="tab === 'files'">
+      <!-- 文件列表：只列本会话读写过的文件。原来顶部还有一行「工作目录 + 路径」，
+           与输入框上方那条信息横条重复，删掉（用户点名）。 -->
+      <section v-if="tabVisible('files')" class="dock-panel" :class="{ 'is-active': tab === 'files' }">
         <h4>文件列表</h4>
         <div class="card">
-          <div v-if="cwd" class="row">
-            <span class="muted">工作目录</span>
-            <span class="mono">{{ cwd }}</span>
-          </div>
-          <div v-if="!files.length" class="muted">对话中读写的文件会汇总到这里。</div>
+          <div v-if="!files.length" class="muted">暂无文件记录。</div>
           <div v-for="f in files" :key="f" class="file">
             <i class="fas fa-file-lines"></i>
             <span class="mono" :title="f">{{ f }}</span>
@@ -136,10 +153,10 @@
         </h4>
         <div class="card">
           <div v-if="!labGit" class="muted">
-            该功能先前为实验室功能，现已弃用。
+            该功能已弃用。
           </div>
           <div v-else-if="chgErr" class="muted">{{ chgErr }}</div>
-          <div v-else-if="!chg.is_repo" class="muted">当前工作目录不是 Git 仓库。</div>
+          <div v-else-if="!chg.is_repo" class="muted">非 Git 仓库。</div>
           <template v-else>
             <div class="row">
               <span class="muted">分支</span>
@@ -151,7 +168,7 @@
               <span class="chg-flag" :class="flagClass(f.status)">{{ f.status || '?' }}</span>
               <span class="mono grow ellip" :title="f.path">{{ f.path }}</span>
             </div>
-            <div v-if="!chg.files.length" class="muted">工作区干净，没有未提交变更。</div>
+            <div v-if="!chg.files.length" class="muted">工作区无未提交变更。</div>
             <div class="actions">
               <button class="btn" type="button" :disabled="!chg.files.length" @click="$emit('git-action', 'commit')">
                 提交全部
@@ -160,27 +177,27 @@
                 提交并推送
               </button>
             </div>
-            <p class="muted tip">提交走服务端 /git/commit：暂存区若混入 kh.db / 日志 / 撤销快照会被拦下。</p>
+            <p class="muted tip">提交由服务端执行；暂存区含数据库、日志或撤销快照时会被拦截。</p>
           </template>
         </div>
       </section>
 
       <!-- 用量 + 参数 -->
-      <section v-show="tab === 'usage'">
+      <section v-if="tabVisible('usage')" class="dock-panel" :class="{ 'is-active': tab === 'usage' }">
         <h4>用量信息</h4>
         <div class="card">
           <!-- 这四格是**单个回合**的 token 明细（第七十四轮起随消息落库，所以刷新、切回来都还在）：
                没在跑的时候显示的是上一轮的数字，标错成「本轮」就是假话，所以跟着 busy 换词。 -->
-          <div class="row" :title="turnNote"><span class="muted">{{ turnWord }}输入</span><span>{{ fmt(usage.prompt_tokens) }} tok</span></div>
-          <div class="row" :title="turnNote"><span class="muted">{{ turnWord }}输出</span><span>{{ fmt(usage.completion_tokens) }} tok</span></div>
-          <div class="row" :title="turnNote"><span class="muted">缓存</span><span>{{ fmt(usage.cached_tokens) }} tok</span></div>
-          <div class="row" :title="turnNote"><span class="muted">思考</span><span>{{ fmt(usage.reasoning_tokens) }} tok</span></div>
+          <div class="row" :title="turnNote"><span class="muted">{{ turnWord }}输入</span><span>{{ turnTokens('prompt_tokens') }}</span></div>
+          <div class="row" :title="turnNote"><span class="muted">{{ turnWord }}输出</span><span>{{ turnTokens('completion_tokens') }}</span></div>
+          <div class="row" :title="turnNote"><span class="muted">缓存</span><span>{{ turnTokens('cached_tokens') }}</span></div>
+          <div class="row" :title="turnNote"><span class="muted">思考</span><span>{{ turnTokens('reasoning_tokens') }}</span></div>
           <div class="row" :title="ctxTitle"><span class="muted">上下文</span><span>{{ fmt(contextUsed) }} / {{ fmt(contextLimit) || '—' }}</span></div>
           <div class="actions ctx-actions">
             <button
               class="btn"
               type="button"
-              :title="pressing ? '点一下取消这次压缩（历史原样保留）' : '把较早的历史压成一段摘要'"
+              :title="pressing ? '取消压缩（历史保留）' : '压缩较早的历史'"
               @click="$emit(pressing ? 'cancel-press' : 'press')"
             >
               <i class="fas" :class="pressing ? 'fa-xmark' : 'fa-compress'"></i>
@@ -189,17 +206,48 @@
             <button class="btn" type="button" @click="ctxOpen = true">设定窗口</button>
           </div>
         </div>
+        <!-- 上下文体检 / 修复：针对历史上几个 bug 留下的库内损伤（半截摘要、归档半套、工具回执缺失）。
+             体检只读；修复必须用户点按钮，且按钮是两段式（点一下变成「再点一次确认」），不弹原生 confirm。 -->
+        <h4>上下文修复</h4>
+        <div class="card">
+          <div class="actions ctx-actions">
+            <button class="btn" type="button" :disabled="cuHealthLoading" @click="runContextHealth">
+              <BusyIcon v-if="cuHealthLoading" :size="12" />
+              <i v-else class="fas fa-stethoscope"></i>
+              {{ cuHealthLoading ? '体检中…' : '上下文体检' }}
+            </button>
+          </div>
+          <div v-if="cuHealthError" class="ck-bad">{{ cuHealthError }}</div>
+          <template v-if="cuHealth">
+            <div class="row"><span class="muted">消息</span><span>{{ cuHealth.total }} 条（归档 {{ cuHealth.archived }}）</span></div>
+            <div class="row"><span class="muted">摘要</span><span>{{ cuHealth.summary_len ? cuHealth.summary_len + ' 字' : '无' }}</span></div>
+            <div v-for="(f, fi) in cuHealth.findings" :key="fi" class="row" :class="{ 'ck-bad': f.type !== 'ok' }">
+              <span class="muted">{{ f.type }}</span><span>{{ f.message }}</span>
+            </div>
+            <div v-if="cuHealth.findings.some((f) => f.type !== 'ok')" class="actions ctx-actions">
+              <button class="btn" type="button" :class="{ warn: armedRepair === 'restore' }" @click="doContextRepair('restore')">
+                {{ armedRepair === 'restore' ? '再次点击确认：恢复全部历史' : '恢复全部历史（清空摘要）' }}
+              </button>
+              <button v-if="cuHealth.dangling_tool_calls" class="btn" type="button" :class="{ warn: armedRepair === 'fill-tool-results' }" @click="doContextRepair('fill-tool-results')">
+                {{ armedRepair === 'fill-tool-results' ? '再次点击确认：补齐缺失回执' : '补齐缺失工具回执' }}
+              </button>
+              <button class="btn" type="button" :class="{ warn: armedRepair === 'restore-press' }" @click="doContextRepair('restore-press')">
+                {{ armedRepair === 'restore-press' ? '再次点击确认：恢复并重新压缩' : '恢复并重新压缩' }}
+              </button>
+            </div>
+            <p class="field-note" title="取消全部归档并清空摘要，原始对话将完整回到上下文；建议随后重新压缩。">恢复后会清空摘要并取消归档，上下文用量随之上升；建议随后重新压缩。</p>
+          </template>
+        </div>
       </section>
 
       <!-- 参数 -->
-      <section v-show="tab === 'usage'">
+      <section v-if="tabVisible('usage')" class="dock-panel" :class="{ 'is-active': tab === 'usage' }">
         <h4>会话参数</h4>
         <div class="card">
           <div class="row"><span class="muted">模型</span><span>{{ modelName || '未选择' }}</span></div>
           <div class="row"><span class="muted">Agent</span><span>{{ agentMode ? '开' : '关' }}</span></div>
           <div class="row"><span class="muted">Plan</span><span>{{ planMode ? '开' : '关' }}</span></div>
           <div class="row"><span class="muted">只读</span><span>{{ readonlyMode ? '开' : '关' }}</span></div>
-          <div v-if="uiPrefs.state.poolOn" class="row"><span class="muted">模型池</span><span>{{ autoMode ? '自动' : '单模型' }}</span></div>
           <div class="row"><span class="muted">审批</span><span>{{ approvalLabel }}</span></div>
           <div class="row"><span class="muted">目录</span><span class="mono">{{ cwd || '—' }}</span></div>
         </div>
@@ -222,119 +270,6 @@
         </div>
       </section>
 
-      <!-- 监工：三行控制台（选模型 / 说话 / 发送·停止）+ 它自己的对话记录。
-           监工替用户跟主智能体说话：它拆计划、下发命令、自己开浏览器验收，直到 project_done。 -->
-      <section v-show="tab === 'watch'">
-        <div class="sup-console">
-          <KDropdown class="sup-row" :items="supModelItems" :label="supModelLabel" width="100%" @change="svSetModel" />
-          <textarea
-            v-model="svSup.draft"
-            class="sup-row sup-input"
-            rows="3"
-            placeholder="把任务交给监工：它拆计划、给主智能体下命令、自己验收，直到宣布完工"
-            @keydown="imeSendEnter"
-          ></textarea>
-          <div class="sup-row sup-acts">
-            <button class="btn sm" type="button" :disabled="svSup.running || svSup.waiting || !svSup.draft.trim()" @click="svSay">
-              {{ svSup.running ? '监工在想…' : '发送' }}
-            </button>
-            <button class="btn sm ghost" type="button" :disabled="!svSup.running && !svSup.waiting" @click="svStopSay">停止</button>
-            <button v-if="!svSup.running && !svSup.waiting && svSup.turns.length" class="btn sm ghost" type="button" @click="superviseStore.clearTurns()">清空</button>
-            <span class="sup-hint">Enter 发送, Shift+Enter 换行</span>
-          </div>
-          <div v-if="svSup.waiting" class="sup-row sup-status">
-            <i class="fas fa-circle-notch fa-spin"></i> 主智能体正在工作，结束后会自动回叫监工接下一棒（按「停止」可中断操作）
-          </div>
-        </div>
-        <div v-if="svSup.error" class="ck-bad">{{ svSup.error }}</div>
-
-        <div class="sup-turns">
-          <div v-if="!svSup.turns.length" class="muted">
-            还没跟监工说过话。快来下发你的第一个监工任务，例如「把这个项目做成能跑的单页站，每一步自己验收完再进下一步」。
-          </div>
-          <template v-for="turn in svSup.turns" :key="turn.id">
-            <div v-if="turn.kind === 'user'" class="sup-turn is-user">{{ turn.text }}</div>
-            <div v-else-if="turn.kind === 'cmd'" class="sup-turn is-cmd">
-              <div class="t">▸ 下发给主智能体：{{ turn.title }}</div>
-              <pre>{{ turn.text }}</pre>
-            </div>
-            <div v-else-if="turn.kind === 'plan'" class="sup-turn is-note">
-              <div v-for="(it, i) in turn.items" :key="i">{{ i + 1 }}. {{ it }}</div>
-            </div>
-            <div v-else-if="turn.kind === 'case'" class="sup-turn" :class="turn.ok ? 'is-ok' : 'is-bad'">
-              {{ turn.ok ? '✅' : '❌' }} {{ turn.name }}
-            </div>
-            <div v-else-if="turn.kind === 'report'" class="sup-turn is-note">交付报告：<code>{{ turn.text }}</code></div>
-            <div v-else class="sup-turn is-sup">
-              <div v-if="turn.steps && turn.steps.length" class="s-steps">
-                <span
-                  v-for="(s, i) in turn.steps"
-                  :key="i"
-                  class="s-chip"
-                  :class="{ note: s.type === 'note', bad: s.type === 'result' && s.ok === false }"
-                  :title="s.message || s.preview || ''"
-                >{{ s.type === 'note' ? s.message : (s.type === 'tool' ? s.name : `${s.name} ${s.ok === false ? '✗' : '✓'}`) }}</span>
-              </div>
-              <div class="s-text">{{ turn.text }}<span v-if="turn.streaming" class="s-caret">▍</span></div>
-            </div>
-          </template>
-        </div>
-
-        <details class="sup-manual">
-          <summary>手动验收清单（kh.checks.md）</summary>
-        <h4>
-          验收清单
-          <button class="btn sm" type="button" :disabled="sv.running" @click="runWatch">{{ sv.running ? '跑测中…' : '跑一轮' }}</button>
-          <button v-if="sv.running" class="btn sm" type="button" @click="svStop">停止</button>
-          <button class="btn sm ghost" type="button" @click="svLoad(store.state.chatId)">刷新</button>
-        </h4>
-        <div class="card">
-          <div v-if="sv.loading" class="muted">读清单中…</div>
-          <div v-else-if="!sv.exists" class="muted">
-            项目里还没有 <code>kh.checks.md</code>。
-            <button class="btn sm" type="button" @click="copyTemplate">复制模板</button>
-            <pre class="ck-tpl">{{ sv.template }}</pre>
-          </div>
-          <template v-else>
-            <div class="muted ck-file">{{ sv.file }}</div>
-            <div v-for="(c, i) in sv.cases" :key="i" class="ck-case">
-              <div class="ck-name">{{ c.name }}</div>
-              <div class="muted ck-asserts">{{ assertBrief(c) }}</div>
-            </div>
-            <div v-if="!sv.cases.length" class="muted">解析不出可跑的用例，先看下面的格式问题。</div>
-          </template>
-          <div v-if="sv.parseErrors.length" class="ck-errs">
-            <div v-for="(e, i) in sv.parseErrors" :key="i" class="ck-bad">第 {{ e.line }} 行：{{ e.message }}</div>
-          </div>
-        </div>
-
-        <h4>本轮结果<span v-if="sv.summary" class="muted">　{{ sv.summary.passed }}/{{ sv.summary.total }} 通过{{ sv.summary.stopped ? '（已中断）' : '' }}</span></h4>
-        <div class="card">
-          <div v-if="!sv.results.length" class="muted">还没跑。清单好了就点「跑一轮」。</div>
-          <div v-for="r in sv.results" :key="r.idx" class="ck-run" :class="'is-' + r.status">
-            <div class="ck-hd">
-              <i :class="runIcon(r.status)"></i>
-              <span class="nm">{{ r.name || `用例 ${r.idx + 1}` }}</span>
-              <span v-if="r.ms" class="muted">{{ (r.ms / 1000).toFixed(1) }}s</span>
-            </div>
-            <div v-for="(k, i) in r.checks" :key="i" class="ck-line" :class="{ bad: !k.ok }">
-              {{ k.ok ? '✓' : '✗' }} {{ k.kind }}<span v-if="k.detail" class="muted"> — {{ firstLine(k.detail) }}</span>
-            </div>
-            <div v-if="r.diag" class="ck-line">诊断：{{ r.diag }}</div>
-            <div v-if="r.shot" class="ck-line muted">证据截图：{{ r.shot }}</div>
-          </div>
-          <div v-if="sv.summary && sv.summary.failed" class="ck-acts">
-            <button class="btn sm" type="button" @click="svHand(store.state.chatId)">
-              把 {{ sv.summary.failed }} 项失败交给主 Agent
-            </button>
-          </div>
-          <div v-if="sv.summary && !sv.summary.failed && sv.summary.total" class="ck-acts muted">
-            全过了。报告在 <code>{{ sv.summary.report }}</code>
-          </div>
-          <div v-if="sv.error" class="ck-bad">{{ sv.error }}</div>
-        </div>
-        </details>
-      </section>
       </div>
     </div>
 
@@ -384,10 +319,12 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { txt } from '../../copy';
+import { approvalLabels } from '../../utils/approval-modes';
 import KTabs from '../../ui/KTabs.vue';
 import KModal from '../../ui/KModal.vue';
+import BusyIcon from '../../ui/BusyIcon.vue';
 import KButton from '../../ui/KButton.vue';
 import KInput from '../../ui/KInput.vue';
 import KDropdown from '../../ui/KDropdown.vue';
@@ -398,7 +335,6 @@ import { formatTokens } from '../../utils/format';
 import { aiApi } from '../../api';
 import { uiPrefs } from '../../stores/prefs';
 import { useChatStore } from './chatStore';
-import { superviseStore } from './superviseStore';
 import { toast } from '../../stores/toast';
 import { confirmDialog } from '../../stores/confirm';
 import { isImeComposing } from '../../utils/ime';
@@ -421,7 +357,6 @@ const props = defineProps({
   planMode: Boolean,
   agentMode: Boolean,
   readonlyMode: Boolean,
-  autoMode: Boolean,
   approvalMode: { type: String, default: 'default' },
   modelName: { type: String, default: '' },
   loadedSkills: { type: Array, default: () => [] },
@@ -475,15 +410,14 @@ async function loadChanges() {
 const ALL_TABS = [
   { id: 'plan', label: '计划', icon: 'fas fa-list-check' },
   { id: 'bg', label: '后台', icon: 'fas fa-gears' },
-  { id: 'cu', label: '电脑', icon: 'fas fa-computer' },
+  { id: 'cu', label: '电脑', icon: 'fas fa-arrow-pointer' },   // 鼠标指针：「电脑操作」这一栏做的就是这个
   { id: 'agents', label: '子智能体', icon: 'fas fa-diagram-project' },
-  { id: 'watch', label: '监工', icon: 'fas fa-clipboard-check' },
   { id: 'history', label: '历史', icon: 'fas fa-clock-rotate-left' },
   { id: 'files', label: '文件', icon: 'fas fa-folder-open' },
   { id: 'usage', label: '用量参数', icon: 'fas fa-chart-simple' },
 ];
-// 八项全摆在窄栏上太挤，默认只留这四个；其余右键标签条自己打开
-const DEFAULT_SHOWN = ['plan', 'bg', 'cu', 'usage'];
+// 默认显示：计划任务 / 后台任务 / 电脑操作 / 子智能体 / 文件列表 / 用量信息（修改历史默认不摆出来，右键标签条可勾）
+const DEFAULT_SHOWN = ['plan', 'bg', 'cu', 'agents', 'files', 'usage'];
 const SHOWN_KEY = 'kh.dock.tabs';
 // 「电脑」是后加的一页：老清单里没有它，光靠 DEFAULT_SHOWN 对已经有存档的人没用。
 // 补一次之后就记个标记，免得用户手动关掉后每次进来又被塞回去。
@@ -506,15 +440,13 @@ function loadShownTabs() {
 }
 
 const shownTabs = ref(loadShownTabs());
-/* 「监工」这一页受实验室开关管：supervisor_enabled 关着（默认）时，页签、右键菜单里都不出现，
-   后端 /supervise/run 与 /hosted/run 也跟着拒 —— 半废弃的功能不留能点却没反应的入口。
-   本地存档（kh.dock.tabs）里已经勾过 watch 的人也不用清：这里只是不显示，开关打开就回来。 */
-const visibleTabs = computed(() => ALL_TABS.filter((t) => t.id !== 'watch' || uiPrefs.state.supervisorOn));
+const visibleTabs = computed(() => ALL_TABS);
 const tabs = computed(() => visibleTabs.value.filter((t) => shownTabs.value.includes(t.id)));
-watch(() => uiPrefs.state.supervisorOn, (on) => {
-  if (!on && tab.value === 'watch') tab.value = tabs.value[0] ? tabs.value[0].id : 'plan';
-});
-const tabsMenu = ref(false);
+/**
+ * 右栏按需渲染：面板第一次被切到时才建，之后切走只隐藏（保留滚动位置、展开状态、输入内容）。
+ * 以前全是 v-show —— 七个面板连同它们的表格/列表/图表一直在 DOM 里，
+ * 每 5 秒那两处轮询还会连带触发重算，长会话里这就是「切个标签页也一顿」的来源。
+ */
 const tabsPos = ref({ x: 0, y: 0 });
 
 function persistShownTabs() {
@@ -556,6 +488,15 @@ function resetTabsShown() {
 }
 
 const tab = ref(shownTabs.value[0] || 'plan');
+
+/**
+ * 右栏按需渲染：面板第一次被切到时才建，之后切走只隐藏（保留滚动位置、展开状态、输入内容）。
+ * 以前全是 v-show —— 七个面板连同它们的表格/列表/图表一直在 DOM 里。
+ * 注意必须定义在 tab 之后：watch 的 immediate 会在建立时就求值，写在前面会踩 TDZ。
+ */
+const seenTabs = reactive(new Set([tab.value]));
+watch(tab, (v) => { if (v) seenTabs.add(v); });
+function tabVisible(t) { return tab.value === t || seenTabs.has(t); }
 const collapsed = ref(false);
 const dockEl = ref(null);
 const toggleEl = ref(null);
@@ -568,82 +509,64 @@ const { peek } = useEdgePeek({
   widthOf: () => props.dockW || 300,
 });
 
-// 别处（监工聚焦、切页时选中被藏起来的面板）改 tab 时自动把那页摆回标签条，
-// 否则会停在一个没有按钮、高亮框也量不到的页上
+// 切页时把被藏起来的那页自动摆回标签条，否则会停在一个没有按钮、高亮框也量不到的页上
 watch(tab, (v) => {
   if (shownTabs.value.includes(v)) return;
   shownTabs.value = ALL_TABS.filter((t) => t.id === v || shownTabs.value.includes(t.id)).map((t) => t.id);
   persistShownTabs();
 });
 
-/* 监工：状态在服务端跑，这里只是遥控器（清单预览 + 跑一轮 + 看结果） */
-const sv = superviseStore.state;
-const { loadChecks: svLoad, stop: svStop, handToMain: svHand } = superviseStore;
 
-/* ---------------- 监工控制台（托管） ---------------- */
-const svSup = sv.sup;
-const supModelItems = computed(() => [
-  { value: 0, label: '监工模型：跟随会话模型' },
-  ...store.state.models
-    .filter((m) => !m.disabled)
-    .map((m) => ({ value: m.id, label: m.display_name || m.model_id })),
-]);
-const supModelLabel = computed(() => {
-  const id = svSup.model;
-  if (!id) return '监工模型：跟随会话';
-  const m = store.state.models.find((x) => x.id === id);
-  return m ? `监工：${m.display_name || m.model_id}` : '监工模型：跟随会话';
-});
-function svSetModel(v) { superviseStore.setSupModel(v); }
-function svSay() {
-  superviseStore.say({ chatId: store.state.chatId, workerModel: store.currentModel.value?.id });
-}
-function svStopSay() { superviseStore.stopSay(); }
-
-function runWatch() {
-  superviseStore.run({ chatId: store.state.chatId, modelRowId: store.currentModel.value?.id });
-}
-function runIcon(s) {
-  return { wait: 'far fa-circle', run: 'fas fa-circle-notch fa-spin', pass: 'fas fa-circle-check', fail: 'fas fa-circle-xmark' }[s] || 'far fa-circle';
-}
-function firstLine(s) {
-  return String(s || '').split('\n')[0].slice(0, 90);
-}
-function assertBrief(c) {
-  const bits = [];
-  if (c.url) bits.push(c.url);
-  if (c.steps.length) bits.push(`${c.steps.length} 步`);
-  if (c.expect_text.length) bits.push(`含「${c.expect_text.join('、')}」`);
-  if (c.expect_not.length) bits.push(`不含「${c.expect_not.join('、')}」`);
-  if (c.expect_selector.length) bits.push(`可见 ${c.expect_selector.join('、')}`);
-  if (c.wait_for || c.wait_text) bits.push(`等 ${c.wait_for || c.wait_text}`);
-  if (c.console_no_errors !== false) bits.push('控制台零错误');
-  return bits.join('　');
-}
-function copyTemplate() {
-  navigator.clipboard?.writeText(sv.template || '').then(
-    () => toast('模板已复制，存成项目根的 kh.checks.md 即可', 'success'),
-    () => toast('复制失败，直接照上面手写', 'error'),
-  );
-}
-
-// /supervise 或点结果里的按钮时，把这一页翻出来（实验室开关关着就不翻 —— 那一页压根没显示）
-watch(() => sv.focusSeq, () => {
-  if (!uiPrefs.state.supervisorOn) return;
-  tab.value = 'watch'; collapsed.value = false;
-});
-watch(tab, (v) => {
-  if (v !== 'watch') return;
-  if (!sv.cases.length && !sv.loading) svLoad(store.state.chatId);
-  superviseStore.loadTurns(store.state.chatId);          // 面板历史落在会话消息里，切过来要捞回来
-});
-// 换会话/换目录，清单可能就换了一份，跟着重读
-watch(() => [store.state.chatId, props.cwd], () => {
-  if (tab.value === 'watch') svLoad(store.state.chatId);
-  superviseStore.loadTurns(store.state.chatId);
-});
 const ctxOpen = ref(false);
 const ctxLimit = ref(0);
+
+/* ---------- 上下文体检 / 修复（用户手动触发） ---------- */
+const cuHealth = ref(null);
+const cuHealthLoading = ref(false);
+const cuHealthError = ref('');
+const armedRepair = ref('');
+let armedTimer = null;
+
+async function runContextHealth() {
+  if (!store.state.chatId) { cuHealthError.value = '请先选择会话'; return; }
+  cuHealthLoading.value = true;
+  cuHealthError.value = '';
+  try {
+    cuHealth.value = await aiApi.contextHealth(store.state.chatId);
+  } catch (e) {
+    cuHealthError.value = String(e?.message || e);
+  } finally { cuHealthLoading.value = false; }
+}
+
+function armRepair(mode) {
+  armedRepair.value = mode;
+  if (armedTimer) clearTimeout(armedTimer);
+  armedTimer = setTimeout(() => { armedRepair.value = ''; }, 4000);   // 4 秒不点就解除
+}
+
+async function doContextRepair(mode) {
+  // 两段式确认：第一下只武装按钮，第二下才真的执行 —— 修复会动库，不能一碰就动
+  if (armedRepair.value !== mode) { armRepair(mode); return; }
+  armedRepair.value = '';
+  const chatId = store.state.chatId;
+  if (!chatId) return;
+  try {
+    if (mode === 'restore-press') {
+      const r = await aiApi.contextRepair({ chat_id: chatId, mode: 'restore' });
+      toast(r?.message || '已恢复全部历史', 'success', 6000);
+      await store.openChat(chatId);
+      emit('press');   // 接着走流式压缩（看得见进度、能取消）
+      return;
+    }
+    const r = await aiApi.contextRepair({ chat_id: chatId, mode });
+    toast(r?.message || '已修复', 'success', 6000);
+    armedRepair.value = '';
+    cuHealth.value = null;      // 修复后旧体检结果作废，让用户重新体检
+    await store.openChat(chatId);
+  } catch (e) {
+    toast(String(e?.message || e), 'error', 6000);
+  }
+}
 
 /**
  * 上下文那一格的说明文字。
@@ -664,16 +587,32 @@ const ctxTitle = computed(() => {
   return '当前上下文占用 / 窗口上限（按「下一次请求要发出去的那一包」计，含历史工具结果；和上面四格不是一把尺）' + tail;
 });
 
+/* 右栏这几栏都是窄条：标题/命令/日志默认只占一行，超出省略号，点一下看全文。
+   三个 Set 各自独立 —— 一条任务想把命令摊开、日志还收着，互不影响。 */
+const expandedPlan = reactive(new Set());
+const expandedCmd = reactive(new Set());
+const expandedTail = reactive(new Set());
+function toggleExpand(set, id) {
+  if (id == null) return;
+  if (set.has(id)) set.delete(id); else set.add(id);
+}
+
 /* 后台任务：切到该页才拉，页内每 5s 自动刷新。
    按会话取（他第七十四轮报的「后台任务串会话」）：整张表所有会话共用时，
    A 起的 dev server 会列进 B 的面板、B 还能一颗键杀掉它。 */
 const bgTasks = ref([]);
+const bgLoading = ref(false);   // 首次拉取中：显示「加载中…」而不是空白
 const bgHidden = ref(0);
 const bgErr = ref('');
 let bgTimer = null;
 
 /* 用量那四格的说法：跑动中才是「本轮」，静止时展示的是上一轮落库的那份（数字来源不同，别糊弄） */
 const turnWord = computed(() => (store.state.busy ? '本轮' : '上轮'));
+function turnTokens(key) {
+  if (!store.state.busy) return `${fmt(props.usage[key])} tok`;
+  const current = store.state.messages.at(-1)?.usage;
+  return current?.[key] != null ? `${fmt(current[key])} tok` : '待统计';
+}
 const turnNote = computed(() => (store.state.busy
   ? '这一回合的 token 明细（跑完随消息落库）'
   : '上一回合的 token 明细（从这条会话最近一条回复的落库记录读，刷新与切回来都还在）'));
@@ -691,6 +630,7 @@ function fmtDur(ms) {
 
 async function loadBg() {
   const chatId = store.state.chatId;
+  if (!bgTasks.value.length) bgLoading.value = true;   // 首次拉取：显示「加载中…」而不是一片空白
   try {
     const res = await aiApi.getBackground(chatId || undefined);
     // 等回来时人可能已经切走了：别把上一条会话的清单写进这一条的页面
@@ -701,6 +641,8 @@ async function loadBg() {
   } catch (e) {
     if (store.state.chatId !== chatId) return;
     bgErr.value = e?.response?.data?.message || '后台任务列表读取失败';
+  } finally {
+    bgLoading.value = false;
   }
 }
 
@@ -721,7 +663,11 @@ watch(tab, (t) => {
 watch(() => store.state.chatId, () => {
   bgTasks.value = [];
   bgHidden.value = 0;
+  agents.value = [];
+  agMenu.value = null;
+  ++agentsRequest;
   if (tab.value === 'bg') loadBg();
+  if (tab.value === 'agents') loadAgents();
 });
 // 切到「文件」页或换工作目录时刷新变更预览
 watch(
@@ -759,9 +705,13 @@ function mergeLive(list) {
   return [...byId.values()].sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
 }
 
+let agentsRequest = 0;
 async function loadAgents() {
+  const chatId = store.state.chatId;
+  const request = ++agentsRequest;
   try {
-    const res = await aiApi.getSubagents(store.state.chatId || undefined);
+    const res = await aiApi.getSubagents(chatId || undefined);
+    if (request !== agentsRequest || chatId !== store.state.chatId) return;
     agents.value = mergeLive(Array.isArray(res) ? res : []);
   } catch (e) {
     /* 列表读不到不影响其它面板，静默 */
@@ -823,6 +773,7 @@ watch(
 );
 
 onMounted(() => {
+  if (tab.value === 'agents') loadAgents();
   bgTimer = setInterval(() => { if (tab.value === 'bg' && !collapsed.value) loadBg(); }, 5000);
   agTimer = setInterval(() => { if (tab.value === 'agents' && !collapsed.value) loadAgents(); }, 5000);
 });
@@ -831,16 +782,9 @@ onUnmounted(() => {
   if (agTimer) clearInterval(agTimer);
 });
 
-// 监工输入框：Enter 发送、Shift+Enter 换行；输入法候选词还没上屏时这一下属于输入法，别抢
-function imeSendEnter(e) {
-  if (e.key !== 'Enter' || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
-  if (isImeComposing(e)) return;
-  e.preventDefault();
-  svSay();
-}
 
 const approvalLabel = computed(
-  () => ({ strict: '严格', default: '默认', exempt: '免除', fullsend: 'FULL-SEND' }[props.approvalMode] || props.approvalMode)
+  () => approvalLabels[props.approvalMode] || props.approvalMode
 );
 
 function taskStatusLabel(s) {
@@ -850,7 +794,7 @@ function taskStatusLabel(s) {
 function taskIcon(status) {
   return {
     pending: 'fas fa-circle',
-    doing: 'fas fa-spinner',
+    doing: 'fas fa-circle',   // 实际渲染用 BusyIcon（会转的点阵环），这里只是兜底
     done: 'fas fa-circle-check',
     failed: 'fas fa-circle-xmark',
   }[status] || 'fas fa-circle';
@@ -875,6 +819,22 @@ function saveCtx() {
 
 <style scoped>
 /* 右栏：对齐参考图环境信息/任务清单面板 */
+/* 面板切换动画：DOM 保留（懒渲染 + 状态不丢），显示交给 is-active，
+   切过来时淡入并向上 4px 收位 —— 之前是硬切，切标签时视觉上会「跳」一下。 */
+.dock-panel { display: none; }
+.dock-panel.is-active { display: block; animation: dock-panel-in 0.16s var(--ease, ease-out) both; }
+@keyframes row-in {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes dock-panel-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+html[data-motion='off'] .dock-panel.is-active,
+html[data-motion='off'] .bg-item,
+html[data-motion='off'] .task { animation: none; }
+
 .dock {
   width: var(--dock-w, 300px);
   flex-shrink: 0;
@@ -963,22 +923,39 @@ section h4 + h4 { margin-top: 14px; }
 }
 /* 后台任务列表 */
 section h4 .refresh { margin-left: auto; }
-.bg-item { padding: 8px 0; border-bottom: 1px solid var(--border-soft); }
+.loading-row { display: flex; align-items: center; gap: 6px; padding: 8px 0; }
+.bg-item {
+  animation: row-in 0.16s var(--ease, ease-out) both;
+  padding: 8px 0; border-bottom: 1px solid var(--border-soft); }
 .bg-item:last-child { border-bottom: 0; }
 .bg-item .row { border-bottom: 0; padding: 2px 0; }
 .bg-item .small { font-size: 11px; gap: 10px; justify-content: flex-start; }
+/* 后台命令：和计划标题一样，单行省略、点了摊开（窄栏里长命令会把整行挤爆） */
+.bg-item .cmd {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.bg-item .cmd.open { white-space: normal; overflow: visible; word-break: break-all; }
+/* 返回日志：默认只有一行（多出来用省略号），点一下整段铺开；再点收回。
+   以前是 140px 的滚动框 —— 一条任务就把面板占掉一半，几条叠起来谁也看不清。 */
 .bg-tail {
   margin: 6px 0 0;
   padding: 6px 8px;
-  max-height: 140px;
-  overflow: auto;
+  max-height: 1.6em;
+  overflow: hidden;
   background: var(--bg-elev);
   border-radius: var(--radius-sm);
   font-family: var(--mono);
   font-size: 11px;
   color: var(--text-3);
-  white-space: pre-wrap;
+  white-space: pre;
+  text-overflow: ellipsis;
+  cursor: pointer;
 }
+.bg-tail.open { max-height: 320px; overflow: auto; white-space: pre-wrap; }
 /* 子智能体：一行一路。名称不换行、超出省略号；状态只留一颗红/绿点（红=还在跑，绿=已停下）。
    整行可点（开执行步骤弹窗），右键出停止/删除，所以这里不放按钮 —— 几路并排时一排键比名字还长。 */
 .ag-row {
@@ -1045,15 +1022,34 @@ section h4 .refresh { margin-left: auto; }
 .actions { display: flex; gap: 8px; margin-top: 8px; }
 .tip { margin: 6px 0 0; font-size: 11px; opacity: 0.8; }
 .task {
+  animation: row-in 0.16s var(--ease, ease-out) both;
   display: flex;
   gap: 8px;
-  align-items: flex-start;
+  align-items: center;      /* 图标和文字上下对齐（原来顶对齐，图标比文字高半行） */
   padding: 8px 0;
   border-bottom: 1px solid var(--border-soft);
   font-size: 12px;
 }
 .task:last-child { border-bottom: 0; }
-.task .t { flex: 1; }
+.task .task-icon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  line-height: 1;
+}
+.task .t {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;             /* 点一下摊开全文，再点收起 */
+}
+.task .t.open { white-space: normal; overflow: visible; word-break: break-word; }
 .task.is-done .t {
   color: var(--text-3);
   text-decoration: line-through;

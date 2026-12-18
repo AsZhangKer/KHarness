@@ -30,11 +30,11 @@ export const THEMES = [
   { id: 'aurora-blue', name: '云母·蓝', desc: '深色底 + 蓝/浅蓝/绿云母光', mode: 'dark', backdrop: 'aurora-blue' },
   { id: 'aurora-purple', name: '云母·紫', desc: '深色底 + 紫/品红/靛云母光', mode: 'dark', backdrop: 'aurora-purple' },
   { id: 'starry', name: '星夜', desc: '黑底 + 旧版动态星空', mode: 'dark', backdrop: 'stars' },
-  { id: 'endfield', name: '终末地', desc: '游戏《明日方舟：终末地》风格主题', mode: 'light', lab: LAB_ENDFIELD },
+  { id: 'endfield', name: '终末地', desc: '游戏《明日方舟：终末地》风格主题', mode: 'light' },
 ];
 
 const KEY = 'kh.theme';
-const FALLBACK = 'dark';
+const FALLBACK = 'aurora-blue';
 
 const unlocked = (t) => !t?.lab || !!labs[t.lab];
 

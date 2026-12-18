@@ -47,9 +47,10 @@
 </template>
 
 <script setup>
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useSlidingPill } from '../ui/useSlidingPill';
+import { relayStore } from '../stores/relay';
 
 const route = useRoute();
 const router = useRouter();
@@ -68,31 +69,36 @@ watch(
   () => nextTick(() => measureNavPill())
 );
 
-const groups = [
-  {
-    label: '工作台',
-    items: [{ to: '/chat', label: '聊天', icon: 'fas fa-comments' }],
-  },
-  {
-    label: '模型',
-    items: [
-      { to: '/models/manage', label: '模型', icon: 'fas fa-cubes' },
-    ],
-  },
-  {
-    label: '运行',
-    items: [
-      { to: '/control', label: '控制台', icon: 'fas fa-gauge' },
-      { to: '/usage', label: '用量', icon: 'fas fa-chart-column' },
-      // 轨迹页保留在路由里（/trace 直连还能看），但导航不再占一格：
-      // 步骤明细已经内联在每条回复里，独立一页没什么人进去
-    ],
-  },
-  {
-    label: '系统',
-    items: [{ to: '/settings', label: '设置', icon: 'fas fa-gear' }],
-  },
-];
+const groups = computed(() => {
+  const modelItems = [{ to: '/models/manage', label: '模型', icon: 'fas fa-cubes' }];
+  if (relayStore.state.enabled) modelItems.push({ to: '/relay', label: '中转', icon: 'fas fa-right-left' });
+  return [
+    {
+      label: '工作台',
+      items: [{ to: '/chat', label: '聊天', icon: 'fas fa-comments' }],
+    },
+    {
+      label: '模型',
+      items: modelItems,
+    },
+    {
+      label: '运行',
+      items: [
+        { to: '/scheduled', label: '定时任务', icon: 'fas fa-calendar-check' },
+        { to: '/control', label: '控制台', icon: 'fas fa-gauge' },
+        { to: '/usage', label: '用量', icon: 'fas fa-chart-column' },
+        // 轨迹页保留在路由里（/trace 直连还能看），但导航不再占一格：
+        // 步骤明细已经内联在每条回复里，独立一页没什么人进去
+      ],
+    },
+    {
+      label: '系统',
+      items: [{ to: '/settings', label: '设置', icon: 'fas fa-gear' }],
+    },
+  ];
+});
+onMounted(() => { relayStore.load(); });
+watch(() => relayStore.state.enabled, () => nextTick(() => measureNavPill()));
 
 function isActive(item) {
   if (item.to === '/models') return route.path === '/models';
@@ -105,7 +111,7 @@ function isActive(item) {
  * 他要的是「回主页」。history.back() 还有个毛病：来路是外部直接打开 /settings 时它是空的。
  */
 const inSecondary = computed(() => !isChat.value);
-const shownGroups = computed(() => (inSecondary.value ? groups.filter((g) => g.label !== '工作台') : groups));
+const shownGroups = computed(() => (inSecondary.value ? groups.value.filter((g) => g.label !== '工作台') : groups.value));
 const backLabel = computed(() => (inSecondary.value ? { group: '工作台', text: '返回' } : null));
 
 function goBack() {

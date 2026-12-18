@@ -69,8 +69,12 @@ describe('空白页不许把视图藏成就位检查量不到的 0×0', () => {
   it('源码：hide 那条分支被动作期间的 flag 让开，动作跑完要还回去', () => {
     expect(src).toMatch(/const actionHold = ref\(false\)/);
     expect(src).toMatch(/if \(blankPage\.value && !actionHold\.value\) \{ await bv\(\{ op: 'hide' \}/);
-    expect(src).toMatch(/actionHold\.value = true;/);
-    expect(src).toMatch(/actionHold\.value = false;\s*\n\s*if \(!offColumn\) await syncBounds\(\)/);
+    expect(src).toContain('actionHold.value = !offColumn;');
+    const release = src.indexOf("op: 'release-layout'");
+    const clear = src.indexOf('actionHold.value = false;', release);
+    expect(release).toBeGreaterThan(-1);
+    expect(clear).toBeGreaterThan(release);
+    expect(src.indexOf('if (!offColumn) onLayoutChange();', clear)).toBeGreaterThan(clear);
     // 旧的那句无条件 hide 不许回来
     expect(src).not.toMatch(/if \(blankPage\.value\) \{ await bv\(\{ op: 'hide' \}/);
   });

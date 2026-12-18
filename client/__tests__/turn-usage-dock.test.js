@@ -90,6 +90,8 @@ describe('从落库的消息里倒查本轮明细', () => {
 
 describe('右栏那四行字', () => {
   async function mountDock() {
+    localStorage.setItem('kh.dock.tabs', JSON.stringify(['usage']));
+    localStorage.setItem('kh.dock.tabs.cu_backfilled', '1');
     const host = document.createElement('div');
     document.body.appendChild(host);
     const app = createApp({
@@ -118,13 +120,19 @@ describe('右栏那四行字', () => {
 
   it('这条会话正在跑时改口说「本轮」', async () => {
     await store.openChat(CHAT);
+    s.messages.push({ role: 'assistant', content: '', usage: null });
     s.busyChats = { [CHAT]: true };
     const { host, unmount } = await mountDock();
-    const rs = rows(host);
-    expect(rs.some((r) => r.startsWith('本轮输入'))).toBe(true);
-    expect(rs.some((r) => r.startsWith('上轮输入'))).toBe(false);
-    s.busyChats = {};
-    unmount();
+    try {
+      expect(rows(host).some(r => r.startsWith('本轮输入') && r.includes('待统计'))).toBe(true);
+      expect(rows(host).some(r => r.startsWith('本轮输入') && r.includes('940 tok'))).toBe(false);
+      s.messages.at(-1).usage = { prompt_tokens: 1120 };
+      await nextTick();
+      expect(rows(host).some(r => r.startsWith('本轮输入') && r.includes('1,120 tok'))).toBe(true);
+    } finally {
+      s.busyChats = {};
+      unmount();
+    }
   });
 
   it('没有落库明细时四格是 0 tok，而不是把上下文那一份（9000）当成输入', async () => {

@@ -1,7 +1,10 @@
 <template>
-  <div ref="rootEl" class="msg" :class="['role-' + role, spkClass, { busy }]">
+  <div class="msg" :class="['role-' + role, spkClass, { busy }]">
     <div class="meta">
       <span class="who">{{ whoLabel }}</span>
+      <span v-if="promptBypass" class="bypass-mark" title="此条消息不含系统提示词">
+        <i class="fas fa-circle-exclamation" aria-hidden="true"></i><span>不含系统提示词</span>
+      </span>
       <span v-if="model_name" class="dim">{{ model_name }}</span>
       <span v-if="usage" class="dim">入 {{ usage.prompt_tokens || 0 }} · 出 {{ usage.completion_tokens || 0 }}</span>
       <button class="link-btn" type="button" @click="copyBody">复制</button>
@@ -9,20 +12,29 @@
         v-if="role === 'user' && canRetract"
         class="link-btn"
         type="button"
-        title="删掉这条之后的消息，文件改动不动"
+        title="删除此后消息（不改动文件）"
         @click="$emit('retract', { id: msgId, content, index })"
       >撤回</button>
       <button
         v-if="role === 'user' && canRetract"
         class="link-btn"
         type="button"
-        title="消息一条不删，把这条之后改过的文件退回原样"
+        title="回退此后文件改动（保留消息）"
         @click="$emit('revert-from', { id: msgId })"
       >从此回退</button>
     </div>
 
     <!-- 时间线：工具 / 思考 / 正文交错 -->
     <template v-if="role !== 'user'">
+      <!-- 老消息的轨迹在打开会话时是折叠的（一条会话几百条 × 几十 KB，全量回传要十几兆）。
+           数据仍在库里，点这里单独取回来，不用为了看一个旧回合的轨迹把整条会话重载。 -->
+      <div v-if="stepsFolded && !(steps || []).length" class="step fold step-folded">
+        <i class="fas fa-box-archive"></i>
+        <span>这一段的历史轨迹已折叠以加快加载</span>
+        <button class="link-btn" type="button" :disabled="loadingSteps" @click="$emit('load-steps')">
+          {{ loadingSteps ? '加载中…' : '加载轨迹' }}
+        </button>
+      </div>
       <!-- 长回合折叠的是**上面**那段：最近几段一直留在眼前，流式时这个数跟着长，不用手动往下翻 -->
       <button
         v-if="foldFrom > 0"
@@ -40,11 +52,21 @@
              「思考中」只给**还在输出的那一段**：以前用的是整条消息级别的 busy，一轮里交错出的好几段思考
              全都显示「思考中…」，直到整个回合结束才一起变「思考过程」（他第七十四轮报的那条）。 -->
         <details v-if="item.kind === 'reason' && item.text" class="reason" :open="!!(item.open || prefs.reasonOpen)">
-          <summary><i :class="reasonLive(i) ? 'fas fa-circle-notch fa-spin' : 'fas fa-brain'"></i> {{ reasonLive(i) ? '思考中…' : '思考过程' }}</summary>
+          <summary>
+            <BusyIcon v-if="reasonLive(i)" :size="13" />
+            <ThinkIcon v-else :size="14" />
+            {{ reasonLive(i) ? '思考中…' : '思考过程' }}
+          </summary>
           <!-- 光标进思考框：正在输出的那段思考，圆点就跟在它的字后面。
                折叠时这段 <pre> 不可见，圆点自然也就看不见了 —— 这正是「折叠则不显示」的实现方式
                （所以**绝不能**把圆点放进 <summary>：那是折叠时唯一还露在外面的地方）。 -->
-          <pre>{{ item.text }}<span v-if="caretAt('reason', i)" class="caret-dot"></span></pre>
+          <div
+            v-if="prefs.reasonMarkdown"
+            class="reason-md md"
+            v-rich-markdown
+            v-html="renderMarkdownCached(item.text)"
+          ></div>
+          <pre v-else>{{ item.text }}<span v-if="caretAt('reason', i)" class="caret-dot"></span></pre>
         </details>
 
         <!-- 一整组工具调用折叠成的一行（点开才铺开，正文之前不打扰） -->
@@ -68,16 +90,17 @@
         >
           <div class="step-head" :class="{ clickable: isEdit(item) && item.diff?.length }"
                @click="isEdit(item) && item.diff?.length ? toggleDiff(i) : null">
-            <i :class="iconOf(item)"></i>
+            <BusyIcon v-if="iconBusy(item)" :size="12" />
+            <i v-else :class="iconOf(item)"></i>
             <span v-if="isEdit(item) && item.type === 'result'" class="verb">{{ verbOf(item) }}</span>
-            <code v-else>{{ item.name || (item.type === 'note' ? 'note' : item.type === 'compress' ? '压缩上下文' : 'step') }}</code>
+            <code v-else>{{ prettyToolName(item.name) || (item.type === 'note' ? 'note' : item.type === 'compress' ? '压缩上下文' : 'step') }}</code>
             <span v-if="pathOf(item)" class="path" :title="pathOf(item)">{{ pathOf(item) }}</span>
             <!-- 实际请求内容：命令原文 / 网址 / 短参数（结果卡已经从调用行并进了 args，见 timeline 那段配对） -->
             <code v-if="argsLine(item)" class="args" :title="argsLine(item)">{{ argsLine(item) }}</code>
             <span v-if="item.type === 'result' && item.new_file" class="badge">新建</span>
             <span v-if="item.diff?.length" class="nums">
-              <span class="num-pos">+{{ countSign(item, '+') }}</span>
-              <span class="num-neg">-{{ countSign(item, '-') }}</span>
+              <span class="num-pos">+{{ countsOf(item).added }}</span>
+              <span class="num-neg">-{{ countsOf(item).removed }}</span>
             </span>
             <button
               v-if="item.undo_id"
@@ -87,7 +110,7 @@
               @click.stop="$emit('undo', item.ref || item)"
             >{{ item.undone ? '已撤销' : '撤销 ↺' }}</button>
             <button
-              v-if="isEdit(item) && item.diff?.length"
+              v-if="!flat && isEdit(item) && item.diff?.length"
               class="link-btn review"
               type="button"
               @click.stop="$emit('review', item.ref || item)"
@@ -104,7 +127,7 @@
               v-if="isFoldTail(i)"
               class="link-btn"
               type="button"
-              title="把这一组工具调用重新收起"
+              title="收起这组调用"
               @click.stop="toggleGroup(i)"
             >收起</button>
           </div>
@@ -117,19 +140,26 @@
           <!-- 压缩上下文：一条卡看完「为什么压、压掉多少、压完剩多少」，摘要原文折叠在里面可展开 -->
           <div v-else-if="item.type === 'compress'" class="step-note">
             {{ compressLine(item) }}
+            <div v-if="item.retry" class="cp-retry">{{ item.note || '正在重写摘要' }}</div>
+            <!-- 实时输出：压缩本身要跑几分钟，展开就能看到摘要正在被写出来 ——
+                 用来分辨「还在慢慢生成」还是「进程已经卡死」。写完（done）就自动收起来，
+                 最终结果看上面那行 + 下面的「摘要原文」。 -->
+            <details
+              v-if="item.streaming && item.out"
+              class="cp-detail"
+              :open="item.phase === 'start' || item.phase === 'running'"
+            >
+              <summary>
+                压缩输出（实时 {{ item.out.length }} 字<template v-if="Number(item.elapsed_ms) > 0">，已用 {{ Math.round(Number(item.elapsed_ms) / 1000) }}s</template>）
+              </summary>
+              <pre class="step-body cp-summary">{{ item.out }}</pre>
+            </details>
             <details v-if="item.summary" class="cp-detail">
               <summary>摘要原文（{{ item.chars || item.summary.length }} 字）</summary>
               <pre class="step-body cp-summary">{{ item.summary }}</pre>
             </details>
           </div>
-          <div v-else-if="diffOpen(i) && item.diff?.length" class="diff">
-            <div
-              v-for="(ln, li) in diffLines(item)"
-              :key="li"
-              class="diff-line"
-              :class="ln.kind"
-            ><span class="gutter">{{ ln.mark }}</span><span class="code" v-html="ln.html"></span></div>
-          </div>
+          <CodeDiff v-else-if="diffOpen(i) && item.diff?.length" :rows="item.diff" :path="pathOf(item)" :compact="!flat" />
           <div v-else-if="item.kind === 'step' && (preview(item) || item.image_token)" class="step-body-wrap">
             <!-- 截图类工具：图直接显示在这条回执里（模型看到的和用户看到的是同一张）。
                  双击走内置查看器（缩放/拖拽看细节）；这里不再挂 <a> —— 图的地址是内存里的
@@ -140,7 +170,7 @@
               :class="{ dead: deadShots[item.image_token] }"
               :role="deadShots[item.image_token] ? null : 'button'"
               :tabindex="deadShots[item.image_token] ? -1 : 0"
-              :title="deadShots[item.image_token] ? '' : '双击放大查看（滚轮缩放、拖动平移、Esc 关闭）'"
+              :title="deadShots[item.image_token] ? '' : '双击放大'"
               @dblclick="deadShots[item.image_token] || iv.openViewer({ url: `/api/ai/chat/image/${item.image_token}`, title: `${item.name || '截图'} · 双击缩放` })"
               @keydown.enter="deadShots[item.image_token] || iv.openViewer({ url: `/api/ai/chat/image/${item.image_token}`, title: item.name || '截图' })"
             >
@@ -175,7 +205,8 @@
             class="body md ef-bubble"
             :class="{ clamped: prefs.longCollapse && !textOpen[i] && isLongText(item.text) }"
             @click="onMdClick"
-            v-html="caret(renderMarkdownCached(item.text), caretAt('text', i))"
+            v-rich-markdown
+          v-html="caret(renderMarkdownCached(liveReady(i) ? liveSrc : item.text), caretAt('text', i))"
           ></div>
           <button
             v-if="prefs.longCollapse && isLongText(item.text)"
@@ -185,11 +216,9 @@
           >{{ textOpen[i] ? '收起' : `展开回复（${lineCount(item.text)} 行）` }}</button>
         </div>
         </template>
-        <div v-if="busy && i === timeline.length - 1" class="phase">
-          <i class="fas fa-circle-notch fa-spin"></i> {{ phaseLabel }}
-        </div>
       </template>
-      <div v-if="!timeline.length" class="body md ef-bubble" v-html="renderMarkdownCached(content)"></div>
+      <div v-if="!timeline.length" class="body md ef-bubble" v-rich-markdown v-html="renderMarkdownCached(content)"></div>
+      <ChatPhase v-if="busy && timeline.length" :phase="phase" />
     </template>
     <div v-else class="body user-body ef-bubble ef-bubble--self">
       <template v-for="(sg, i) in userSegments" :key="i">
@@ -206,7 +235,7 @@
           :class="{ dead: deadShots[sg.img] }"
           :role="deadShots[sg.img] ? null : 'button'"
           :tabindex="deadShots[sg.img] ? -1 : 0"
-          :title="deadShots[sg.img] ? '' : '双击放大查看（滚轮缩放、拖动平移、Esc 关闭）'"
+          :title="deadShots[sg.img] ? '' : '双击放大'"
           @dblclick="openShot(sg.img)"
           @keydown.enter="openShot(sg.img)"
         >
@@ -220,6 +249,7 @@
           />
           <span v-else class="shot-dead">图片已被清理</span>
         </div>
+        <span v-else-if="sg.doc" class="paste-chip" title="临时文档只在本轮可读"><DocFileIcon :size="18" /> 粘贴文本 {{ sg.doc }}.txt</span>
         <span v-else>{{ sg.text }}</span>
       </template>
     </div>
@@ -227,26 +257,35 @@
 </template>
 
 <script setup>
-import { computed, reactive, ref, watch, nextTick, onMounted } from 'vue';
+import { computed, reactive, ref, watch, onUnmounted } from 'vue';
 import { highlightCode, langFromPath } from '../../utils/format';
-import { diffView, normDiffLine } from '../../utils/diffview';
+import { diffStats } from '../../utils/diffview';
+import CodeDiff from './CodeDiff.vue';
+import ChatPhase from './ChatPhase.vue';
 import { txt } from '../../copy';
 import { renderMarkdownCached } from '../../utils/mdcache';
+
+onUnmounted(() => { if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; } });
 import { withCaret } from '../../utils/caret';
 import { renderMermaid } from '../../utils/mermaid';
 import { renderMath } from '../../utils/math';
+import { PASTE_MARKER } from '../../utils/paste-documents';
+import { readMentions } from '../../utils/mentions';
+import BusyIcon from '../../ui/BusyIcon.vue';
+import ThinkIcon from '../../ui/ThinkIcon.vue';
+import DocFileIcon from '../../ui/DocFileIcon.vue';
 import { toast } from '../../stores/toast';
 import { uiPrefs } from '../../stores/prefs';
 import { imageViewer as iv } from '../../stores/viewer';
 
 const prefs = uiPrefs.state;
 
-const phaseLabel = computed(() => {
-  const last = (props.steps || []).slice(-1)[0];
-  if (last && last.type === 'tool') {
-    return last.name === 'write_file' || last.name === 'edit_file' ? '~ Editing…' : '~ Working…';
+const phase = computed(() => {
+  const last = props.steps?.at(-1);
+  if (last?.type === 'tool') {
+    return last.name === 'write_file' || last.name === 'edit_file' ? 'editing' : 'working';
   }
-  return '~ Thinking…';
+  return 'thinking';
 });
 
 /** 光标只有一个来源：utils/caret 那一份，插到最后一个实义字符之后（详见该文件注释） */
@@ -263,11 +302,16 @@ const props = defineProps({
   remote: { type: Boolean, default: false },
   reasoning: { type: String, default: '' },
   steps: { type: Array, default: () => [] },
+  /** 服务端把这段的轨迹折叠了（老消息）：界面显示「加载轨迹」，由父组件补取 */
+  stepsFolded: { type: Boolean, default: false },
+  loadingSteps: { type: Boolean, default: false },
   timeline: { type: Array, default: null },
   usage: { type: Object, default: null },
   model_name: { type: String, default: '' },
   // 托管模式：同一条会话里监工与工作者各说各的，空 = 普通对话
   speaker: { type: String, default: '' },
+  /** /prompt-bypass 发出的消息：气泡旁标黄色感叹号，提醒不含系统提示词 */
+  promptBypass: { type: Boolean, default: false },
   index: { type: Number, default: -1 },
   msgId: { type: Number, default: null },
   canRetract: { type: Boolean, default: false },
@@ -277,7 +321,7 @@ const props = defineProps({
   flat: { type: Boolean, default: false },
 });
 
-defineEmits(['undo', 'retract', 'revert-from', 'open-subagent']);
+defineEmits(['undo', 'review', 'retract', 'revert-from', 'open-subagent', 'load-steps']);
 
 /* mermaid 出图的接线在 timeline 之后（见该 computed 下面）：签名要读它，写在它前面会在 setup 里踩 TDZ。 */
 
@@ -286,7 +330,6 @@ defineEmits(['undo', 'retract', 'revert-from', 'open-subagent']);
  * 与输入框那边同一套记号：@ 必须在行首或空白后，token 到下一个空白/中文标点为止。
  * 一律走文本分段（不 v-html），所以模型或用户写的 HTML 仍然不可能被注入。
  */
-const MENTION_RE = /(^|[\s(（【「])@([^\s)）】」，。、；：!?！？'"`]{1,300})/g;
 
 function joinPath(base, rel) {
   const b = String(base || '');
@@ -314,17 +357,13 @@ function joinPath(base, rel) {
 function mentionSegments(text) {
   const segs = [];
   let last = 0;
-  MENTION_RE.lastIndex = 0;
-  let m;
-  while ((m = MENTION_RE.exec(text))) {
-    const lead = m[1] || '';
-    const startIdx = m.index + lead.length;   // 指向 '@'
-    const token = m[2];
-    if (startIdx > last) segs.push({ text: text.slice(last, startIdx) });
-    const abs = joinPath(props.cwd, token);
-    // 会话还没有工作目录时（新建的自由会话），相对路径就是它本身 —— 标题里说清楚，别让人以为复制到的是绝对路径
-    segs.push({ at: true, name: `@${token}`, abs, hint: abs === token ? '（相对会话目录；当前会话还没选定目录）' : '' });
-    last = startIdx + token.length + 1;
+  for (const mention of readMentions(text)) {
+    if (mention.start > last) segs.push({ text: text.slice(last, mention.start) });
+    const token = mention.tool ? mention.value.slice(5) : mention.value;
+    const abs = mention.tool ? token : joinPath(props.cwd, token);
+    segs.push({ at: true, name: '@' + token, abs, tool: mention.tool,
+      hint: !mention.tool && abs === token ? '（相对会话目录）' : '' });
+    last = mention.end;
   }
   if (last < text.length) segs.push({ text: text.slice(last) });
   return segs.length ? segs : [{ text }];
@@ -335,17 +374,16 @@ function mentionSegments(text) {
  * 模型真收到图 —— 但显示侧以前没人认，所以你发出去的图在自己气泡里只剩一对方括号。
  * 这里按同一串正则把正文切开，图片段直接画成缩略图（地址和工具截图共用那颗内存 token）。
  */
-const IMG_RE = /\[\[img:([a-f0-9]+)\]\]/g;
 
 function splitImageMarkers(text) {
   const out = [];
   let last = 0;
   let m;
-  IMG_RE.lastIndex = 0;
-  while ((m = IMG_RE.exec(text))) {
+  PASTE_MARKER.lastIndex = 0;
+  while ((m = PASTE_MARKER.exec(text))) {
     const before = text.slice(last, m.index).replace(/\s+$/, '');
     if (before) out.push(...mentionSegments(before));
-    out.push({ img: m[1] });
+    out.push(m[1] ? { img: m[1] } : { doc: m[2] });
     last = m.index + m[0].length;
   }
   const tail = text.slice(last).replace(/^\s+/, '');
@@ -355,7 +393,7 @@ function splitImageMarkers(text) {
 
 const userSegments = computed(() => {
   const text = String(props.content || '');
-  return text.includes('[[img:') ? splitImageMarkers(text) : mentionSegments(text);
+  return text.includes('[[img:') || text.includes('[[paste:') ? splitImageMarkers(text) : mentionSegments(text);
 });
 
 function openShot(token) {
@@ -448,6 +486,43 @@ const timeline = computed(() => {
 });
 
 /**
+ * 流式正文的渲染节流。
+ *
+ * 流式时 content 每 30ms 变一次，每变一次都整段 marked + DOMPurify + hljs 重跑一遍 ——
+ * 一条长回复（几千字、带代码块）光这一项就能把主线程占满，表现就是「打字像在拖」。
+ * 这里只对**最后一段正在流式的正文**做 100ms 节流（约 10 次/秒）：
+ * 视觉上仍然连贯，CPU 掉一个数量级；已经定稿的段落走缓存，不受影响。
+ */
+const liveSrc = ref('');
+let liveLatest = '';
+let liveTimer = null;
+const liveIdx = computed(() => {
+  if (!props.busy) return -1;
+  const list = timeline.value;
+  const last = list.length - 1;
+  return last >= 0 && list[last] && list[last].kind === 'text' ? last : -1;
+});
+watch([
+  liveIdx,
+  () => liveIdx.value < 0 ? '' : String(timeline.value[liveIdx.value].text || ''),
+], ([index, text], [previousIndex]) => {
+  liveLatest = text;
+  // 节流同一段的增量，不把上一段的正文短暂显示到新段里。
+  if (index !== previousIndex || index < 0) {
+    clearTimeout(liveTimer);
+    liveTimer = null;
+    liveSrc.value = text;
+    return;
+  }
+  if (liveTimer) return;
+  liveTimer = setTimeout(() => {
+    liveTimer = null;
+    liveSrc.value = liveLatest;
+  }, 100);
+}, { immediate: true });
+function liveReady(i) { return i >= 0 && i === liveIdx.value; }
+
+/**
  * 生成中那枚圆点该落在哪 —— **只有一个位置**：正在输出的那一段。
  *
  * 三个分支（他第八十三轮重新拍的口径，替换掉之前「钉在最后一段正文上」那套）：
@@ -517,6 +592,10 @@ function reasonLive(i) {
  * 其余把短参数摊成 k=v；正文、diff、路径这类已经有自己的位置（编辑卡/路径位），不在这儿重复。
  */
 const ARGS_QUIET_KEYS = new Set(['path', 'new_path', 'content', 'text', 'diff', 'old_string', 'new_string', 'questions', 'options']);
+/** 一行摘要：命令原文 / 网址 / 短参数。
+ *  参数按业界习惯写成 `key: "value"`（逗号分隔），不是 `key=value key=value` ——
+ *  后者在只有一个参数时看着像「一行一个」，在 MCP 工具上尤其别扭。
+ */
 function argsLine(item) {
   const a = item && item.args;
   if (!a || typeof a !== 'object') return '';
@@ -525,25 +604,13 @@ function argsLine(item) {
   if (typeof a.query === 'string' && a.query) return a.query;
   const kv = Object.entries(a)
     .filter(([k, v]) => !ARGS_QUIET_KEYS.has(k) && (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean'))
-    .map(([k, v]) => `${k}=${v}`);
-  return kv.join('  ');
+    .map(([k, v]) => `${k}: ${typeof v === 'string' ? JSON.stringify(v) : v}`);
+  return kv.join(', ');
 }
 
-/* mermaid 出图：markdown 那边只留了带源码的容器，图要等 DOM 挂上再补。
-   签名用「正文 + 各段时间线文本的长度」，流式增长时自然触发；同一容器由 utils/mermaid 内部去过重，
-   重复调用不会重画。库本身按需 import，消息里没图就一个字节都不加载。
-   必须放在 timeline 后面：watch 的 getter 在 setup 里就会跑一次，早于 computed 声明会踩 TDZ ——
-   那不是我改出来的理论问题，是 client/__tests__/formula-render.test.js 抓到的真 bug
-   （症状是每条消息都渲染成空白）。 */
-const rootEl = ref(null);
-const mermaidSig = computed(() => {
-  const parts = [String(props.content || '').length];
-  for (const it of (timeline.value || [])) if (it && typeof it.text === 'string') parts.push(it.text.length);
-  return parts.join('-');
-});
-function drawMermaid() { nextTick(() => { if (rootEl.value) { renderMath(rootEl.value); renderMermaid(rootEl.value); } }); }
-onMounted(drawMermaid);
-watch(mermaidSig, drawMermaid);
+// v-html may change after a throttled stream tick. Run only on the actual Markdown node.
+const drawRichMarkdown = (el) => { renderMath(el); renderMermaid(el); };
+const vRichMarkdown = { mounted: drawRichMarkdown, updated: drawRichMarkdown };
 
 /* 长回合向上折叠（#231 三条里的第二条）：一轮里段落一多，就把**上面**那些折起来，只留最近 ROUND_KEEP 段。
    流式时 foldFrom 跟着数组长度往前推，所以「最新那一段永远在眼前」，不必手动下翻；
@@ -638,6 +705,15 @@ function toggleGroup(i) {
   else foldOpen[g.start] = true;
 }
 
+/* MCP 工具名在界面上显示成 `server · tool`，而不是内部注册名 `mcp__server__tool`。
+ * 那个双下划线前缀是给上游 function calling 用的（只收 [A-Za-z0-9_-]），
+ * 人看的时候没必要带着；设置页仍然显示真实注册名，方便排查。 */
+function prettyToolName(name) {
+  const n = String(name || '');
+  const m = /^mcp__(.+?)__(.+)$/.exec(n);
+  return m ? `${m[1]} · ${m[2]}` : n;
+}
+
 function isEdit(s) {
   const n = s.name || '';
   return n === 'write_file' || n === 'edit_file' || !!s.diff;
@@ -668,10 +744,17 @@ function isLongText(t) {
   return s.length > 1400;
 }
 
-/* diff 行的形状归一与整段高亮搬到 utils/diffview —— 侧栏「审阅」弹窗要用同一份规则，
-   两边各写一套时改一处漏一处（同一份改动在卡里是绿的、到弹窗里就没色了）。 */
-function countSign(s, sign) {
-  return (s.diff || []).filter((l) => normDiffLine(l).mark === sign).length;
+// 同一条差异的增删统计只遍历一次。轨迹更新时会替换整个 diff 数组。
+const diffCountCache = new WeakMap();
+const emptyDiffStats = { added: 0, removed: 0 };
+function countsOf({ diff }) {
+  if (!Array.isArray(diff)) return emptyDiffStats;
+  let counts = diffCountCache.get(diff);
+  if (!counts) {
+    counts = diffStats(diff);
+    diffCountCache.set(diff, counts);
+  }
+  return counts;
 }
 function toggleDiff(i) {
   openDiff[i] = !diffOpen(i);
@@ -700,9 +783,9 @@ function guessLang(s) {
   return langFromPath(s?.path || s?.args?.path || s?.args?.new_path || '');
 }
 
-/** diff 一列的高亮与形状归一在 utils/diffview（侧栏「审阅」弹窗用的是同一份） */
-function diffLines(s) {
-  return diffView(s.diff, guessLang(s));
+/** 哪些步骤用「转圈点阵」而不是静态图标（压缩进行中） */
+function iconBusy(s) {
+  return s && s.type === 'compress' && s.phase === 'start';
 }
 
 function iconOf(s) {
@@ -710,7 +793,7 @@ function iconOf(s) {
   if (s.type === 'compress') {
     if (s.phase === 'failed') return 'fas fa-triangle-exclamation';
     if (s.phase === 'cancelled') return 'fas fa-ban';
-    if (s.phase === 'start') return 'fas fa-circle-notch fa-spin';
+    if (s.phase === 'start') return 'fas fa-compress';   // 进行中实际用 BusyIcon，这里只是兜底
     return 'fas fa-compress';
   }
   if (s.type === 'result') return s.error ? 'fas fa-circle-xmark' : 'fas fa-circle-check';
@@ -774,6 +857,10 @@ function preview(s) {
 
 <style scoped>
 .msg {
+  /* 布局隔离：一条消息内部的重排/重绘不外溢（流式时每条都在长，这一步省下大量整页 reflow）。
+     刻意只隔离 layout/style，不用 contain-size / content-visibility —— 那会把屏外高度估错，
+     滚动条与「回到底部」都会跟着抖。 */
+  contain: layout style;
   margin-bottom: 28px;
   padding-bottom: 8px;
   border-bottom: 1px dashed var(--border-soft);
@@ -818,6 +905,8 @@ function preview(s) {
   margin-bottom: 6px;
 }
 .who { color: var(--text-2); font-weight: 600; }
+.bypass-mark { display: inline-flex; align-items: center; gap: 4px; color: var(--warn); font-size: 11px; }
+.bypass-mark i { font-size: 12px; }
 .dim { opacity: 0.85; }
 .link-btn {
   margin-left: 4px;
@@ -855,18 +944,14 @@ function preview(s) {
 .at-chip:hover { background: var(--bg-hover); border-color: var(--border-strong, var(--border)); }
 .at-chip:hover i { color: var(--text-2); }
 .body { word-break: break-word; }
+.role-assistant .body.md { font-family: var(--kh-font-reply, var(--font)); }
+.msg .reason pre { font-family: var(--kh-font-reason, var(--mono)); }
+.msg .step-body, .msg .step-body code { font-family: var(--kh-font-tool, var(--mono)); }
+.paste-chip { display: inline-flex; align-items: center; gap: 8px; padding: 7px 10px; margin: 4px 6px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-elev); color: var(--text); }
 /* 生成中的那枚小圆点**只有一个来源**：withCaret() 往「本轮最后一个条目」的正文里插的 .caret-dot。
    这里原来还有一条纯 CSS 的 `.msg.busy .body.md::after` —— 它给 busy 消息里**每一条**正文都补一个
    闪烁点（第二条规则才带 :last-of-type，第一条不带），于是「说完一段话去调工具」时，
    上面那段正文尾巴还挂着一个点、末尾又点一个，看着就是两根光标一起闪（他报的那条）。 */
-.phase {
-  margin-top: 4px;
-  font-size: 11px;
-  color: var(--text-3);
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
 /* 光标的样式和闪烁曲线在 styles/tokens.css（全局）。别挪回这里：
    .caret-dot 是 v-html 注进正文的节点，作用域样式给它编出的选择器带 [data-v-xxx]，永远匹配不上，
    结果是「HTML 里有点、屏幕上没有」—— 第七十七轮「圆形光标没了」的第二层原因。 */
@@ -890,6 +975,17 @@ function preview(s) {
   font-size: 11px;
   white-space: pre-wrap;
 }
+.reason-md {
+  margin: 0;
+  padding: 0 10px 10px;
+  color: var(--text-2);
+  font-family: var(--kh-font-reason, var(--mono));
+  font-size: 11px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.reason-md > :last-child { margin-bottom: 0; }
+.reason-md pre { margin: 0 0 0.6em; padding: 8px; font-size: 11px; }
 .step {
   margin: 8px 0;
   border: 1px solid var(--border-soft);
@@ -1030,6 +1126,7 @@ function preview(s) {
 .step-note.clickable:hover { color: var(--text-2); text-decoration: underline; text-underline-offset: 3px; }
 /* 压缩上下文卡里的摘要原文：默认折起，点开才占地方 */
 .cp-detail { margin-top: 4px; }
+.cp-retry { margin-top: 4px; color: var(--warn, #d09a2e); }
 .cp-detail > summary { cursor: pointer; color: var(--text-3); }
 .cp-detail > summary:hover { color: var(--text); }
 .cp-summary {
@@ -1059,44 +1156,4 @@ function preview(s) {
   max-height: 180px;
   overflow: auto;
 }
-.diff {
-  font-family: var(--mono);
-  font-size: 11px;
-  line-height: 1.45;
-  max-height: 320px;
-  overflow: auto;
-  padding: 4px 0 8px;
-}
-.diff-line {
-  padding: 0 10px;
-  white-space: pre-wrap;
-  word-break: break-all;
-  color: var(--text-2);
-}
-.diff-line .gutter {
-  display: inline-block;
-  width: 16px;
-  color: var(--text-3);
-  user-select: none;
-  font-weight: 700;
-}
-.diff-line.add {
-  background: var(--diff-add-bg);
-  color: var(--diff-add-fg);
-}
-.diff-line.add .gutter { color: var(--diff-add); }
-.diff-line.del {
-  background: var(--diff-del-bg);
-  color: var(--diff-del-fg);
-}
-.diff-line.del .gutter { color: var(--diff-del); }
-.diff-line.meta {
-  color: var(--text-3);
-  background: var(--bg-elev);
-}
-.diff-line .code { color: inherit; }
-.diff-line.add .code [class^='hljs-'],
-.diff-line.add .code [class*=' hljs-'] { color: var(--diff-add-fg); }
-.diff-line.del .code [class^='hljs-'],
-.diff-line.del .code [class*=' hljs-'] { color: var(--diff-del-fg); }
 </style>

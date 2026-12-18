@@ -257,8 +257,8 @@
 :root[data-theme='endfield'] .efd-panel .efd-actions { top: calc(var(--k) * 511); }
 /* 动作行里的胶囊继承母本的缩放旋钮（母本：`.dialog .ef-pill{--u:var(--k)}`；
    `.ef-pill--sm` 也要一起放宽，否则 masters 里那条 `--u:calc(--ef-port-u*.82)` 会用 app 档把它缩小一档） */
-:root[data-theme='endfield'] .efd-actions .ef-pill,
-:root[data-theme='endfield'] .efd-actions .ef-pill--sm { --u: var(--k); }
+:root[data-theme='endfield'] .efd-actions .ef-pill { --u: var(--k); }
+:root[data-theme='endfield'] .efd-actions .ef-pill--sm { --u: min(calc(var(--k) * .82), .68px); }
 /* 表单框的按钮走母本 .form-actions 的流式排布，不走绝对定位 */
 :root[data-theme='endfield'] .efd-form .efd-actions { position: static; left: auto; transform: none; }
 

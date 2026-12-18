@@ -136,7 +136,7 @@
   --radius-xs: 3px;
   --radius-pill: 999px;
 
-  --font: 'Noto Sans SC', 'Microsoft YaHei', 'PingFang SC', system-ui, sans-serif;
+  --font: var(--kh-font-ui, 'Noto Sans SC', 'Microsoft YaHei', 'PingFang SC', system-ui, sans-serif);
   --mono: Consolas, 'Microsoft YaHei', ui-monospace, monospace;
 
   /* 影：母本 .dropdown-panel 与 .pill-btn 那两颗，加弹窗那颗 0 0 60px */
@@ -268,6 +268,15 @@
   border-color: rgba(179, 33, 26, 0.5);
   color: #a01c16;
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.05);
+}
+/* 行内密集操作里的「删除」：一屏几十个行时，红边是最抢眼的东西，
+   而它恰恰是最不该被误触的那颗。默认按普通钮（中性边 + 灰字），
+   指针扫过或键盘聚焦时才翻红 —— 危险语义还在，只是不再常驻。
+   单独成片的删除按钮（弹窗里、详情页）不受影响，仍是红边。 */
+:root[data-theme='endfield'] .page .card .row .btn.danger:not(:hover):not(:focus-visible),
+:root[data-theme='endfield'] .page .card .row-actions .btn.danger:not(:hover):not(:focus-visible) {
+  border-color: rgba(33, 33, 33, 0.26);
+  color: #3a3a3a;
 }
 :root[data-theme='endfield'] .k-btn.ok { background: transparent; border-color: rgba(10, 122, 67, 0.5); color: #0a7a43; box-shadow: none; }
 :root[data-theme='endfield'] .k-btn:hover,

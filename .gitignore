@@ -29,3 +29,12 @@ build/
 # 安装包与解包目录（第三十五轮起产物迁到 release-new/，旧 release/ 一并留着防手滑）
 release/
 release-new/
+
+# ---- 本机调试产物（接口自测脚本与截图，一律不进仓库；文件本身不动） ----
+_cfg.py
+_t[0-9]*.py
+evd.txt
+evf.txt
+/final.png
+[mnpqor][0-9].png
+t[0-9].png

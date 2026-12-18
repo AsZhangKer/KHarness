@@ -1,0 +1,31 @@
+/* Only an acknowledged native acrylic window gets a transparent page. Keep the
+   fill in one fixed layer: nested opaque paint hides DWM, while opacity on the
+   whole page would make text and controls transparent as well. */
+:root[data-native-material='acrylic'] {
+  --material-tint: var(--codex-canvas, var(--page-bg));
+  --material-rail: var(--codex-rail, var(--bg-elev));
+  --material-tint-opacity: 55%;
+}
+:root[data-native-material='acrylic'],
+:root[data-native-material='acrylic'] body { background: transparent; }
+:root[data-native-material='acrylic'] .theme-backdrop { display: none; }
+:root[data-native-material='acrylic'] body::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--material-tint) var(--material-tint-opacity), transparent);
+}
+/* Match Codex and Endfield specificity without stripping backgrounds inside
+   controls, terminal output, messages, or the embedded website itself. */
+:root[data-native-material='acrylic'][data-ui-style] :is(.kh-winbar, .app-shell, .chat-page, .chat-page .main, .chat-page .stream, .shell-main, .shell-nav, .rail, .rail-inner, .dock:not(.composer), .dock-inner, .composer, .titlebar, .browser-col.win-mode) {
+  background-color: transparent;
+  background-image: none;
+}
+:root[data-native-material='acrylic'][data-ui-style] :is(.chat-page .rail-inner, .chat-page .dock-inner, .app-shell .shell-nav, body .kh-winbar) {
+  background-color: color-mix(in srgb, var(--material-rail) 18%, transparent);
+}
+:root[data-native-material='acrylic'][data-theme='endfield'] :is(.chat-page .main, .chat-page .stream, .rail-inner, .dock-inner) {
+  background-image: none;
+}
+/* Unsupported native materials (including in web mode) leave the theme intact. */

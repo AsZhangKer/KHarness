@@ -236,10 +236,10 @@ async function execGuarded(rawName, args, cwd) {
 
 /* ---------------- 流式调用一次模型 ---------------- */
 
-async function streamOnce({ modelRow, messages, tools, signal, onDelta, onToolName }) {
+async function streamOnce({ modelRow, messages, tools, signal, onDelta, onToolName, sessionId }) {
   const req = protocols.buildChatRequest(modelRow, {
     model: modelRow.model_id, messages, tools: tools.length ? tools : undefined, stream: true,
-  });
+  }, { sessionId });
   const resp = await fetch(req.url, {
     method: req.method, headers: req.headers, body: JSON.stringify(req.body),
     dispatcher: makeDispatcher(modelRow), signal,
@@ -360,6 +360,9 @@ async function runTurn({ threadId, content, model, cwd, onEvent = () => {}, sign
     if (signal?.aborted) break;
     const r = await streamOnce({
       modelRow, messages, tools, signal,
+      // 侧栏每条线程就是一个独立会话：会话头按线程 id 派生，同一线程的多轮请求保持一致
+      // （opencode 用它做路由亲和与缓存；不同线程用不同 ID，互不干扰）。
+      sessionId: thread.id ? `kh-sidebar-${thread.id}` : '',
       onDelta: (d) => emit({ t: 'delta', text: d }),
     }).catch((e) => {
       const msg = signal?.aborted || String(e?.name || '') === 'AbortError' ? '已取消' : String(e?.message || e).substring(0, 300);
@@ -434,6 +437,6 @@ module.exports = {
   setHost, ensureTables,
   listThreads, threadWithMessages, createThread, renameThread, deleteThread,
   runTurn, TOOL_ALLOW, LIMITS,
-  // 托管模式（orchestrator.js）复用这两个纯函数，免得第三份流式解析实现漂在一旁
+  // 侧栏复用这两个纯函数，免得第三份流式解析实现漂在一旁
   streamOnce, mergeUsage,
 };

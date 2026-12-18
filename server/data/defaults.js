@@ -1,4 +1,6 @@
 // KHarness 默认种子设置（database.js 初始化用）
+//
+// 这里只决定「新库 / 恢复出厂 / 库里还没这一项」时的初值；用户已经保存过的值一律不覆盖。
 
 const DEFAULT_SETTINGS = {
   site_name: 'KHARNESS',
@@ -10,26 +12,49 @@ const DEFAULT_SETTINGS = {
   maintenance_message: '',
   agent_shell: '',
   include_usage: '1',
-  rl_retry_max: '16',
-  default_context_limit: '0',
+  // 命令超时：run_command 单次默认 360 秒（0 = 不限）。判定点 routes/ai.js 的 getCmdTimeoutMs()
+  cmd_timeout_seconds: '360',
+  // 上游重试：429 限流、网关不可用/断流、请求超时三类各自独立计数
+  rl_retry_max: '8',
+  gw_retry_max: '8',
+  upstream_timeout_retry_max: '8',
+  // 上游响应超时（秒）：等待响应头与两段数据之间的静默上限
+  upstream_timeout_sec: '600',
+  // 同工具同参数重复调用自动打断：默认关（用户可去 设置 → 常规 打开）
+  repeat_break_threshold: '3',
+  repeat_break_enabled: '0',
+  // 新会话默认上下文窗口（0 = 不限）
+  default_context_limit: '1000000',
+  // 自动压缩阈值（占窗口的百分比）
+  compress_threshold: '75',
   // 提示音（Web Audio 合成，四类事件共用一个总闸与音量）
   sound_enabled: '1',
-  sound_volume: '0.6',
+  sound_volume: '1',
   // 压缩历史时保留最近多少条原文，其余总结成摘要；0 = 一条都不留，全压进摘要
   compress_keep_messages: '2',
-  // 上下文自动压缩阈值（占窗口的百分比）。以前只在代码里写死 80%，库里没这一行，
-  // 设置页就只能显示空白 +「未设置」—— 现在种子化，界面显示的就是生效的那个数。
-  // 老库启动时由 insertDefaultData() 的 INSERT OR IGNORE 补上，不会盖掉已有值。
-  compress_threshold: '80',
   // 同一条会话同时在跑的子智能体上限；0 = 不限。判定点 server/utils/subagent.js 的 maxParallelPerChat。
-  // 第七十六轮从写死的 4 挪到这里，老库靠 INSERT OR IGNORE 补这一行，不会盖掉用户已存的值。
-  subagent_max_parallel: '5',
+  subagent_max_parallel: '0',
   // 审批横幅挂着等多久没人处理就按「拒绝」收掉（秒）
   approval_timeout_seconds: '180',
+  // 全局审批模式缺省值
+  approval_mode: 'default',
+  // 文字级卡带检测（自动终止死循环）：默认开，阈值 180 字
+  stall_guard_enabled: '1',
+  stall_min_chars: '180',
+  // 工具能力地图：把本轮可用工具压成一览写进系统提示，默认开
+  tool_capability_map: '1',
+  // 本轮工具结果自动落盘裁剪：默认关
+  round_tool_fold: '0',
   // 纯前端显示偏好，放服务端是为了换机器/重开窗口后还是老样子
   reasoning_default_open: '0',
-  long_reply_collapse: '1',
-  tool_call_collapse: '0',
+  long_reply_collapse: '0',
+  tool_call_collapse: '1',
+  // 思考内容是否按 Markdown / LaTeX 渲染（默认开）
+  reason_markdown: '1',
+  // 长文本粘贴转为文档（默认开）
+  paste_as_document: '1',
+  // 截图送给模型前的最长边上限（px）；0 = 不限制
+  img_max_side: '0',
   // 全局代理总闸：开（'1'）时所有提供商即使勾了「代理」也直连
   proxy_disabled: '0',
   // 内置浏览器用哪种 UA：desktop / mobile（界面开关与 browser_useragent 工具共用这一条）
@@ -38,7 +63,20 @@ const DEFAULT_SETTINGS = {
      这一条不只是前端看的：**服务端要拿它在返回 index.html 时直接注入首帧配置**（见 server/index.js），
      因为动画必须在第一个字节就决定播不播 —— 等 uiPrefs.load() 拉回来再决定就已经晚了
      （第三方主题 endfield 就是栽在这上面：异步设置段没到时读到默认值，动画再也不出现）。 */
-  boot_plate: '1'
+  boot_plate: '1',
+  // 基于 KHarness 的 API 中转：总开关（默认关）、全局监听端口（0=随机空闲端口）与全局 API Key
+  relay_enabled: '0',
+  relay_port: '0',
+  relay_api_key: '',
+  // 高级材质：默认关闭；开启后透明度默认 5%
+  material_enabled: '0',
+  material_mode: 'acrylic',
+  material_transparency: '5',
+  material_blur: '18',
+  // Computer Use：总开关默认关；开启后「全部开放」默认开、急停快捷键默认 F8
+  computer_use_enabled: '0',
+  computer_open_all: '1',
+  computer_hotkey: 'f8'
 };
 
 module.exports = { DEFAULT_SETTINGS };

@@ -17,8 +17,12 @@
       :active-chat-id="store.state.chatId"
       :busy-ids="busyChatIds"
       :rail-w="railW"
+      @create="createChoiceOpen = true"
       @new-project="onNewProject"
       @new-chat="onNewChat"
+      @open-mcp="$router.push({ path: '/settings', query: { tab: 'mcp' } })"
+      @open-skills="$router.push({ path: '/settings', query: { tab: 'skills' } })"
+      @open-scheduled="$router.push('/scheduled')"
       @select-chat="openChat"
       @toggle-project="onToggleProject"
       @toggle-host="remote.toggle"
@@ -31,7 +35,7 @@
       @reorder="onReorder"
       @menu="onMenu"
     />
-    <div class="resizer" title="拖动调宽" @mousedown.prevent="startDrag('rail')"></div>
+    <div class="resizer" title="拖动调宽（双击恢复默认）" @mousedown.prevent="startDrag('rail', $event)" @dblclick.prevent="resetWidth('rail')"></div>
 
     <section class="main">
       <!-- 顶栏 = 母本 ai/MESSAGE_BOX/聊天框顶栏与消息框.html 的 .ef-chat-head：
@@ -55,8 +59,8 @@
           <div v-if="titleMenu" class="title-menu" @click.stop>
             <button type="button" @click="menuPinCurrent"><i class="fas fa-thumbtack"></i> 置顶对话</button>
             <button type="button" @click="menuRenameCurrent"><i class="fas fa-pen"></i> 重命名对话</button>
-            <button type="button" @click="menuExportChat('md')"><i class="fas fa-file-export"></i> 导出 Markdown</button>
-            <button type="button" @click="ctxDialog = true"><i class="fas fa-arrows-rotate"></i> 上下文导入 / 导出…</button>
+            <button type="button" @click="openContext('share')"><i class="fas fa-file-export"></i> 导出脱敏 Markdown…</button>
+            <button type="button" @click="openContext('full')"><i class="fas fa-arrows-rotate"></i> 上下文导入 / 导出…</button>
             <button type="button" class="danger" @click="menuDeleteCurrent"><i class="fas fa-trash"></i> 删除对话</button>
           </div>
           <span v-if="store.state.cwd" class="cwd muted" :title="store.state.cwd"> · {{ store.state.cwd }}</span>
@@ -118,7 +122,7 @@
                 class="toggle-btn"
                 :class="{ on: sbState.open }"
                 type="button"
-                title="侧栏提问：只读的旁路助手，主 Agent 干活时也能问（打开会暂时替掉右侧面板）"
+                title="侧栏提问（只读旁路助手）"
                 @click="sb.toggle()"
               >
                 <i class="fas fa-comment-dots"></i><span>提问</span>
@@ -136,7 +140,7 @@
             class="toggle-btn"
             :class="{ on: lanbridgeOn }"
             type="button"
-            :title="lanbridgeOn ? (lanbridgeConnected ? '手机审批桥已连接，手机可批准/回答/继续' : '手机审批桥已开启，等待手机连接…') : '手机审批桥（局域网内用手机批准 AI 操作、回答提问）'"
+            :title="lanbridgeOn ? (lanbridgeConnected ? '手机审批桥已连接' : '等待手机连接…') : '手机审批桥（局域网内用手机批准操作）'"
             @click="toggleLanbridge"
           >
             <i class="fas" :class="lanbridgeOn ? (lanbridgeConnected ? 'fa-mobile-screen-button' : 'fa-mobile-screen') : 'fa-mobile-screen'"></i><span>手机</span>
@@ -147,7 +151,7 @@
             <button
               class="ta-expand"
               type="button"
-              :title="barOpen ? '这些开关平时是收起来的，鼠标离开顶栏就收起' : '悬停展开：Plan / 只读 / 提问 / 沉浸'"
+              :title="barOpen ? '悬停展开，离开即收起' : '悬停展开：Plan / 只读 / 提问 / 沉浸'"
               @click="barOpen = !barOpen"
             >
               <i class="fas fa-chevron-right"></i>
@@ -158,10 +162,13 @@
 
       <div class="stream-wrap">
         <JumpRail :messages="store.state.messages" @goto="gotoMsg" />
-        <div ref="streamEl" class="stream" @scroll.passive="onStreamScroll">
-        <div v-if="!store.state.messages.length" class="empty">
+        <div ref="streamEl" class="stream" :class="{ 'follow-bottom': pinnedToBottom }" @scroll.passive="onStreamScroll" @wheel.passive="onStreamWheel" @load.capture="onStreamImageSettled" @error.capture="onStreamImageSettled">
+        <div v-if="store.state.loading && !store.state.messages.length" class="empty">
+          <div class="loading-row"><BusyIcon :size="13" /> 正在载入会话…</div>
+        </div>
+        <div v-else-if="!store.state.messages.length" class="empty">
           <h2>开始对话</h2>
-          <p class="muted">还没有会话哦QwQ，请在左侧栏选择项目/会话或输入要求开始新的会话！</p>
+          <p class="muted">从左侧选择项目或会话，或直接输入内容。</p>
         </div>
         <button
           v-if="hiddenCount > 0"
@@ -171,6 +178,18 @@
           @click="openHistory"
         >
           <i class="fas fa-clock-rotate-left"></i> 展开更早 {{ Math.min(HISTORY_STEP, hiddenCount) }} 条
+        </button>
+        <button
+          v-else-if="store.state.hasMoreEarlier"
+          class="k-btn sm ghost"
+          type="button"
+          style="margin: 0 auto 12px; display: flex"
+          :disabled="store.state.loading || store.state.loadingEarlier"
+          @click="loadOlder"
+        >
+          <BusyIcon v-if="store.state.loadingEarlier" :size="12" />
+          <i v-else class="fas fa-clock-rotate-left"></i>
+          {{ store.state.loadingEarlier ? '正在加载…' : '加载更早的消息' }}
         </button>
         <button
           v-if="revealed > 0"
@@ -196,8 +215,11 @@
             :usage="m.usage"
             :model_name="m.model_name"
             :speaker="m.speaker"
+            :prompt-bypass="!!m.prompt_bypass"
             :index="i"
             :msg-id="m.id"
+            :steps-folded="!!m.steps_folded"
+            :loading-steps="loadingStepsIds.has(m.id)"
             :busy="store.state.busy && i === visibleMessages.length - 1"
             :can-retract="m.role === 'user' && !!m.id && store.state.chatId"
             :class="{ 'trace-flash': m.id && m.id === flashMsgId }"
@@ -205,6 +227,7 @@
             @retract="onRetract"
             @revert-from="onRevertFrom"
             @open-subagent="openAgentSteps"
+            @load-steps="onLoadSteps(m)"
             @review="(s) => { reviewStep = s; }"
           />
         </TransitionGroup>
@@ -242,7 +265,7 @@
           v-if="store.state.runningCmd"
           class="k-btn sm warn"
           type="button"
-          title="只终止这条命令，会话继续"
+          title="终止命令，会话继续"
           @click="onToolTimeout"
         >
           <i class="fas fa-hourglass-end"></i> 判定超时 {{ cmdElapsed }}
@@ -255,7 +278,7 @@
       <div v-if="lastError" class="err-bar">
         <i class="fas fa-circle-exclamation"></i>
         <span class="err-text">{{ lastError }}</span>
-        <button class="k-btn sm" type="button" title="复制完整报错（时间 / 页面 / 概括 / 详情 / 最近日志）" @click="copyLastError">复制详情</button>
+        <button class="k-btn sm" type="button" title="复制完整报错" @click="copyLastError">复制详情</button>
         <button class="k-btn sm" type="button" :title="lastFailedMsg?.retryExhausted ? '自动重试已用尽：撤回本轮并按原文重发' : '撤回本轮并按原文重发'" @click="onRetryLast">
           {{ lastFailedMsg?.retryExhausted ? '重试' : '撤回重发' }}
         </button>
@@ -270,6 +293,7 @@
         :model-name="store.modelName.value"
         :models="composerModels"
         :current-model-id="store.currentModel.value?.id"
+        @open-models="store.state.modelPicker = true"
         :thinking-level="store.state.thinkingLevel"
         :thinking-levels="thinkingLevels"
         :git-branch="gitBranch"
@@ -282,9 +306,11 @@
         :approval-mode="store.state.approvalMode"
         :approval-explicit="store.state.approvalExplicit"
         :skills="skillList"
+        :plan-mode="store.state.planMode"
         :approvals="store.currentApprovals.value"
         :question="store.currentQuestion.value"
         :queue-length="store.queued.value.length"
+        :queue-items="store.queued.value"
         :context-used="store.state.contextUsed"
         :context-next="store.state.contextNext"
         :context-live="store.state.contextLive"
@@ -304,16 +330,21 @@
         :attachments="attachments"
         @upload="onUpload"
         @files="uploadFiles"
+        @paste-document="attachPasteDocument"
         @remove-attach="removeAttach"
         @model-settings="modelSettingsOpen = true"
         @git-action="onGitAction"
         @clear-queue="onClearQueue"
+        @queue-remove="store.removeQueued"
+        @queue-move="({ id, direction }) => store.moveQueued(id, direction)"
+        @queue-update="({ id, text }) => store.updateQueued(id, text)"
+        @queue-interject="(item) => store.interjectQueued(item.id)"
       />
       <!-- 终端：自己 Teleport 到 body，收起时只剩页面底部一颗小胶囊，不占这里的布局 -->
       <TerminalDock />
     </section>
 
-    <div class="resizer" title="拖动调宽" @mousedown.prevent="startDrag('dock')"></div>
+    <div class="resizer" title="拖动调宽（双击恢复默认）" @mousedown.prevent="startDrag('dock', $event)" @dblclick.prevent="resetWidth('dock')"></div>
     <!-- 侧栏提问打开时暂时替掉右侧面板：两者都是「主对话旁边的东西」，并排放太挤 -->
     <SidebarAI v-if="sbState.open" :models="sidebarModels" />
     <ChatDock
@@ -326,7 +357,6 @@
       :plan-mode="store.state.planMode"
       :agent-mode="store.state.agentMode"
       :readonly-mode="store.state.readonlyMode"
-      :auto-mode="store.state.autoMode"
       :approval-mode="store.state.approvalMode"
       :model-name="store.modelName.value"
       :loaded-skills="store.state.loadedSkills"
@@ -390,7 +420,7 @@
         <KInput v-model.number="modelForm.presence_penalty" label="存在惩罚" type="number" block />
         <label class="field">
           <span>思考强度</span>
-          <input v-model="modelForm.thinkingLevel" class="nu-input" list="think-levels" placeholder="medium" />
+          <input v-model="modelForm.thinkingLevel" class="nu-input" list="think-levels" placeholder="auto" />
           <datalist id="think-levels">
             <option value="auto"></option>
             <option value="off"></option>
@@ -459,14 +489,19 @@
     <!-- 技能选择 -->
     <KModal :open="store.state.skillsPicker" title="加载技能到本会话" board="panel" tall code="SKILL.BOX" ghost="SKILL" width="560px" ef-width="1200" @close="store.state.skillsPicker = false">
       <div class="skill-list">
-        <label v-for="s in skillList" :key="s.name" class="skill-item" :class="{ on: skillsChecked.includes(s.name) }">
+        <input v-model="skillQ" class="k-input skill-q" type="search" placeholder="搜索技能" />
+        <label v-for="s in filteredSkillList" :key="s.name" class="skill-item" :class="{ on: skillsChecked.includes(s.name) }">
           <input class="k-check" v-model="skillsChecked" type="checkbox" :value="s.name" />
-          <div>
-            <div class="skill-name">{{ s.name }}</div>
+          <div class="grow">
+            <div class="skill-name">
+              {{ s.name }}
+              <span class="src-badge" :class="srcClass(s)">{{ s.source || '内置' }}</span>
+              <span v-if="s.has_dir" class="src-badge dir">目录</span>
+            </div>
             <div class="skill-desc">{{ s.description || s.title || '' }}</div>
           </div>
         </label>
-        <p v-if="!skillList.length" class="muted">暂无可用技能，可在设置导入。</p>
+        <p v-if="!filteredSkillList.length" class="muted">{{ skillList.length ? '没有匹配的技能' : '暂无可用技能，可在设置导入。' }}</p>
       </div>
       <template #footer>
         <KButton variant="ghost" @click="skillsChecked = skillList.map((s) => s.name)">全选</KButton>
@@ -475,10 +510,31 @@
       </template>
     </KModal>
 
+    <!-- 新建：一个入口先选要建项目还是会话 -->
+    <KModal :open="createChoiceOpen" title="新建" width="420px" @close="createChoiceOpen = false">
+      <div class="create-choice">
+        <button type="button" class="create-option" @click="chooseCreate('project')">
+          <i class="fas fa-folder-plus" aria-hidden="true"></i>
+          <span><strong>新建项目</strong><small>绑定一个本地或远端目录</small></span>
+        </button>
+        <button type="button" class="create-option" @click="chooseCreate('chat')">
+          <i class="fas fa-comment-dots" aria-hidden="true"></i>
+          <span><strong>新建会话</strong><small>开始一段新的对话</small></span>
+        </button>
+        <button type="button" class="create-option" @click="chooseCreate('remote')">
+          <i class="fas fa-server" aria-hidden="true"></i>
+          <span><strong>远程连接</strong><small>添加 SSH 主机，用于远端项目和会话</small></span>
+        </button>
+      </div>
+      <template #footer>
+        <KButton variant="ghost" size="sm" @click="createChoiceOpen = false">取消</KButton>
+      </template>
+    </KModal>
+
     <!-- 新建项目（remote_id 非空时是「新建远端项目」，路径填远端绝对路径） -->
     <KModal :open="projModal" :title="projTitle" width="480px" tall @close="projModal = false">
       <div class="form">
-        <KInput v-model="projForm.name" label="项目名称" block placeholder="例如：kharness-main" />
+        <KInput v-model="projForm.name" label="项目名称" block placeholder="输入项目名称" />
         <div class="path-row">
           <KInput
             v-model="projForm.root_path"
@@ -562,27 +618,6 @@
     <!-- SSH 连接：新建 / 编辑 / 测试 -->
     <RemoteHostModal :open="hostModal" :host="hostEditing" @close="hostModal = false" />
 
-    <!-- 模型池 -->
-    <KModal :open="store.state.poolPicker" title="模型池（先点优先）" width="560px" tall @close="store.state.poolPicker = false">
-      <div class="pool-list">
-        <button
-          v-for="(m, i) in store.state.models"
-          :key="m.id"
-          class="pool-item"
-          :class="{ selected: poolOrder.includes(m.id) }"
-          type="button"
-          @click="togglePool(m.id)"
-        >
-          <span class="idx">{{ poolPos(m.id) }}</span>
-          <span>{{ m.display_name || m.model_id }}</span>
-          <i v-if="poolOrder.includes(m.id)" class="fas fa-circle-check"></i>
-        </button>
-      </div>
-      <template #footer>
-        <KButton variant="ghost" @click="poolOrder = []">重置</KButton>
-        <KButton variant="primary" @click="applyPool">应用</KButton>
-      </template>
-    </KModal>
     <!-- 首次启动选 Shell -->
     <KModal :open="shellOpen" title="选择命令执行用的 Shell" width="480px" tall @close="skipShell">
       <p class="muted">Agent 跑命令（run_command / 后台任务）会用这个 Shell。没装的就点不了，之后也能在「设置 → 常规」改。</p>
@@ -605,9 +640,10 @@
     </KModal>
 
     <ContextDialog
-      :open="ctxDialog"
+      :open="!!ctxDialog"
+      :share-only="ctxDialog === 'share'"
       :chat-id="store.state.chatId || 0"
-      @close="ctxDialog = false"
+      @close="ctxDialog = ''"
       @imported="onContextImported"
     />
 
@@ -666,6 +702,7 @@
 </template>
 
 <script setup>
+import { MAX_PASTE_BYTES, MAX_PASTE_FILES, PASTE_ONLY } from '../../utils/paste-documents';
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useChatStore } from './chatStore';
@@ -698,6 +735,27 @@ const reviewStep = ref(null);
 
 // 子智能体步骤弹窗：消息流里那张卡和右栏那行都开同一扇（只有一个开着的）
 const agentModal = ref({ id: '', name: '' });
+/** 「加载轨迹」：老消息在打开会话时只回了 steps_folded 标记（省十几兆流量），
+ *  这里按需取回单条消息的步骤并塞回原消息对象（reactive，界面立刻展开）。 */
+const loadingStepsIds = reactive(new Set());
+async function onLoadSteps(m) {
+  if (!m || !m.id || !store.state.chatId || loadingStepsIds.has(m.id)) return;
+  loadingStepsIds.add(m.id);
+  try {
+    const r = await aiApi.getMsgSteps(store.state.chatId, m.id);
+    const steps = Array.isArray(r?.steps) ? r.steps : [];
+    m.steps = steps.map((x) => ({
+      ...x,
+      output: x && x.output != null && typeof x.output !== 'string' ? x.output : x && x.output,
+    }));
+    m.steps_folded = false;
+  } catch (e) {
+    toastErr(e, '加载轨迹失败');
+  } finally {
+    loadingStepsIds.delete(m.id);
+  }
+}
+
 function openAgentSteps(id) {
   if (!id) return;
   const known = store.state.subagents?.[id];
@@ -711,6 +769,7 @@ import TerminalDock from './TerminalDock.vue';
 import { remoteStore } from './remoteStore';
 import { sidebarStore as sb } from './sidebarStore';
 import JumpRail from '../../components/chat/JumpRail.vue';
+import BusyIcon from '../../ui/BusyIcon.vue';
 import ModelPicker from './ModelPicker.vue';
 import { mountWhaleWidget } from '../../utils/whaleWidget';
 
@@ -924,6 +983,18 @@ async function onRetryLast() {
   if (idx < 0) return toast('没有可重发的消息', 'warn');
   const u = list[idx];
   if (!u.id) return toast('该消息尚未入库，无法重发', 'warn');
+  if (String(u.content || '').replace(PASTE_ONLY, '') !== u.content) {
+    return toast('不能重发已清理的临时文档。请撤回后重新粘贴原文。', 'warn');
+  }
+  // 先把正在跑的那一轮停掉再撤回重发。
+  // 不停的话：撤回请求把服务端那轮 abort 的同时，本地这条 SSE 还挂着，紧接着 send() 又开第二轮，
+  // 两条流同时往同一条会话里写 —— 界面就叠出好几张一模一样的 AI 回复（他报的「撤回后多个重复回复」，
+  // ask_user 挂着的时候最容易撞上，因为那一轮本来就没在产出、看着像已经停了）。
+  store.stop();
+  // 挂着的提问也要放掉：否则新的一轮还在等一个永远不会来的回答
+  if (store.state.chatId && store.state.questions[store.state.chatId]) {
+    delete store.state.questions[store.state.chatId];
+  }
   try {
     await aiApi.retractChat({ chat_id: store.state.chatId, message_id: u.id });
   } catch (e) {
@@ -939,7 +1010,34 @@ async function onRetryLast() {
 // 状态条要按秒刷新（已跑时长 / 无输出计时），所以引入一个本地心跳
 const nowTick = ref(Date.now());
 let tickTimer = null;
-onMounted(() => { tickTimer = setInterval(() => { nowTick.value = Date.now(); }, 1000); });
+/* 手机发起的那一轮现在走 chatStore 的 /api/ai/events 订阅（真流式），
+   这里原来那套 3 秒轮询补漏已经拆掉 —— 它只能拉到落库后的结果，看不到流式。 */
+
+// 别的端新建/删除了会话：侧栏列表跟着重拉
+watch(() => store.reloadChatsSignal.value, () => { store.refreshTree().catch(() => {}); });
+
+// 别的端把这条会话删了：回到列表，并明确告诉用户为什么突然退出来了
+watch(() => store.state.deletedChatId, (id) => {
+  if (!id) return;
+  const target = Number(id);
+  if (target !== Number(store.state.chatId) && target !== Number(route.params.id)) return;
+  store.state.deletedChatId = 0;
+  toast('这条会话已在另一处被删除，可在回收站恢复', 'warn', 5000);
+  router.replace({ name: 'Chats' }).catch(() => {});
+});
+
+/* 走秒只在「有东西在跑」时开：命令运行中 / 正在生成。
+   以前是一个无条件 1s 定时器 —— 空闲时每秒都改一次 nowTick，整个聊天页跟着重算重绘一次，
+   长会话里这就是那种「什么都没干也一顿一顿」的底噪。 */
+watch(() => !!(store.state.runningCmd || store.state.busy), (on) => {
+  if (on && !tickTimer) {
+    nowTick.value = Date.now();
+    tickTimer = setInterval(() => { nowTick.value = Date.now(); }, 1000);
+  } else if (!on && tickTimer) {
+    clearInterval(tickTimer);
+    tickTimer = null;
+  }
+}, { immediate: true });
 onUnmounted(() => { if (tickTimer) clearInterval(tickTimer); });
 
 function fmtDur(ms) {
@@ -969,6 +1067,7 @@ const runState = computed(() => {
 });
 
 function skillsPickerOpen() {
+  skillQ.value = '';
   store.state.skillsPicker = true;
 }
 const railStyle = computed(() => ({
@@ -976,7 +1075,20 @@ const railStyle = computed(() => ({
   '--dock-w': `${dockW.value}px`,
 }));
 
-function startDrag(which) {
+const RAIL_W_DEFAULT = 260;
+const DOCK_W_DEFAULT = 300;
+
+/** 双击拖动条恢复默认宽度（与输入框上下拖动条的双击恢复同一口径） */
+function resetWidth(which) {
+  if (which === 'rail') railW.value = RAIL_W_DEFAULT;
+  else dockW.value = DOCK_W_DEFAULT;
+  localStorage.setItem('nu_rail_w', String(railW.value));
+  localStorage.setItem('nu_dock_w', String(dockW.value));
+}
+
+function startDrag(which, ev) {
+  // 双击的第二下不再进拖拽：否则会先按鼠标位置改一次宽度，再被 reset 拉回来，视觉上抖一下
+  if (ev && ev.detail > 1) return;
   const move = (e) => {
     if (which === 'rail') railW.value = Math.min(360, Math.max(200, e.clientX));
     else dockW.value = Math.min(400, Math.max(240, window.innerWidth - e.clientX));
@@ -995,8 +1107,19 @@ function startDrag(which) {
   window.addEventListener('mouseup', up);
 }
 const skillList = ref([]);
+/** 技能选择弹窗的筛选：外部技能一多（~/.agents/skills 常有十几个），19 条不筛就翻不到 */
+const skillQ = ref('');
+const filteredSkillList = computed(() => {
+  const q = skillQ.value.trim().toLowerCase();
+  if (!q) return skillList.value;
+  return skillList.value.filter((s) => `${s.name || ''} ${s.description || ''} ${s.source || ''}`.toLowerCase().includes(q));
+});
+function srcClass(s) {
+  if (s.source === '自定义') return 'own';
+  if (s.source === '外部') return 'ext';
+  return 'builtin';
+}
 const skillsChecked = ref([]);
-const poolOrder = ref([]);
 
 const files = computed(() => store.filesFromMessages());
 const busyChatIds = computed(() => Object.keys(store.state.busyChats || {}).map(Number));
@@ -1066,7 +1189,6 @@ onMounted(async () => {
     const idx = store.state.models.findIndex((m) => m.id === mid);
     if (idx >= 0) store.state.modelIdx = idx;
   }
-  poolOrder.value = store.state.models.map((m) => m.id);
   await loadSkills();
   maybeAskShell();
 });
@@ -1111,12 +1233,12 @@ function scrollToMsg(id, tries = 20) {
   nextTick(() => {
     const el = document.getElementById(`msg-${id}`);
     if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      el.scrollIntoView({ behavior: motionState.on ? 'smooth' : 'instant', block: 'center' });
       flashMsgId.value = id;
       setTimeout(() => { if (flashMsgId.value === id) flashMsgId.value = null; }, 1800);
       return;
     }
-    if (tries <= 0) return toast('没找到那条消息（可能已被撤回）', 'warn');
+    if (tries <= 0) return toast('未找到该消息（可能已撤回）', 'warn');
     setTimeout(() => scrollToMsg(id, tries - 1), 150);
   });
 }
@@ -1147,6 +1269,23 @@ function suppressAutoFollow(ms = 800) {
 }
 let programmaticScrollUntil = 0;  // 这一瞬间内的 scroll 事件可能是我们自己滚出来的（见 onStreamScroll）
 let programmaticTop = -1;         // 那一下写下去的 scrollTop 原值：位置一离开它就不是我们干的了
+let lastScrollTop = 0;
+let lastScrollHeight = 0;
+
+function onStreamWheel(event) {
+  const el = streamEl.value;
+  if (event.deltaY < 0 && el && el.scrollHeight > el.clientHeight + 1) {
+    // Wheel arrives before Chromium changes scrollTop. Do not let a concurrent image resize win that frame.
+    pinnedToBottom.value = false;
+    programmaticScrollUntil = 0;
+    ignoreUnpinUntil = 0;
+  }
+}
+
+function onStreamImageSettled(event) {
+  if (event.target?.tagName !== 'IMG' || Date.now() < followSuppressUntil || scrollAnimActive) return;
+  scrollBottom();
+}
 
 function onStreamScroll() {
   const el = streamEl.value;
@@ -1163,7 +1302,15 @@ function onStreamScroll() {
   // 这一次 scroll 事件是「我们自己造成的」而不是用户上翻 —— 有个短暂豁免窗，别把它读成用户意图，
   // 否则就是他报的「点了回到底部反而不再跟随」。
   if (Date.now() < ignoreUnpinUntil) return;
-  // 用户上翻就停止跟随，回到底部附近自动恢复跟随
+  // 内容变高如果未伴随向上滚动，不把图片解码引起的位置变化当作用户离开底部。
+  if (gap > 80 && pinnedToBottom.value && el.scrollHeight !== lastScrollHeight && el.scrollTop >= lastScrollTop) {
+    lastScrollHeight = el.scrollHeight;
+    lastScrollTop = el.scrollTop;
+    if (Date.now() >= followSuppressUntil) scrollBottom();
+    return;
+  }
+  lastScrollTop = el.scrollTop;
+  lastScrollHeight = el.scrollHeight;
   pinnedToBottom.value = gap <= 80;
 }
 
@@ -1171,10 +1318,11 @@ function scrollBottom(force = false) {
   if (!force && !pinnedToBottom.value) return;
   nextTick(() => {
     const el = streamEl.value;
-    if (el) {
+    if (el && (force || (pinnedToBottom.value && Date.now() >= followSuppressUntil))) {
       programmaticScrollUntil = Date.now() + 120;
       el.scrollTop = el.scrollHeight;
-      programmaticTop = el.scrollTop;
+      programmaticTop = lastScrollTop = el.scrollTop;
+      lastScrollHeight = el.scrollHeight;
       showDown.value = false;
       pinnedToBottom.value = true;
     }
@@ -1266,77 +1414,70 @@ function openHistory() {
     el.scrollTop += anchor.getBoundingClientRect().top - before;
   });
 }
+/** 服务端还有更早的消息：补一段回来，补完把视口位移补回去，人不会被顶走 */
+async function loadOlder() {
+  stopFollowBottom();
+  const el = streamEl.value;
+  const anchor = el && el.querySelector('.stream-inner > *');
+  const before = anchor ? anchor.getBoundingClientRect().top : 0;
+  const firstChat = store.state.chatId;
+  let n;
+  try { n = await store.loadEarlier(HISTORY_STEP); } catch { return; } // 请求失败由接口拦截器提示
+  if (!n || store.state.chatId !== firstChat) return;
+  revealed.value += n;
+  await nextTick();
+  if (!el || !anchor || !el.contains(anchor)) return;
+  el.scrollTop += anchor.getBoundingClientRect().top - before;
+}
 function collapseHistory() {
   stopFollowBottom();
   revealed.value = 0;
 }
 
-/**
- * 跟随底部：只要人还贴着底，内容一变高就贴回去。
- *
- * 旧版这里是把「跟随」限在切会话后的一小段时间窗里（followBottomUntil 1.2s / 硬上限 6s），
- * 窗口一过 RO 就撒手 —— 于是**异步**长高的东西全落在窗口之外：AI 截图 / 粘贴附图里的 <img>
- * 解码完成、mermaid 出图、代码高亮换行、图片 404 换成占位文字……内容在底部凭空长高 220px，
- * 视口被顶上去。更糟的是这时 pinnedToBottom 仍是 true（scrollTop 一个字节都没动过，
- * 连 scroll 事件都没发），所以「回到底部」那颗键也不亮，看着就是「跟随莫名其妙坏了」。
- *
- * 现在的判据只有一条：**scrollTop 没动、内容却变高了 ⇒ 长出来的那截在视口下方 ⇒ 贴底**。
- * scrollTop 跟着变了（浏览器的滚动锚定替我们保住了视觉位置）⇒ 长在了上方或中间
- * （点开一组工具调用、展开一段 diff）⇒ 贴底等于把人拽走，不干。
- * 「我们自己往上面塞内容」那几条路（展开更早 N 条、轨迹跳转）另有 suppressAutoFollow 兜着。
- */
+// 跟随时关闭 Chromium 的滚动锚定，避免图片解码时锚点与主动贴底互相争抢。
+// 离开底部后仍保留原生锚定，用户阅读历史时不会被图片或新消息拉到底部。
 let streamRo = null;
-let roReady = false;    // 首次回调只用来落账基线（那时 scrollTop 还是上一个会话留下的）
-let roLastH = 0;
-let roLastTop = 0;
 onMounted(() => {
   const el = streamEl.value;
-  const inner = el && el.querySelector('.stream-inner');
-  if (el && inner && typeof ResizeObserver !== 'undefined') {
-    streamRo = new ResizeObserver(() => {
-      const h = el.scrollHeight;
-      const top = el.scrollTop;
-      if (!roReady) { roReady = true; roLastH = h; roLastTop = top; return; }
-      const grew = h - roLastH;
-      const moved = top - roLastTop;
-      roLastH = h;
-      roLastTop = top;
-      if (grew <= 0) return;               // 只跟「往下长」：内容变短/收起不用管
-      if (!pinnedToBottom.value) return;   // 人已经上翻去看历史了
-      if (Date.now() < followSuppressUntil) return;
-      if (moved > 2) return;               // 长在视口上面（滚动锚定把 scrollTop 顶下来了）
-      el.scrollTop = el.scrollHeight;
-      showDown.value = false;
-      roLastTop = el.scrollTop;            // 这一下是我们自己滚的，别算进下一轮的 moved
-      // 紧跟着那个 scroll 事件是我们造成的，不能被 onStreamScroll 读成「用户上翻」而关掉跟随
-      programmaticScrollUntil = Date.now() + 120;
-      programmaticTop = el.scrollTop;
-    });
-    streamRo.observe(inner);
-  }
+  const inner = el?.querySelector('.stream-inner');
+  if (!inner || typeof ResizeObserver === 'undefined') return;
+  streamRo = new ResizeObserver(() => {
+    if (!scrollAnimActive && Date.now() >= followSuppressUntil && pinnedToBottom.value) scrollBottom();
+  });
+  streamRo.observe(inner);
+  streamRo.observe(el);
 });
-onUnmounted(() => { if (streamRo) { streamRo.disconnect(); streamRo = null; } });
+onUnmounted(() => { streamRo?.disconnect(); });
 
-/** 切会话时清掉只属于上一会话的界面态（历史展开、待发送附件、滚动跟随、窄屏抽屉） */
+/** 切会话只重置界面状态，草稿及附件由 store 在换会话前保存。 */
 function resetChatView() {
   revealed.value = 0;
-  attachments.value = [];
   dragging.value = false;
   pinnedToBottom.value = true;
   closeDrawers();
 }
 
+let viewOpenSeq = 0;
 async function openChat(id) {
+  const seq = ++viewOpenSeq;
   resetChatView();
   await store.openChat(id);
+  if (seq !== viewOpenSeq || String(store.state.chatId) !== String(id)) return;
   if (String(route.params.id) !== String(id)) {
     router.replace({ name: 'Chat', params: { id } });
   }
   scrollBottomAfterSettle();
 }
 
+const createChoiceOpen = ref(false);
 const projModal = ref(false);
 const chatModal = ref(false);
+function chooseCreate(kind) {
+  createChoiceOpen.value = false;
+  if (kind === 'project') onNewProject();
+  else if (kind === 'remote') openHostModal(null);
+  else onNewChat();
+}
 /** remote_id 非空表示「新建远端项目」：root_path 填的是远端绝对路径，后端用 SFTP 校验 */
 const projForm = reactive({ name: '', root_path: '', remote_id: 0, editingId: 0 });
 /** 会话右键「设置工作目录」：自由会话唯一的图形入口（以前只有 /dir 一条命令） */
@@ -1405,7 +1546,7 @@ async function onNewProject(host) {
   if (projForm.remote_id) {
     const h = remoteStore.hostOf(projForm.remote_id);
     projForm.root_path = h?.default_cwd || h?.home || '/';
-    if (!h?.default_cwd && !h?.home) toast('这条连接还没探到远端目录，先手动填绝对路径（或右键「测试连接」让它探一次家目录）', 'warn');
+    if (!h?.default_cwd && !h?.home) toast('尚未探测远端目录，请手动填写绝对路径', 'warn');
   }
   projModal.value = true;
 }
@@ -1646,67 +1787,20 @@ async function onReorder({ kind, ids }) {
     else await aiApi.reorderChats(ids);
     await store.refreshTree();
   } catch (e) {
-    toastErr(e, '顺序保存失败');
+    toastErr(e, '排序保存失败');
     await store.refreshTree();
   }
 }
 
-/** 快速导出：只拿当前已加载的可见消息拼 Markdown（完整上下文走 ContextDialog） */
-function menuExportChat(fmt = 'md') {
+const ctxDialog = ref('');
+function openContext(mode) {
   titleMenu.value = false;
-  const list = store.state.messages;
-  if (!list.length) return toast('这个会话还没有内容', 'warn');
-  const title = store.chatTitle.value || 'session';
-  const safe = title.replace(/[\\/:*?"<>|]/g, '_').slice(0, 60);
-  let text = '';
-  let mime = 'text/plain;charset=utf-8';
-  if (fmt === 'json') {
-    mime = 'application/json;charset=utf-8';
-    text = JSON.stringify({
-      title,
-      chat_id: store.state.chatId,
-      cwd: store.state.cwd,
-      exported_at: new Date().toISOString(),
-      messages: list.map((m) => ({
-        role: m.role,
-        content: m.content,
-        reasoning: m.reasoning || undefined,
-        steps: (m.steps || []).map((s) => ({ type: s.type, name: s.name, path: s.path || undefined, output: s.output || undefined, error: s.error || undefined, undone: s.undone || undefined })),
-        usage: m.usage || undefined,
-        model_name: m.model_name || undefined,
-      })),
-    }, null, 2);
-  } else {
-    mime = 'text/markdown;charset=utf-8';
-    const lines = [`# ${title}`, '', `- 导出时间：${new Date().toLocaleString()}`, `- 工作目录：${store.state.cwd || '（未设置）'}`, ''];
-    for (const m of list) {
-      lines.push(m.role === 'user' ? '## 你' : `## AI${m.model_name ? ` · ${m.model_name}` : ''}`);
-      lines.push('');
-      for (const s of m.steps || []) {
-        if (s.type === 'tool') lines.push(`- 调用 \`${s.name}\`：\`${JSON.stringify(s.args || {}).slice(0, 200)}\``);
-        else if (s.type === 'result') lines.push(`- \`${s.name}\` 结果：${(s.error || s.output || '').toString().split('\n')[0].slice(0, 200)}`);
-        else if (s.type === 'note') lines.push(`- ${s.message}`);
-      }
-      if ((m.reasoning || '').trim()) lines.push('', '<details><summary>思考过程</summary>', '', m.reasoning, '', '</details>');
-      lines.push(m.content || '', '');
-    }
-    text = lines.join('\n');
-  }
-  const blob = new Blob([text], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `${safe}.${fmt === 'json' ? 'json' : 'md'}`;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 4000);
-  toast(`已导出 ${a.download}`, 'success');
+  ctxDialog.value = mode;
 }
-
-const ctxDialog = ref(false);
 
 /** 导入成功：刷新左栏并跳到新会话 */
 async function onContextImported(r) {
-  ctxDialog.value = false;
+  ctxDialog.value = '';
   if (!r?.chat_id) return;
   await store.refreshTree();
   await openChat(r.chat_id);
@@ -1726,7 +1820,7 @@ const modelForm = reactive({
   temperature: 0.7,
   frequency_penalty: 0,
   presence_penalty: 0,
-  thinkingLevel: 'medium',
+  thinkingLevel: 'auto',
   contextLimit: 0,
   censoredWords: '',
 });
@@ -1738,7 +1832,7 @@ watch(
     modelForm.temperature = store.state.temperature;
     modelForm.frequency_penalty = store.state.frequency_penalty;
     modelForm.presence_penalty = store.state.presence_penalty;
-    modelForm.thinkingLevel = store.state.thinkingLevel || 'medium';
+    modelForm.thinkingLevel = store.state.thinkingLevel || 'auto';
     // 回填「你亲手设的那个数」，不是分母（分母可能是 min(设定, 实测能力)）。
     // 用分母回填的话，一保存就把 100 万写成实测的三十几万 —— 他两次报的「我设的窗口自己变了」。
     modelForm.contextLimit = store.state.contextConfigured || store.state.contextLimit;
@@ -1752,7 +1846,7 @@ async function saveModelParams() {
       temperature: Number(modelForm.temperature) || 0,
       frequency_penalty: Number(modelForm.frequency_penalty) || 0,
       presence_penalty: Number(modelForm.presence_penalty) || 0,
-      thinkingLevel: modelForm.thinkingLevel || 'medium',
+      thinkingLevel: modelForm.thinkingLevel || 'auto',
       contextLimit: Number(modelForm.contextLimit) || 0,
       censoredWords: modelForm.censoredWords || '',
     });
@@ -1966,7 +2060,7 @@ async function uploadFiles(files) {
       const res = await aiApi.uploadChatFile(fd);
       const token = res?.token;
       if (!token) continue;
-      attachments.value.push({
+      store.state.attachments.push({
         token,
         name: f.name || 'image',
         url: `/api/ai/chat/image/${token}`,
@@ -1978,19 +2072,26 @@ async function uploadFiles(files) {
   }
 }
 
-const attachments = ref([]);
+// 附件（图片/文件）由 store 持有：切会话按会话存取，切到别的页面再回来也还在。
+// 以前这里是局部 ref，路由一换就没了（用户报的那条）。
+const attachments = computed(() => store.state.attachments);
+
+function attachPasteDocument(text) {
+  const docs = attachments.value.filter(a => a.kind === 'paste');
+  const bytes = new Blob([text]).size;
+  if (docs.length >= MAX_PASTE_FILES || bytes + docs.reduce((sum, a) => sum + a.bytes, 0) > MAX_PASTE_BYTES) {
+    toast('粘贴文档最多 5 个，合计最多 2 MiB；请分次发送。', 'warn');
+    return;
+  }
+  store.state.attachments.push({ kind: 'paste', text, bytes, name: '粘贴文本.txt' });
+}
 
 function removeAttach(i) {
-  attachments.value.splice(i, 1);
+  store.state.attachments.splice(i, 1);
 }
 
 async function onSend() {
-  const toks = attachments.value.map((a) => `[[img:${a.token}]]`).join('\n');
-  if (toks) {
-    store.state.draft = `${store.state.draft || ''}${store.state.draft ? '\n' : ''}${toks}`;
-    attachments.value = [];
-  }
-  await store.send();
+  await store.send(undefined, { attachments: attachments.value.slice() });
   scrollBottom(true);
 }
 
@@ -2009,11 +2110,11 @@ async function onToolTimeout() {
 }
 
 async function onUndo(step) {
-  if (step.undone) return toast('这一步已经撤销过了', 'info');
-  // 撤销是拿快照去覆盖现在的文件 —— 你在撤销之后手改的内容会被冲掉，且这一步没有二次反悔，
-  // 所以必须确认（同名文件被后续再改过时尤其危险）
-  const target = step.path || step.args?.path || '该文件';
-  if (!(await confirmDialog(`撤销这一步？${target} 会回到操作前的样子，这期间你手动改进去的内容会被覆盖。`, { title: '撤销确认', danger: true, okText: '撤销' }))) return;
+  if (step.undone) return toast(txt('chat.hist.undone'), 'info');
+  const chatId = store.state.chatId;
+  const target = step.path || step.args?.path || '目标文件';
+  if (!(await confirmDialog(txt('chat.hist.undoWarn', { name: target }), { title: '确认撤销改动', danger: true, okText: '撤销改动' }))) return;
+  if (store.state.chatId !== chatId) return toast('会话已切换，未执行撤销。', 'warn');
   try {
     const res = await store.undo(step);
     if (!res) return toast('这条操作没有可恢复的快照', 'warn');
@@ -2021,6 +2122,58 @@ async function onUndo(step) {
   } catch (e) {
     toastErr(e, '撤销失败');
   }
+}
+
+/**
+ * 撤回时把原文放回输入框：正文里的 [[img:token]] 还原成「输入框上方那张缩略图」。
+ *
+ * 以前是把整段原文（含标记）直接塞进 draft —— 输入框不认标记，用户看到的就是
+ * `[[img:3f2a...]]` 这种占位符；而图片其实一直在内存仓库里（30 分钟 TTL），白丢了一次。
+ * 现在的口径：
+ *   · 图片还在 → 还原成附件缩略图，正文里去掉标记；
+ *   · 图片已失效（TTL 到期 / 服务重启）→ 只回文字，并明确告诉用户哪几张没了。
+ */
+const IMG_MARK_RE = /\[\[img:([a-f0-9]+)\]\]/g;
+
+function probeImageToken(token) {
+  return new Promise((resolve) => {
+    const url = `/api/ai/chat/image/${token}?probe=${Date.now()}`;
+    const img = new Image();
+    let done = false;
+    const finish = (ok) => { if (!done) { done = true; resolve(ok); } };
+    img.onload = () => finish(true);
+    img.onerror = () => finish(false);
+    img.src = url;
+    setTimeout(() => finish(false), 4000);   // 不让一张图把撤回卡住
+  });
+}
+
+async function restoreRetractedContent(text) {
+  const original = String(text || '');
+  const raw = original.replace(PASTE_ONLY, '');
+  if (raw !== original) toast('临时文档已清理，如需重发请重新粘贴原文。', 'info');
+  const toks = [...new Set([...raw.matchAll(IMG_MARK_RE)].map((m) => m[1]))];
+  const cleaned = raw.replace(IMG_MARK_RE, '').replace(/\n{3,}/g, '\n\n').trim();
+  if (!toks.length) return { text: cleaned, restored: 0, expired: 0 };
+
+  const exist = new Set(store.state.attachments.map((a) => a.token));
+  let restored = 0;
+  let expired = 0;
+  for (const t of toks) {
+    if (exist.has(t)) { restored += 1; continue; }     // 输入框里已经有一张了，不重复加
+    if (await probeImageToken(t)) {
+      store.state.attachments.push({
+        token: t,
+        name: `撤回的图片 ${t.slice(0, 6)}`,
+        url: `/api/ai/chat/image/${t}`,
+        isImage: true,
+      });
+      restored += 1;
+    } else {
+      expired += 1;
+    }
+  }
+  return { text: cleaned, restored, expired };
 }
 
 async function onRetract(payload) {
@@ -2039,8 +2192,16 @@ async function onRetract(payload) {
     // 以前只减正文估数，扣完还剩一大坨 system + 工具 schema，右侧百分比看着像一点没动（第七十六轮他报的那条）
     if (r?.usage && Number.isFinite(Number(r.usage.used))) store.state.contextUsed = Number(r.usage.used);
     await store.openChat(store.state.chatId);
-    store.state.draft = text;
-    toast('已撤回，内容已回到输入框', 'success');
+    // 正文里的图片标记还原成附件缩略图；失效的只提示、不留在输入框里
+    const back = await restoreRetractedContent(text);
+    store.state.draft = back.text;
+    if (back.expired > 0) {
+      toast(`已撤回：文字已回到输入框；${back.expired} 张图片已失效（超过 30 分钟或服务重启过），无法恢复`, 'warn');
+    } else if (back.restored > 0) {
+      toast(`已撤回：${back.restored} 张图片与文字都回到输入框`, 'success');
+    } else {
+      toast('已撤回，内容已回到输入框', 'success');
+    }
   } catch (e) {
     toastErr(e, '撤回失败');
   }
@@ -2213,27 +2374,8 @@ async function applySkills() {
   toast(skillsChecked.value.length ? `已加载 ${skillsChecked.value.length} 个技能` : '已清空本会话技能', 'success');
 }
 
-function togglePool(id) {
-  const i = poolOrder.value.indexOf(id);
-  if (i >= 0) poolOrder.value.splice(i, 1);
-  else poolOrder.value.push(id);
-}
 
-function poolPos(id) {
-  const i = poolOrder.value.indexOf(id);
-  return i >= 0 ? i + 1 : '';
-}
 
-function applyPool() {
-  store.state.pool = poolOrder.value.slice();
-  store.state.autoMode = store.state.pool.length > 1;
-  if (store.state.pool.length) {
-    const idx = store.state.models.findIndex((m) => m.id === store.state.pool[0]);
-    if (idx >= 0) store.state.modelIdx = idx;
-  }
-  store.state.poolPicker = false;
-  toast(`模型池 ${store.state.pool.length} 个`, 'success');
-}
 </script>
 
 <style scoped>
@@ -2295,7 +2437,7 @@ function applyPool() {
   .resizer { display: none; }
   /* 左右栏改成覆盖式抽屉，窄屏也能切会话 / 看面板（以前是直接隐藏，等于没法用） */
   .chat-page :deep(.rail),
-  .chat-page :deep(.dock) {
+  .chat-page :deep(aside.dock) {
     position: fixed;
     /* 顶边从自绘顶栏下面开始（--kh-bar-h 只在无框时有值），并且靠 top+bottom 定高，
        再写 height:100vh 就会把整条抽屉推到屏幕外一截 */
@@ -2310,13 +2452,13 @@ function applyPool() {
     width: var(--rail-w, 260px);
     transform: translateX(-105%);
   }
-  .chat-page :deep(.dock) {
+  .chat-page :deep(aside.dock) {
     right: 0;
     width: var(--dock-w, 300px);
     transform: translateX(105%);
   }
   .chat-page.rail-open :deep(.rail),
-  .chat-page.dock-open :deep(.dock) { transform: none; }
+  .chat-page.dock-open :deep(aside.dock) { transform: none; }
   /* 窄屏左右栏本来就是抽屉，「收起成一颗把手」在这儿没意义：把手藏掉，
      否则 .rail.collapsed 的 36px 会把抽屉压成一条缝 */
   .chat-page :deep(.rail-toggle) { display: none; }
@@ -2546,7 +2688,18 @@ function applyPool() {
 .stream-wrap {
   flex: 1;
   min-height: 0;
+  position: relative;
   display: flex;
+}
+.stream-wrap :deep(.jump-rail) {
+  position: absolute;
+  inset-inline-start: 0;
+  top: 0;
+  bottom: 0;
+  height: min(280px, 65%);
+  margin-block: auto;
+  transform: none;
+  z-index: 2;
 }
 .stream {
   flex: 1;
@@ -2555,6 +2708,7 @@ function applyPool() {
   padding: 8px 28px 16px;
   background: var(--bg-main);
 }
+.stream.follow-bottom { overflow-anchor: none; }
 .stream-inner {
   max-width: var(--msg-w, 860px);
   margin: 0 auto;
@@ -2565,6 +2719,13 @@ function applyPool() {
 @keyframes msg-rise {
   from { opacity: 0; transform: translateY(8px); }
   to { opacity: 1; transform: translateY(0); }
+}
+.loading-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-3);
 }
 .empty {
   height: 100%;
@@ -2655,6 +2816,8 @@ function applyPool() {
 .muted { color: var(--text-3); }
 .run-status {
   max-width: 860px;
+  min-height: 28px; /* 回到底部按钮出现/消失不改行高，上方定位条的中点才不会跟着上下晃 */
+  box-sizing: border-box;
   margin: 0 auto 6px;
   display: flex;
   align-items: center;
@@ -2716,25 +2879,24 @@ function applyPool() {
 .skill-item.on { border-color: var(--accent); }
 .skill-name { font-weight: 600; }
 .skill-desc { color: var(--text-3); font-size: 12px; }
-.pool-list { display: flex; flex-direction: column; gap: 6px; }
-.pool-item {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 12px;
-  border: 1px solid var(--border-soft);
-  border-radius: var(--radius-sm);
-  background: var(--bg-panel);
-  color: var(--text);
+.skill-q { margin-bottom: 2px; }
+/* 来源徽章：内置 / 自定义 / 外部（~/.agents/skills）+ 目录形态标记 */
+.src-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 5px;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 15px;
+  border: 1px solid currentColor;
+  border-radius: 3px;
+  vertical-align: middle;
+  opacity: 0.9;
 }
-.pool-item.selected { border-color: var(--accent); }
-.pool-item .idx {
-  width: 20px;
-  text-align: center;
-  color: var(--text-3);
-  font-family: var(--mono);
-}
-.pool-item i { margin-left: auto; color: var(--ok); }
+.src-badge.builtin { color: var(--text-3); }
+.src-badge.own { color: var(--warn, #b8860b); }
+.src-badge.ext { color: var(--info, #2b6cb0); }
+.src-badge.dir { color: var(--text-3); }
 .btn {
   border: 1px solid var(--border);
   background: var(--bg-hover);
@@ -2743,4 +2905,22 @@ function applyPool() {
   padding: 6px 12px;
   font-size: 12px;
 }
+.create-choice { display: grid; gap: 10px; }
+.create-option {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-panel);
+  color: var(--text);
+  text-align: left;
+}
+.create-option:hover { background: var(--bg-hover); border-color: var(--border-strong); }
+.create-option > i { width: 22px; font-size: 17px; text-align: center; color: var(--text-2); }
+.create-option span { display: grid; gap: 2px; }
+.create-option strong { font-size: 13px; font-weight: 600; }
+.create-option small { font-size: 11px; color: var(--text-3); }
 </style>

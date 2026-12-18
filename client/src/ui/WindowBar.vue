@@ -5,7 +5,6 @@
     <div class="wb-brand">
       <img src="/icon.png" alt="" />
       <strong>KHarness</strong>
-      <span class="wb-tag">NewUI</span>
     </div>
 
     <!-- 菜单栏：文件 / 编辑 / 视图 / 检查更新。整条 .kh-winbar 是系统拖拽区，
@@ -16,6 +15,7 @@
           class="wb-mbtn"
           type="button"
           :class="{ on: open === m.key }"
+          @mousedown="preserveEditFocus($event, m.key)"
           @click="toggle(m.key)"
           @mouseenter="hoverSwitch(m.key)"
         >{{ m.label }}</button>
@@ -27,6 +27,7 @@
               class="wb-item"
               type="button"
               :disabled="!!it.disabled"
+              @mousedown="preserveEditFocus($event, m.key)"
               @click="run(it)"
             >{{ it.label }}</button>
           </template>
@@ -77,8 +78,6 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { recycleBin } from '../stores/recycle';
-import { confirmDialog } from '../stores/confirm';
-import { runningCount } from '../stores/running';
 import { settingsApi } from '../api';
 
 const router = useRouter();
@@ -158,12 +157,18 @@ const MENUS = computed(() => [
   },
 ]);
 
+function preserveEditFocus(event, key) {
+  if (key === 'edit' && document.activeElement?.closest('.td-host .xterm')) event.preventDefault();
+}
+
 async function act(action, what) {
-  // 窗口容易手滑关掉：还有会话在回答中（或正在压缩上下文）时先问一句。
-  // 关闭按钮、菜单项、Ctrl+W 三条路都汇到这里，所以只写一处拦。
-  if (action === 'close' && runningCount() > 0) {
-    const ok = await confirmDialog('还有会话回答中，是否确认关闭？', { title: '关闭窗口', danger: true, okText: '确认关闭' });
-    if (!ok) return null;
+  if (action === 'edit' && document.activeElement?.closest('.td-host .xterm')) {
+    // Terminal output isn't a text editor: menu Undo must not send Ctrl+Z to a live process.
+    if (['copy', 'paste', 'selectAll'].includes(what)) {
+      const { terminalStore } = await import('../features/chat/terminalStore');
+      terminalStore.editActive(what);
+    }
+    return;
   }
   const res = await api.winCtl(action, what);
   if (res && typeof res.maximized === 'boolean') maximized.value = res.maximized;
@@ -205,7 +210,6 @@ function onMove(e) {
 }
 
 let off = null;
-let offAskClose = null;
 onMounted(async () => {
   if (!show.value) return;
   measureBar();
@@ -218,14 +222,12 @@ onMounted(async () => {
     maximized.value = !!s.maximized;
   });
   // Ctrl+W 现在由主进程发问、由这里裁决（和那颗 X 同一句确认）
-  if (typeof api.onAskClose === 'function') offAskClose = api.onAskClose(() => act('close'));
   document.addEventListener('mousedown', onDocDown, true);
   window.addEventListener('mousemove', onMove, { passive: true });
   window.addEventListener('blur', () => { open.value = ''; });
 });
 onBeforeUnmount(() => {
   if (typeof off === 'function') off();
-  if (typeof offAskClose === 'function') offAskClose();
   document.removeEventListener('mousedown', onDocDown, true);
   window.removeEventListener('mousemove', onMove);
   window.removeEventListener('resize', measureBar);

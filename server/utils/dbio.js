@@ -46,11 +46,9 @@ function status() {
     imports = fs.readdirSync(IMPORT_DIR).filter((f) => f.endsWith('.db'))
       .map((f) => ({ name: f, bytes: fs.statSync(path.join(IMPORT_DIR, f)).size }));
   } catch (e) { /* 目录还没建 */ }
+  // 这是当前库的展示状态，不是导入体检。不要在打开「关于」时同步扫描全库做完整性校验。
   let current = null;
-  try {
-    const info = inspect(DB_PATH);
-    if (info.ok) current = info.counts;
-  } catch (e) { /* 库还没建，读不出来很正常 */ }
+  try { current = sqlitefile.tableCounts(db); } catch { /* 无法读取计数时仍返回路径及导入状态 */ }
   return {
     path: DB_PATH,
     data_dir: DATA_DIR,

@@ -110,9 +110,8 @@ describe('日志悬浮窗', () => {
     es.emit({ t: 'hello', version: '1.3.5d', total: 5 });
     es.emit({ t: 'log', line: line({ id: 2, tag: 'http', text: 'GET /api/settings → 200', ms: 12 }) });
     es.emit({ t: 'log', line: line({ id: 6, tag: 'op', text: '刚打的一行' }) });
-    await settle();
+    await vi.waitFor(() => expect(debugLog.state.lines.map((l) => l.id)).toContain(6));
     expect(debugLog.state.lines.filter((l) => l.id === 2).length).toBe(1);
-    expect(debugLog.state.lines.map((l) => l.id)).toContain(6);
     expect(debugLog.state.version).toBe('1.3.5d');
   });
 
@@ -130,6 +129,19 @@ describe('日志悬浮窗', () => {
     expect(FakeEventSource.last.closed).toBe(true);
     logErr({ kind: 'error', summary: '关窗之后的一条' });
     expect(debugLog.state.lines.some((l) => String(l.text).includes('关窗之后的一条'))).toBe(false);
+  });
+
+  it('打开 2,000 行历史时只挂载一页，仍可翻早和复制完整结果', async () => {
+    snapshot.lines = Array.from({ length: 2000 }, (_, i) => line({ id: i + 1, text: `日志 ${i + 1} ` + '字'.repeat(800) }));
+    await mountFloat();
+    await debugLog.open();
+    await settle();
+    expect(rows()).toHaveLength(120);
+    expect(rows().at(-1)).toContain('日志 2000');
+    expect(debugLog.textOf(debugLog.visible.value)).toContain('日志 1 ');
+    document.querySelector('.lf-more').click();
+    await settle();
+    expect(rows()).toHaveLength(240);
   });
 
   it('清空把本地与后端一起清掉', async () => {
@@ -154,10 +166,11 @@ describe('日志悬浮窗', () => {
   });
 });
 
-describe('开发版判定（判据=版本号结尾带 d）', () => {
-  it('带 d 才算开发版，正式版把开关拨回去', async () => {
+describe('调试默认隐藏（按版本号连点五次才开启）', () => {
+  it('开发版与正式版启动时都不自动开启，只记下版本号', async () => {
+    Object.assign(debugLog.state, { dev: false });
     expect(await readAppInfoForDev()).toBe(true);
-    expect(debugLog.state.dev).toBe(true);
+    expect(debugLog.state.dev).toBe(false);
     expect(debugLog.state.version).toBe('1.3.5d');
     snapshot = { ...snapshot, version: '1.3.5', display: 'v1.3.5', packaged: true };
     expect(await readAppInfoForDev()).toBe(true);

@@ -25,16 +25,43 @@ const { Agent, ProxyAgent, setGlobalDispatcher } = require('undici');
 const KEEP_ALIVE_TIMEOUT_MS = 3000;
 const KEEP_ALIVE_MAX_MS = 5000;
 
-/** 给任何 dispatcher 的构造参数：连接层策略只有这一份定义 */
+/**
+ * 「等上游开始响应」的上限。
+ *
+ * undici 默认 headersTimeout 是 **300 秒**，超了直接 abort，报
+ *   TypeError: fetch failed ｜ UND_ERR_HEADERS_TIMEOUT Headers Timeout Error
+ * 而思考类模型（deepseek-v4.1-flash 这种）经代理排队时，5 分钟拿到响应头完全可能是正常的：
+ * 2026-11-30 那次线上中断就是这个 —— 请求发出去 5 分钟整被我们自己的连接层掐掉，
+ * 上游其实还在算。
+ *
+ * 所以把两条线放长到 10 分钟（可用环境变量覆盖）：
+ *   · headersTimeout —— 从发出请求到收到响应头；
+ *   · bodyTimeout   —— 收到响应头之后，两段数据之间允许的静默。
+ * 这两个是**虚假中止**的来源；至于「上游真的挂了」，由用户点停止、以及 SSE 那边
+ * 自己的判活来兜，不需要连接层 5 分钟就替用户下结论。
+ */
+const UPSTREAM_TIMEOUT_DEFAULT_MS = 10 * 60 * 1000;
+const UPSTREAM_TIMEOUT_MIN_MS = 60 * 1000;
+const UPSTREAM_TIMEOUT_MAX_MS = 60 * 60 * 1000;
+
+/** 当前生效的「等上游响应」上限（秒）。设置页可改，默认 600 秒 */
+let upstreamTimeoutMs = (() => {
+  const n = parseInt(process.env.KH_HEADERS_TIMEOUT_MS, 10);
+  return Number.isInteger(n) && n >= 0 ? n : UPSTREAM_TIMEOUT_DEFAULT_MS;
+})();
+
+/** 给任何 dispatcher 的构造参数：连接层策略只有这一份定义（调用方可按需覆盖，extra 优先） */
 function clientOptions(extra = {}) {
   return {
-    ...extra,
     keepAliveTimeout: KEEP_ALIVE_TIMEOUT_MS,
     keepAliveMaxTimeout: KEEP_ALIVE_MAX_MS,
+    headersTimeout: upstreamTimeoutMs,
+    bodyTimeout: upstreamTimeoutMs,
+    ...extra,
   };
 }
 
-const directAgent = new Agent(clientOptions());
+let directAgent = new Agent(clientOptions());
 let installed = false;
 
 /** 在 server 启动时调一次（幂等）：没显式传 dispatcher 的请求也走这套空闲策略 */
@@ -44,6 +71,28 @@ function install() {
   setGlobalDispatcher(directAgent);
   return directAgent;
 }
+
+/**
+ * 改「等上游响应」的上限并立刻生效（设置页保存后调）。
+ *
+ * undici 的 headersTimeout/bodyTimeout 是**建 Agent 时**定的，改不了实例上的值，
+ * 所以这里重建直连 Agent 和所有代理 Agent —— 旧的那批 close() 掉，正在跑的请求照旧用完
+ * 自己那条连接，不会被腰斩。
+ */
+function setUpstreamTimeoutMs(ms) {
+  const n = Math.max(UPSTREAM_TIMEOUT_MIN_MS, Math.min(UPSTREAM_TIMEOUT_MAX_MS, Math.round(Number(ms) || 0)));
+  if (n === upstreamTimeoutMs) return upstreamTimeoutMs;
+  upstreamTimeoutMs = n;
+  const oldDirect = directAgent;
+  directAgent = new Agent(clientOptions());
+  if (installed) setGlobalDispatcher(directAgent);
+  try { oldDirect.close().catch(() => {}); } catch (e) { /* 忽略 */ }
+  for (const a of proxyAgents.values()) { try { a.close().catch(() => {}); } catch (e) { /* 忽略 */ } }
+  proxyAgents.clear();   // 下次按同一地址建新的，带上新超时
+  return upstreamTimeoutMs;
+}
+
+function upstreamTimeout() { return upstreamTimeoutMs; }
 
 // ProxyAgent 自带一套池子，建一次就要一直用；键是代理地址（同地址不同提供商也共用，省 socket）
 const proxyAgents = new Map();
@@ -60,9 +109,14 @@ function proxyAgentFor(proxyUrl) {
 
 module.exports = {
   install,
-  directAgent,
+  get directAgent() { return directAgent; },
   proxyAgentFor,
   clientOptions,
+  setUpstreamTimeoutMs,
+  upstreamTimeout,
   KEEP_ALIVE_TIMEOUT_MS,
   KEEP_ALIVE_MAX_MS,
+  UPSTREAM_TIMEOUT_DEFAULT_MS,
+  UPSTREAM_TIMEOUT_MIN_MS,
+  UPSTREAM_TIMEOUT_MAX_MS,
 };

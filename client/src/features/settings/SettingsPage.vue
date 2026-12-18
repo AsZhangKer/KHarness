@@ -5,9 +5,7 @@
         <h1>设置</h1>
         <p>Shell、MCP、权限等……</p>
       </div>
-      <!-- 条目级搜索：这一页已经长到翻不动了，所以搜的是「每一条设置项」而不是分区标题。
-           设置页所有分区是一次性挂载（v-show 隐藏），所以能一次扫全量 DOM 建索引；
-           关掉开关被 v-if 摘掉的项本来就不存在，点了会提示找不到而不是跳错地方。 -->
+      <!-- 搜索时才挂载其他分区供 DOM 索引读取，仍只显示当前分区。 -->
       <div class="set-search">
         <EfSearch
           v-model="setQuery"
@@ -21,20 +19,20 @@
             <span class="set-hit-where">{{ h.tabName }}<template v-if="h.sec"> · {{ h.sec }}</template></span>
           </button>
         </div>
-        <p v-else-if="setQuery.trim()" class="set-nohit">没有设置项含「{{ setQuery.trim() }}」</p>
+        <p v-else-if="searching" class="set-nohit" role="status">{{ searchDataPending ? '正在读取设置项…' : `没有设置项含「${setQuery.trim()}」` }}</p>
       </div>
     </header>
 
     <KTabs v-model="tab" :items="tabs" />
 
-    <!-- 切分页时整块淡入推出一点：keyed Transition 保证旧的先走、新的再进，不会两屏内容叠在一起 -->
-    <Transition name="pane" mode="out-in">
-      <div :key="tab" class="pane-wrap">
+    <div class="pane-wrap">
     <!-- 常规 -->
-    <section v-show="tab === 'general'" data-tab="general" class="card">
+    <section v-if="(tab === 'general' || searching)" :hidden="tab !== 'general'" data-tab="general" class="card">
       <h3>Shell执行器</h3>
       <div class="form">
-        <label class="field">
+        <!-- 自定义 Shell 一旦填了内容，预设下拉就收起来（用户要求）：
+             两个控件同时存在时，会让人以为「选了预设就把自定义覆盖了」，实际是同一个 agent_shell。 -->
+        <label v-if="!String(shellCustom || '').trim()" class="field">
           <span>{{ txt('settings.defaultShell.label') }}</span>
           <KDropdown :items="shellItems" v-model="shell" block width="100%" />
         </label>
@@ -51,8 +49,11 @@
         <KInput v-model="cmdTimeout" :label="txt('settings.cmdTimeout.label')" :placeholder="txt('settings.unsetPlaceholder')" type="number" block />
         <KInput v-model="defaultContext" :label="txt('settings.defaultContext.label')" :placeholder="txt('settings.unsetPlaceholder')" type="number" block />
         <KInput v-model="compressThreshold" :label="txt('settings.compress.label')" :placeholder="txt('settings.unsetPlaceholder')" type="number" block />
+        <KInput v-model="upstreamTimeout" :label="txt('settings.upstreamTimeout.label')" :placeholder="txt('settings.unsetPlaceholder')" type="number" block />
+        <p class="field-note">{{ txt('settings.upstreamTimeout.note') }}</p>
         <KInput v-model="rlRetryMax" :label="txt('settings.retry.rl')" :placeholder="txt('settings.unsetPlaceholder')" type="number" block />
         <KInput v-model="gwRetryMax" :label="txt('settings.retry.gw')" :placeholder="txt('settings.unsetPlaceholder')" type="number" block />
+        <KInput v-model="timeoutRetryMax" :label="txt('settings.retry.timeout')" type="number" block />
         <button class="k-btn primary sm" type="button" :disabled="!upstreamReady"
           :title="upstreamReady ? '' : txt('settings.unsetPlaceholder')" @click="saveUpstream">
           <i class="fas fa-floppy-disk"></i> {{ txt('settings.save') }}
@@ -61,7 +62,7 @@
     </section>
 
     <!-- 常规 · 全局系统提示词：所有本机会话都会带上的那一份 AGENTS.md -->
-    <section v-show="tab === 'general'" data-tab="general" class="card">
+    <section v-if="(tab === 'general' || searching)" :hidden="tab !== 'general'" data-tab="general" class="card">
       <h3>{{ txt('settings.agents.title') }}</h3>
       <div class="form">
         <p class="muted gp-note">
@@ -72,7 +73,7 @@
           <div class="gp-line">
             <code class="gp-path" :title="gpInfo.path">{{ gpInfo.path || '正在读取…' }}</code>
             <span class="gp-state" :class="{ new: !gpInfo.exists }">
-              {{ gpInfo.exists ? `约 ${gpInfo.tokens} tok` : '还没有，编辑保存即新建' }}
+              {{ gpInfo.exists ? `约 ${gpInfo.tokens} tok` : '未创建，保存后新建' }}
             </span>
             <button class="k-btn sm" type="button" @click="gpOpen = true">
               <i class="fas fa-pen"></i> 编辑
@@ -83,7 +84,7 @@
     </section>
 
     <!-- 常规 · 对话显示与提示音：改动即时生效，不用点保存 -->
-    <section v-show="tab === 'general'" data-tab="general" class="card">
+    <section v-if="(tab === 'general' || searching)" :hidden="tab !== 'general'" data-tab="general" class="card">
       <h3>对话与提示音</h3>
       <div class="form">
         <label class="field line">
@@ -96,9 +97,9 @@
             <!-- 类名照搬母本 SWITCH_TOGGLE/滑动调节器.html；--ui-slider-percent 供轨道画「已走过」那段 -->
             <input
               class="ui-slider__input"
-              type="range" min="0" max="100" step="5"
+              type="range" min="0" max="200" step="5"
               :value="Math.round(prefs.volume * 100)"
-              :style="{ '--ui-slider-percent': Math.round(prefs.volume * 100) + '%' }"
+              :style="{ '--ui-slider-percent': Math.round(prefs.volume * 50) + '%' }"
               :disabled="!prefs.sound"
               @change="savePref({ volume: Number($event.target.value) / 100 })"
             />
@@ -123,14 +124,18 @@
             @change="savePref({ approvalTimeout: Number($event.target.value) })"
           />
         </label>
-        <label class="field">
-          <span>重复调用打断次数</span>
+        <div class="field line stall-line">
+          <label class="field line">
+            <input class="k-check" type="checkbox" :checked="prefs.repeatBreakOn" @change="savePref({ repeatBreakOn: $event.target.checked })" />
+            <span>自动打断重复调用</span>
+          </label>
           <input
+            v-if="prefs.repeatBreakOn"
             class="k-input w120" type="number" min="2" max="20" step="1"
             :value="prefs.repeatBreak"
             @change="savePref({ repeatBreak: Number($event.target.value) })"
           />
-        </label>
+        </div>
         <label class="field">
           <span>{{ txt('settings.agentParallel.label') }}</span>
           <input
@@ -161,10 +166,8 @@
           <input class="k-check" type="checkbox" :checked="prefs.toolMap" @change="savePref({ toolMap: $event.target.checked })" />
           <span>把可用工具清单写进系统提示</span>
         </label>
-        <p class="field-note">
-          开了以后每轮会把「当前真正能用的工具」压成一行行分组概览发给模型，
-          专门治「工具其实开着，但它想不到要用」。代价是每轮多几百 token，
-          工具开得越多涨得越多；嫌费额度就关掉。
+        <p class="field-note" title="每轮向模型附一份可用工具概览；每轮额外消耗数百 token，工具越多开销越大。">
+          每轮附带一份可用工具概览，帮助模型选用；会额外占用 token。
         </p>
         <label class="field line">
           <input class="k-check" type="checkbox" :checked="prefs.roundFold" @change="savePref({ roundFold: $event.target.checked })" />
@@ -173,6 +176,11 @@
         <label class="field line">
           <input class="k-check" type="checkbox" :checked="prefs.reasonOpen" @change="savePref({ reasonOpen: $event.target.checked })" />
           <span>思考默认展开</span>
+        </label>
+        <label class="field line">
+          <input class="k-check" type="checkbox" :checked="prefs.reasonMarkdown" @change="savePref({ reasonMarkdown: $event.target.checked })" />
+          <span>思考内容 Markdown 解析</span>
+          <span class="muted">开启后思考内容也会按 Markdown 与 LaTeX 渲染（默认开）</span>
         </label>
         <label class="field line">
           <input class="k-check" type="checkbox" :checked="prefs.longCollapse" @change="savePref({ longCollapse: $event.target.checked })" />
@@ -186,7 +194,7 @@
     </section>
 
     <!-- 网络：代理总闸。提供商上勾的「代理」只是声明要走它，这里能一键全免 -->
-    <section v-show="tab === 'general'" data-tab="general" class="card">
+    <section v-if="(tab === 'general' || searching)" :hidden="tab !== 'general'" data-tab="general" class="card">
       <h3>网络</h3>
       <div class="form">
         <label class="field line">
@@ -196,8 +204,159 @@
       </div>
     </section>
 
+    <!-- 常规 · Computer Use：从实验室移出，单独一张卡片，默认关闭 -->
+    <section v-if="(tab === 'general' || searching)" :hidden="tab !== 'general'" data-tab="general" class="card cu-card">
+      <h3>Computer Use</h3>
+      <div class="form">
+        <div class="k-row-card">
+          <div class="cu-head">
+            <div class="grow">
+              <div class="k-row-title">启用 Computer Use</div>
+              <div class="k-row-desc">
+                {{ !cu.supported
+                  ? '仅 Windows 可用。'
+                  : (cu.enabled
+                      ? 'AI 可查看屏幕并操作鼠标、窗口；默认逐步批准。'
+                      : txt('settings.lab.cu.desc')) }}
+              </div>
+            </div>
+            <button
+              type="button"
+              class="k-switch"
+              :class="{ on: cu.enabled }"
+              :disabled="cuBusy || !cu.supported"
+              :title="!cu.supported ? '仅 Windows 可用' : (cu.enabled ? '关闭 Computer Use' : '启用 Computer Use')"
+              @click.prevent="setComputerEnabled(!cu.enabled)"
+            ></button>
+            <button v-if="cu.enabled && cu.supported" class="link-btn" type="button" @click="cuOpen = !cuOpen">
+              {{ cuOpen ? '收起设置' : '展开设置' }}
+            </button>
+          </div>
+
+          <p v-if="cuError" class="cu-err">{{ cuError }}</p>
+
+          <div v-if="cu.supported && cu.enabled && cuOpen" class="cu-body">
+            <div class="cu-sec">引擎状态</div>
+            <div class="cu-line">
+              <span class="cu-k">netwright（上位引擎）</span>
+              <span class="tag" :class="netTagClass">{{ netwrightText }}</span>
+              <span v-if="cu.netwright.status === 'live'" class="muted">{{ cu.netwright.tools }} 个工具</span>
+            </div>
+            <pre v-if="cu.netwright.error" class="cu-err mono">{{ cu.netwright.error }}</pre>
+            <p v-if="cu.netwright.status === 'absent'" class="field-note">将全程使用坐标引擎（会真的移动系统鼠标）。</p>
+            <div class="cu-line">
+              <span class="cu-k">坐标引擎守护进程</span>
+              <span class="tag" :class="cu.daemon ? 'cu-ok' : 'cu-off'">{{ cu.daemon ? '在跑' : '不在' }}</span>
+            </div>
+            <div class="row-actions">
+              <button class="btn sm" type="button" :disabled="cuDetecting" @click="reDetectNetwright">
+                {{ cuDetecting ? '检测中…' : '重新检测' }}
+              </button>
+              <span class="muted">安装后无需重启。</span>
+            </div>
+
+            <div class="cu-sec">引擎偏好</div>
+            <KDropdown :items="CU_ENGINES" :model-value="cu.engine_pref" width="280px" @change="setComputerEngine" />
+
+            <div class="cu-sec">全部开放</div>
+            <div class="cu-line cu-danger-line">
+              <div class="grow">
+                <div class="cu-k strong">全部开放（危险）</div>
+                <div class="k-row-desc">
+                  AI 全部操作免批准，直接作用于本机；出错无法撤销，重启后仍保持开启。
+                </div>
+              </div>
+              <button
+                type="button"
+                class="k-switch danger"
+                :class="{ on: cu.open_all }"
+                :disabled="cuBusy"
+                @click.prevent="setComputerOpenAll(!cu.open_all)"
+              ></button>
+            </div>
+
+            <div class="cu-sec">全局急停快捷键</div>
+            <div class="cu-line">
+              <button
+                type="button"
+                class="btn sm cu-capture"
+                :class="{ listening: cuCapturing }"
+                @click="toggleHotkeyCapture"
+              >
+                <i class="fas fa-key"></i>
+                {{ cuCapturing ? '按下组合键…' : (cu.hotkey ? hotkeyDisplay(cu.hotkey) : '录入快捷键') }}
+              </button>
+              <button v-if="cu.hotkey && !cuCapturing" class="btn sm" type="button" @click="clearHotkey">清除</button>
+              <button v-if="cuCapturing" class="btn sm" type="button" @click="stopHotkeyCapture">取消</button>
+              <span class="tag" :class="hotkeyActiveTag.class">{{ hotkeyActiveTag.text }}</span>
+              <button class="link-btn" type="button" :disabled="hotkeyChecking" @click="checkHotkeyActive">
+                {{ hotkeyChecking ? '检查中…' : '复查' }}
+              </button>
+            </div>
+            <p class="field-note" title="任意场合按下即撤销全部授权（含其他程序在前台时）；F1–F16 可单独使用，其余键盘组合需含 Ctrl / Alt / Shift / Win 之一，鼠标侧键可单按。">
+              任意场合按下即撤销全部授权。
+            </p>
+            <p v-if="cuHotkeyNote" class="warn-text">{{ cuHotkeyNote }}</p>
+
+            <div class="cu-sec">已放行目标<span class="muted">　{{ (cu.grants || []).length }} 个</span></div>
+            <p v-if="!(cu.grants || []).length" class="muted">当前没有放行中的目标。</p>
+            <div v-for="g in cu.grants" :key="g.id" class="cu-line">
+              <span class="mono cu-exe" :title="g.exe || ''">{{ g.exe || '（按窗口放行）' }}</span>
+              <span class="muted">PID {{ g.pid || '—' }}</span>
+              <span class="muted grow cu-ellip" :title="g.title || ''">{{ g.title }}</span>
+              <button class="btn sm" type="button" @click="revokeGrant(g)">撤销</button>
+            </div>
+            <p v-if="cu.last_stop_ts" class="muted">
+              上次急停：{{ fmtTs(cu.last_stop_ts) }}（{{ stopReasonText(cu.last_stop_reason) }}）
+            </p>
+            <div class="row-actions">
+              <button class="k-btn sm danger" type="button" :disabled="cuBusy" @click="emergencyStop">
+                <i class="fas fa-hand"></i> 急停：撤销全部授权
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 常规 · 图片大小控制：从实验室移到常规 -->
+    <section v-if="(tab === 'general' || searching)" :hidden="tab !== 'general'" data-tab="general" class="card">
+      <h3>图片大小控制</h3>
+      <div class="form">
+        <div class="k-row-card">
+          <div class="cu-head">
+            <div class="grow">
+              <div class="k-row-desc">{{ txt('settings.lab.img.desc') }}</div>
+            </div>
+          </div>
+          <div class="cu-line" style="margin-top:8px">
+            <button
+              v-for="p in IMG_SIZES"
+              :key="p.value"
+              type="button"
+              class="btn sm img-pick"
+              :class="{ on: !imgCustomPicked && prefs.imgMaxSide === p.value }"
+              @click="pickImgSize(p.value)"
+            >{{ p.label }}</button>
+            <input
+              v-model.number="imgCustomInput"
+              class="k-input mono img-custom"
+              type="number"
+              min="0"
+              max="8192"
+              step="10"
+              placeholder="自定义"
+              @change="applyImgCustom"
+            />
+            <span class="muted">{{ txt('settings.lab.img.maxSide') }}</span>
+          </div>
+          <p class="field-note">{{ txt('settings.lab.img.note') }}</p>
+        </div>
+      </div>
+    </section>
+
     <!-- 安全 -->
-    <section v-show="tab === 'security'" data-tab="security" class="card">
+    <section v-if="(tab === 'security' || searching)" :hidden="tab !== 'security'" data-tab="security" class="card">
       <h3>审批模式</h3>
       <div class="links">
         <button
@@ -205,17 +364,18 @@
           :key="m"
           class="btn"
           :class="{ primary: approvalMode === m, 'ap-fs-btn': m === 'fullsend' }"
+            :title="approvalHelp[m]"
           type="button"
           @click="setApproval(m)"
-        >{{ { default: '默认', strict: '严格', exempt: '免除', fullsend: 'FULL-SEND' }[m] }}</button>
+        >{{ approvalLabels[m] }}</button>
       </div>
       <p class="field-note">{{ txt('settings.approval.note') }}</p>
     </section>
 
-    <section v-show="tab === 'security'" data-tab="security" class="card">
+    <section v-if="(tab === 'security' || searching)" :hidden="tab !== 'security'" data-tab="security" class="card">
       <h3>敏感数据脱敏</h3>
       <div class="form">
-        <KInput v-model="secretForm" :label="txt('settings.secret.newLabel')" block placeholder="sk-xxx / 密码字段名" />
+        <KInput v-model="secretForm" :label="txt('settings.secret.newLabel')" block placeholder="输入脱敏规则" />
         <button class="btn" type="button" @click="addSecret">添加脱敏规则</button>
       </div>
       <div v-for="s in secrets" :key="s.id" class="row">
@@ -224,7 +384,7 @@
       </div>
     </section>
 
-    <section v-show="tab === 'security'" data-tab="security" class="card">
+    <section v-if="(tab === 'security' || searching)" :hidden="tab !== 'security'" data-tab="security" class="card">
       <h3>权限规则</h3>
       <div class="grid-4">
         <label class="field">
@@ -256,9 +416,9 @@
 
       <h4 class="sub">{{ txt('settings.perm.testTitle') }}</h4>
       <div class="grid-2">
-        <KInput v-model="permTestForm.tool" label="工具名" block placeholder="run_command" />
-        <KInput v-model="permTestForm.command" label="命令行" block placeholder="rm -rf /" />
-        <KInput v-model="permTestForm.paths" :label="txt('settings.perm.testPaths')" block placeholder="D:\1\kharness-main" />
+        <KInput v-model="permTestForm.tool" label="工具名" block placeholder="输入工具名" />
+        <KInput v-model="permTestForm.command" label="命令行" block placeholder="输入命令" />
+        <KInput v-model="permTestForm.paths" :label="txt('settings.perm.testPaths')" block placeholder="D:\projects\my-project" />
         <KInput v-model="permTestForm.text" label="关键词文本" block />
       </div>
       <button class="btn" type="button" @click="runPermTest">{{ txt('settings.perm.testRun') }}</button>
@@ -266,37 +426,54 @@
     </section>
 
     <!-- 技能 -->
-    <section v-show="tab === 'skills'" data-tab="skills" class="card">
-      <h3>自定义技能</h3>
+    <section v-if="(tab === 'skills' || searching)" :hidden="tab !== 'skills'" data-tab="skills" class="card">
+      <h3>技能（Agent Skills）</h3>
       <div class="form">
-        <KInput v-model="skillName" :label="txt('settings.skill.name')" block />
+        <KInput v-model="skillName" label="技能标识（如 code-review）" block />
+        <KInput v-model="skillDescription" label="用途与适用场景" block />
+        <p class="field-note">两项均可从 SKILL.md 的 YAML 元数据读取。新技能保存为 &lt;name&gt;/SKILL.md。</p>
         <label class="field">
           <span>{{ txt('settings.skill.body') }}</span>
           <textarea v-model="skillBody" class="textarea" rows="8"></textarea>
         </label>
-        <button class="btn primary" type="button" @click="importSkill">按上面内容导入</button>
+        <button class="btn primary" type="button" :disabled="skillBusy || !skillBody.trim()" @click="importSkill">保存为 SKILL.md</button>
         <div class="links">
           <button class="btn" type="button" @click="pickSkillFile">
-            <i class="fas fa-file-import"></i> 从 .md 文件导入
+            <i class="fas fa-file-import"></i> 载入 SKILL.md / Markdown
           </button>
           <input ref="skillFileEl" type="file" accept=".md,.markdown,text/markdown,text/plain" style="display:none" @change="onPickSkillFile" />
         </div>
       </div>
-      <div v-for="s in skills" :key="s.name" class="row">
-        <div class="grow">
-          <div class="name">{{ s.name }}</div>
-          <div class="muted">{{ s.description || s.title || '' }}</div>
-        </div>
-        <button class="btn sm danger" type="button" @click="removeSkill(s)">删除</button>
+      <div class="skill-tools">
+        <input v-model="skillQ" class="k-input" type="search" placeholder="搜索技能" />
+        <span class="muted">{{ filteredSkills.length }} / {{ skills.length }} 个</span>
       </div>
+      <div v-for="s in filteredSkills" :key="s.name" class="row">
+        <div class="grow">
+          <div class="name">
+            {{ s.name }}
+            <span class="src-badge" :class="srcClass(s)">{{ s.source || '内置' }}</span>
+            <span v-if="s.standard" class="src-badge dir">标准格式</span>
+            <span v-else class="src-badge" :title="(s.diagnostics || []).join(' ') || '旧式 Markdown 文件，仍可加载。'">兼容格式</span>
+            <span v-if="s.parent" class="src-badge sub">子技能 → {{ s.parent }}</span>
+            <span v-else-if="s.children && s.children.length" class="src-badge entry">入口 · {{ s.children.length }} 个子技能</span>
+          </div>
+          <div class="muted">{{ s.description || '未提供用途说明' }}</div>
+          <!-- 外部技能的路径给出来：用户想改就去那个目录改，KH 每次列清单都实时读 -->
+          <div v-if="s.source_dir && s.source !== '内置'" class="muted tiny">{{ s.source_dir }}</div>
+        </div>
+        <button v-if="s.source === '自定义'" class="btn sm danger" type="button" @click="removeSkill(s)">删除</button>
+        <span v-else class="muted tiny">只读</span>
+      </div>
+      <p v-if="!filteredSkills.length" class="muted">{{ skills.length ? '没有匹配的技能' : '暂无技能。可在此创建，或将标准技能目录放入 ~/.agents/skills。' }}</p>
     </section>
 
     <!-- 工具 -->
-    <section v-show="tab === 'tools'" data-tab="tools" class="card">
+    <section v-if="(tab === 'tools' || searching)" :hidden="tab !== 'tools'" data-tab="tools" class="card">
       <h3>工具（按需启用）</h3>
-      <p class="muted">内置 12 个基础工具（读写文件、edit_file、grep/glob、run_command 等）始终可用；这里只管增强工具与外部接口。</p>
+      <p class="muted">内置基础工具（读写文件、edit_file、grep/glob、run_command 等）始终可用；此处仅管理增强工具与外部接口。</p>
       <div class="tool-search">
-        <input v-model="toolQ" class="k-input" type="search" placeholder="搜索工具：名字 / 描述 / 提供方 / 分类…" @input="persistToolQ" />
+        <input v-model="toolQ" class="k-input" type="search" placeholder="搜索工具" @input="persistToolQ" />
         <span v-if="toolQ" class="muted">{{ toolMatchCount }} / {{ tools.length }} 命中</span>
       </div>
       <div v-if="toolQ && !toolSections.length" class="muted">没有匹配「{{ toolQ }}」的工具，换个关键词试试。</div>
@@ -355,10 +532,10 @@
               <input
                 class="k-input"
                 v-model="t.testInput"
-                :placeholder="t.testArg ? `试跑参数 ${t.testArg}：${t.testHint || ''}` : (t.testHint || '试跑：该工具无需参数')"
+                :placeholder="t.testArg ? `参数 ${t.testArg}` : '无需参数'"
               />
               <button class="btn sm" type="button" :disabled="t.testResult?.loading" @click="testTool(t)">
-                {{ t.testResult?.loading ? '调用中…' : '试跑' }}
+                {{ t.testResult?.loading ? '执行中…' : '试跑' }}
               </button>
             </div>
             <pre v-if="t.testResult && !t.testResult.loading" class="tool-out" :class="{ err: !t.testResult.ok }">{{ t.testResult.text }}</pre>
@@ -369,7 +546,7 @@
     </section>
 
     <!-- MCP 服务器：外部能力接入（发现出的工具在上面的「工具」页里逐个启用） -->
-    <section v-show="tab === 'mcp'" data-tab="mcp" class="card">
+    <section v-if="(tab === 'mcp' || searching)" :hidden="tab !== 'mcp'" data-tab="mcp" class="card">
       <h3>MCP 服务器</h3>
       <p class="muted">{{ txt('settings.mcp.note') }}</p>
       <div v-for="s in mcpServers" :key="s.id" class="tool-card" :class="{ on: s.enabled }">
@@ -406,12 +583,74 @@
           <p v-if="!s.tools.length" class="muted">尚未发现工具（连接成功后会有）。</p>
         </div>
       </div>
-      <h4 class="sub">{{ mcpForm.id ? '编辑服务器' : '新增服务器' }}</h4>
+      <!-- 增删改都收进弹窗：页面上只留「添加」按钮 + 条目，不再让一张大表单常驻占屏 -->
+      <div class="mcp-head">
+        <button class="btn primary" type="button" @click="openMcpForm">+ 添加服务器</button>
+        <button class="btn" type="button" @click="openMcpJson">从 JSON 粘贴导入</button>
+      </div>
+    </section>
+
+    <!-- 粘贴 JSON 导入：各大客户端（Claude Desktop / VS Code 等）的 mcpServers 配置直接贴进来 -->
+    <KModal
+      :open="mcpJsonOpen"
+      title="从 JSON 导入 MCP 服务器"
+      board="panel"
+      tall
+      width="640px"
+      ef-width="1200"
+      @close="mcpJsonOpen = false"
+    >
+      <div class="form">
+        <label class="cfg-item">
+          <span>配置 JSON</span>
+          <textarea
+            class="k-input mono"
+            rows="10"
+            v-model="mcpJsonText"
+            placeholder='{
+  "mcpServers": {
+    "argus": {
+      "command": "C:\\Program Files\\Argus\\argus.exe",
+      "args": ["--mcp"]
+    }
+  }
+}'
+          ></textarea>
+          <small class="hint">
+            支持 <code>{"mcpServers": {...}}</code>、直接给映射（<code>{"名字": {...}}</code>）以及带 <code>name</code> 的数组。
+            一次可以导入多个；<b>同名已存在的会按更新处理</b>，不会重建。
+            <code>command</code>/<code>args</code> 走 stdio，<code>url</code>/<code>headers</code> 走 http。
+          </small>
+        </label>
+        <div v-if="mcpJsonResult" class="mcp-json-result">
+          <div v-for="r in mcpJsonResult" :key="r.name" class="mcp-json-row" :class="{ bad: !r.ok }">
+            <code>{{ r.name }}</code>
+            <span>{{ r.error ? r.error : (r.updated ? '已更新' : '已新增') }}</span>
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <button class="btn" type="button" @click="mcpJsonOpen = false">取消</button>
+        <button class="btn primary" type="button" :disabled="mcpJsonBusy || !mcpJsonText.trim()" @click="importMcpJson">
+          {{ mcpJsonBusy ? '导入中…' : '导入' }}
+        </button>
+      </template>
+    </KModal>
+
+    <KModal
+      :open="mcpModalOpen"
+      :title="mcpForm.id ? '编辑 MCP 服务器' : '添加 MCP 服务器'"
+      board="panel"
+      tall
+      width="620px"
+      ef-width="1200"
+      @close="closeMcpForm"
+    >
       <div class="form">
         <div class="cfg">
           <label class="cfg-item">
             <span>名称</span>
-            <input class="k-input" v-model="mcpForm.name" placeholder="browser" />
+            <input class="k-input" v-model="mcpForm.name" placeholder="输入名称" />
           </label>
           <label class="cfg-item">
             <span>transport</span>
@@ -436,7 +675,7 @@ C:\Users\me\Documents'></textarea>
           </label>
           <label class="cfg-item">
             <span>cwd（可空，仅 stdio）</span>
-            <input class="k-input mono" v-model="mcpForm.cwd" placeholder="留空 = 继承 KHarness 的工作目录" />
+            <input class="k-input mono" v-model="mcpForm.cwd" placeholder="工作目录（可选）" />
           </label>
           <label class="cfg-item">
             <span>env（每行一条 KEY=VALUE，可空）</span>
@@ -456,19 +695,27 @@ BASE_URL=http://127.0.0.1:8000"></textarea>
             <small class="hint">也认 JSON 对象。<code>mcp-session-id</code> 不用手填，客户端会自动续用。</small>
           </label>
         </div>
-        <div class="row-actions">
-          <button class="k-btn sm" type="button" :disabled="mcpSaving" @click="saveMcp">
-            {{ mcpSaving ? '保存并连接…' : '保存并连接' }}
-          </button>
-          <button v-if="mcpForm.id" class="btn sm" type="button" @click="resetMcpForm">取消编辑</button>
-        </div>
       </div>
-    </section>
+      <template #footer>
+        <button class="btn" type="button" @click="closeMcpForm">取消</button>
+        <button class="btn primary" type="button" :disabled="mcpSaving" @click="saveMcp">
+          {{ mcpSaving ? '保存并连接…' : '保存并连接' }}
+        </button>
+      </template>
+    </KModal>
 
     <!-- 外观 -->
-    <section v-show="tab === 'appearance'" data-tab="appearance" class="card">
+    <section v-if="(tab === 'appearance' || searching)" :hidden="tab !== 'appearance'" data-tab="appearance" class="card">
       <h3>外观</h3>
       <div class="form">
+        <div v-if="themeState.id !== 'endfield'" class="field ui-style-field">
+          <span id="ui-style-label">界面风格</span>
+          <div class="ui-style-choices" role="group" aria-labelledby="ui-style-label">
+            <button v-for="style in UI_STYLES" :key="style.value" type="button" class="k-btn"
+              :class="{ primary: uiStyle === style.value }" :aria-pressed="uiStyle === style.value"
+              @click="setUiStyle(style.value)">{{ style.label }}</button>
+          </div>
+        </div>
         <div class="field">
           <span>主题</span>
           <div class="theme-grid">
@@ -491,16 +738,24 @@ BASE_URL=http://127.0.0.1:8000"></textarea>
             </button>
           </div>
         </div>
-        <label class="field">
-          <span>界面字体</span>
-          <KDropdown :items="fontList" v-model="fontChoice" placeholder="默认" block width="100%" @change="applyFont" />
+        <MaterialSettings />
+        <div class="appearance-option">
+          <label class="field line">
+            <input class="k-check" type="checkbox" :checked="prefs.pasteAsDocument" aria-describedby="paste-as-document-note" @change="savePref({ pasteAsDocument: $event.target.checked })" />
+            <span>长文本粘贴转为文档</span>
+          </label>
+          <p id="paste-as-document-note" class="field-note">超过 256 个字符时转为附件。本轮结束后删除临时文件；仅 Agent 模式可用。</p>
+        </div>
+        <label v-for="field in FONT_FIELDS" :key="field.id" class="field">
+          <span>{{ field.label }}</span>
+          <KDropdown :items="fontList" :model-value="fontChoices[field.id]" placeholder="默认" block width="100%" @update:model-value="saveFont(field.id, $event)" />
         </label>
         <label class="field">
           <span>消息区最大宽度</span>
           <KDropdown :items="widthItems" v-model="contentWidth" block width="100%" @change="applyWidth" />
         </label>
         <label class="field line">
-          <input class="k-check" type="checkbox" :checked="motionState.on" @change="onMotion($event.target.checked)" />
+          <input class="k-check" type="checkbox" :checked="motionState.enabled" @change="onMotion($event.target.checked)" />
           <span>{{ txt('settings.motion.label') }}</span>
           <span class="muted">{{ txt('settings.motion.note') }}</span>
         </label>
@@ -531,8 +786,8 @@ BASE_URL=http://127.0.0.1:8000"></textarea>
       </div>
     </section>
 
-    <!-- 实验室功能 -->
-    <section v-show="tab === 'lab'" data-tab="lab" class="card">
+    <!-- 实验室功能：暂时隐藏入口和页面（源码保留，SHOW_LAB 打开即可恢复） -->
+    <section v-if="SHOW_LAB && (tab === 'lab' || searching)" :hidden="tab !== 'lab'" data-tab="lab" class="card">
       <h3>实验室功能</h3>
       <div class="form">
         <label v-for="x in labsSimple" :key="x.key" class="k-row-card" style="display:flex;align-items:center;gap:12px">
@@ -545,16 +800,6 @@ BASE_URL=http://127.0.0.1:8000"></textarea>
           <button v-else type="button" class="k-switch" :class="{ on: labOn[x.key] }" @click.prevent="toggleLab(x.key)"></button>
         </label>
 
-        <!-- FULL-SEND 总闸：这一档太危险，默认连出现在审批下拉里的资格都没有，得先在这里点亮。
-             走服务端 settings（不是 localStorage 占位），因为真正放不放行是后端 decideApproval2 说了算。 -->
-        <div class="k-row-card" style="display:flex;align-items:center;gap:12px">
-          <div style="flex:1">
-            <div class="k-row-title">FULL-SEND 审批档</div>
-            <div class="k-row-desc">{{ txt('settings.lab.fullsend.desc') }}</div>
-          </div>
-          <button type="button" class="k-switch" :class="{ on: prefs.fullSend }" @click.prevent="toggleFullSendLab"></button>
-        </div>
-
         <!-- Computer Use：这一条不是占位，是真面板。总开关只在这里 ——
              后端已把 cu_* 那组工具从「工具」页隐藏了，别处再放一个开关只会两头打架。 -->
         <div class="k-row-card">
@@ -563,9 +808,9 @@ BASE_URL=http://127.0.0.1:8000"></textarea>
               <div class="k-row-title">Computer Use</div>
               <div class="k-row-desc">
                 {{ !cu.supported
-                  ? '本平台不可用：坐标引擎要 PowerShell + Win32 SendInput + UIA，netwright 也是 Windows 桌面自动化。'
+                  ? '仅 Windows 可用。'
                   : (cu.enabled
-                      ? 'AI 可以看屏、点窗口、动鼠标；每一步都要你批准（除非开「全部开放」）。'
+                      ? 'AI 可查看屏幕并操作鼠标、窗口；默认逐步批准。'
                       : txt('settings.lab.cu.desc')) }}
               </div>
             </div>
@@ -574,7 +819,7 @@ BASE_URL=http://127.0.0.1:8000"></textarea>
               class="k-switch"
               :class="{ on: cu.enabled }"
               :disabled="cuBusy || !cu.supported"
-              :title="!cu.supported ? '只有 Windows 可用' : (cu.enabled ? '关掉 Computer Use' : '打开 Computer Use')"
+              :title="!cu.supported ? '仅 Windows 可用' : (cu.enabled ? '关闭 Computer Use' : '启用 Computer Use')"
               @click.prevent="setComputerEnabled(!cu.enabled)"
             ></button>
             <button v-if="cu.enabled && cu.supported" class="link-btn" type="button" @click="cuOpen = !cuOpen">
@@ -602,9 +847,9 @@ BASE_URL=http://127.0.0.1:8000"></textarea>
             </div>
             <div class="row-actions">
               <button class="btn sm" type="button" :disabled="cuDetecting" @click="reDetectNetwright">
-                {{ cuDetecting ? '检测中…' : '重新检测 netwright' }}
+                {{ cuDetecting ? '检测中…' : '重新检测' }}
               </button>
-              <span class="muted">装完 netwright 点一下就行，不用重启。</span>
+              <span class="muted">安装后无需重启。</span>
             </div>
 
             <div class="cu-sec">引擎偏好</div>
@@ -614,10 +859,8 @@ BASE_URL=http://127.0.0.1:8000"></textarea>
             <div class="cu-line cu-danger-line">
               <div class="grow">
                 <div class="cu-k strong">全部开放（危险）</div>
-                <div class="k-row-desc">
-                  开了之后 AI 的整屏截图和一切操作都不再问你，直接落在这台电脑上：
-                  鼠标会真的动、窗口会真的关、输入框会真的打字，出错没有反悔的机会。
-                  重启后它<b>不会自动关</b>，只会在你下次进设置页时问一次。
+                <div class="k-row-desc" title="AI 的截图与全部操作不再请求批准，且无法撤销；重启后不会自动关闭，下次进入设置页会再次确认。">
+                  AI 全部操作免批准，直接作用于本机；出错无法撤销，重启后仍保持开启。
                 </div>
               </div>
               <button
@@ -638,18 +881,17 @@ BASE_URL=http://127.0.0.1:8000"></textarea>
                 @click="toggleHotkeyCapture"
               >
                 <i class="fas fa-key"></i>
-                {{ cuCapturing ? '请按下组合键 / 鼠标侧键…' : (cu.hotkey ? hotkeyDisplay(cu.hotkey) : '点这里录入快捷键') }}
+                {{ cuCapturing ? '按下组合键…' : (cu.hotkey ? hotkeyDisplay(cu.hotkey) : '录入快捷键') }}
               </button>
               <button v-if="cu.hotkey && !cuCapturing" class="btn sm" type="button" @click="clearHotkey">清除</button>
               <button v-if="cuCapturing" class="btn sm" type="button" @click="stopHotkeyCapture">取消</button>
               <span class="tag" :class="hotkeyActiveTag.class">{{ hotkeyActiveTag.text }}</span>
               <button class="link-btn" type="button" :disabled="hotkeyChecking" @click="checkHotkeyActive">
-                {{ hotkeyChecking ? '查中…' : '复查' }}
+                {{ hotkeyChecking ? '检查中…' : '复查' }}
               </button>
             </div>
-            <p class="field-note">
-              任意场合（别的程序在前台也算）按下就撤销 AI 的全部授权。
-              键盘组合要至少带 Ctrl / Alt / Shift / Win 一个修饰键；鼠标侧键（XButton1 / XButton2）可以单按。
+            <p class="field-note" title="任意场合按下即撤销全部授权（含其他程序在前台时）；F1–F16 可单独使用，其余键盘组合需含 Ctrl / Alt / Shift / Win 之一，鼠标侧键可单按。">
+              任意场合按下即撤销全部授权。
             </p>
             <p v-if="cuHotkeyNote" class="warn-text">{{ cuHotkeyNote }}</p>
 
@@ -704,90 +946,72 @@ BASE_URL=http://127.0.0.1:8000"></textarea>
           <p class="field-note">{{ txt('settings.lab.img.note') }}</p>
         </div>
 
-        <!-- AI 监工 / 托管：半废弃。功能没删，但入口收在这道闸后面 ——
-             关掉时右栏「监工」页签、/supervise 命令都没有，后端两条 run 路由也直接拒。 -->
-        <div class="k-row-card">
-          <div class="cu-head">
-            <div class="grow">
-              <div class="k-row-title">AI 监工 / 托管<span class="muted">　半废弃</span></div>
-              <div class="k-row-desc">
-                {{ prefs.supervisorOn
-                  ? '已打开：右栏「监工」页签和 /supervise 命令回来了。这条线不再继续维护，出问题先当已知风险看。'
-                  : '监工（跑 kh.checks.md 清单、给你派活给主智能体）与托管模式已半废弃，默认关闭。' }}
-              </div>
-            </div>
-            <button
-              type="button"
-              class="k-switch"
-              :class="{ on: prefs.supervisorOn }"
-              :title="prefs.supervisorOn ? '关掉监工入口' : '打开监工入口'"
-              @click.prevent="savePref({ supervisorOn: !prefs.supervisorOn })"
-            ></button>
-          </div>
-          <p class="field-note">
-            打开后多出来的是：右栏「监工」页签（三行控制台 + 跑清单）、输入框的 <span class="mono">/supervise</span> 命令、
-            以及后端 <span class="mono">/api/ai/supervise/run</span> 与 <span class="mono">/api/ai/hosted/run</span> 两条执行通道。
-            关掉只是收起入口，历史报告（<span class="mono">ai_supervise_runs</span> 与数据目录里的 supervise 报告）都还在，重新打开就看得见。
-          </p>
-        </div>
-
-        <!-- 多模型池「先点优先」：同样半废弃，入口收在这道闸后面（顶栏那颗开关早就没了，只剩 /pool 与 /mode auto） -->
-        <div class="k-row-card">
-          <div class="cu-head">
-            <div class="grow">
-              <div class="k-row-title">多模型池「先点优先」<span class="muted">　半废弃</span></div>
-              <div class="k-row-desc">
-                {{ prefs.poolOn
-                  ? '已打开：/pool 池选择器和 /mode auto 回来了，一轮里会按池序换模型重试。这条线不再继续维护，出问题先当已知风险看。'
-                  : '按池子里的顺序轮流点名、这个不行就跳下一个。已半废弃，默认关闭（每条会话只用它自己选中的那一个模型）。' }}
-              </div>
-            </div>
-            <button
-              type="button"
-              class="k-switch"
-              :class="{ on: prefs.poolOn }"
-              :title="prefs.poolOn ? '关掉模型池入口' : '打开模型池入口'"
-              @click.prevent="savePref({ poolOn: !prefs.poolOn })"
-            ></button>
-          </div>
-          <p class="field-note">
-            打开后多出来的是：输入框的 <span class="mono">/pool</span> 池选择器、<span class="mono">/mode auto</span> 开关，
-            以及一轮请求失败后按池序换下一个模型的那条通道。关掉只收起入口，池子内容不清空，重新打开还在。
-          </p>
-        </div>
       </div>
     </section>
 
     <!-- 关于 -->
-    <section v-show="tab === 'about'" data-tab="about" class="card">
+    <section v-if="(tab === 'about' || searching)" :hidden="tab !== 'about'" data-tab="about" class="card">
       <h3>关于 KHarness</h3>
       <div class="muted">{{ txt('settings.about.desc') }}</div>
-      <div class="row"><span class="muted">版本号</span><span class="mono">{{ versionLabel }}</span></div>
+      <div class="row">
+        <span class="muted">版本号</span>
+        <button type="button" class="version-click mono" :aria-label="`版本号 ${versionLabel}`" @click="onVersionClick">{{ versionLabel }}</button>
+      </div>
     </section>
 
-    <!-- 调试：只在开发版出现（判据就是上面那串版本号结尾带不带 d，正式包里这一整块不存在） -->
-    <section v-show="tab === 'about' && dbg.state.dev" data-tab="about" class="card">
-      <h3>调试<span class="muted">　仅开发版（{{ versionLabel }}）</span></h3>
+    <!-- 基于 KHarness 的 API 中转：总开关（默认关） -->
+    <section v-if="(tab === 'about' || searching)" :hidden="tab !== 'about'" data-tab="about" class="card">
+      <h3>基于 KHarness 的 API 中转</h3>
       <p class="muted">
-        这两颗键只在版本号带 <span class="mono">d</span> 的开发版出现，正式包里这一整块连通道都没有。
-        日志只存内存里最近 2000 行、重启即清，不落盘（里面会有真实的上游响应体）。
+        开启后，KHarness 会在本机（同时监听局域网）提供一个 OpenAI 兼容 API 中转服务，可在左侧「模型 → 中转」页面配置端口、API Key 与模型映射。默认关闭。
+      </p>
+      <div class="row relay-switch-row">
+        <div class="grow">
+          <div class="k-row-title">启用 API 中转</div>
+          <div class="k-row-desc">
+            {{ relayStore.state.enabled
+              ? (relayStore.state.listening ? `运行中 · 端口 ${relayStore.state.port}` : `已开启但服务未启动${relayStore.state.error ? '：' + relayStore.state.error : ''}`)
+              : '关闭状态，不监听任何端口' }}
+          </div>
+        </div>
+        <button
+          type="button"
+          class="k-switch"
+          :class="{ on: relayStore.state.enabled }"
+          :disabled="relayBusy"
+          aria-label="启用 API 中转"
+          @click="toggleRelay(!relayStore.state.enabled)"
+        ></button>
+      </div>
+      <p v-if="relayStore.state.enabled && relayStore.state.error" class="warn-text">{{ relayStore.state.error }}</p>
+      <div v-if="relayStore.state.enabled" class="row-actions">
+        <button class="btn sm" type="button" @click="$router.push('/relay')">打开中转页面</button>
+      </div>
+    </section>
+
+    <!-- 调试：连点版本号五次临时开启，下次启动恢复隐藏 -->
+    <section v-if="(tab === 'about' || searching) && dbg.state.dev" :hidden="tab !== 'about'" data-tab="about" class="card">
+      <h3>调试<span class="muted">　本次启动已开启（重启后自动隐藏）</span></h3>
+      <p class="muted">
+        在关于页连续点击版本号五次可重新开启，下次启动自动隐藏。
+        日志仅存内存（最近 2000 行），重启清空；其中包含真实上游响应内容。
       </p>
       <div class="row dbg-row">
         <button class="btn" type="button" @click="dbg.open()">
           <i class="fas fa-terminal"></i> LogOutput
         </button>
-        <span class="muted">日志悬浮窗：实时的后台输出、进来的请求、每一趟上游调用，可筛选 / 复制 / 清空。</span>
+        <span class="muted">日志悬浮窗：后台输出、请求与上游调用，可筛选、复制、清空。</span>
       </div>
       <div class="row dbg-row">
         <button class="btn" type="button" @click="openDevTools">
           <i class="fas fa-code"></i> DevTools
         </button>
-        <span class="muted">弹出这扇窗的开发者工具（Console / 元素 / 网络），用来看界面侧的报错与控件。</span>
+        <span class="muted">打开 DevTools（Console / 元素 / 网络），用于排查界面报错。</span>
       </div>
     </section>
 
     <!-- 数据库：桌面端与仓库端之间不自动搬，只有这两个口子 -->
-    <section v-show="tab === 'about'" data-tab="about" class="card">
+    <section v-if="(tab === 'about' || searching)" :hidden="tab !== 'about'" data-tab="about" class="card">
       <h3>数据库</h3>
       <div class="row"><span class="muted">位置</span><span class="mono">{{ dbInfo.path || '—' }}</span></div>
       <div class="row">
@@ -807,7 +1031,7 @@ BASE_URL=http://127.0.0.1:8000"></textarea>
       <div class="row-actions">
         <a class="k-btn sm" :href="exportUrl" download>导出数据库</a>
         <button class="btn sm" type="button" :disabled="importing" @click="pickImportFile">
-          {{ importing ? '上传校验中…' : '导入数据库' }}
+          {{ importing ? '校验中…' : '导入数据库' }}
         </button>
         <button v-if="canRestart" class="btn sm" type="button" :disabled="importing || !dbInfo.pending" @click="restartNow">
           重启并应用
@@ -827,7 +1051,7 @@ BASE_URL=http://127.0.0.1:8000"></textarea>
         <div v-if="loc.error" class="row"><span class="muted">读取失败</span><span class="warn-text">{{ loc.error }}</span></div>
         <div class="row-actions">
           <button class="btn sm" type="button" :disabled="locBusy" @click="chooseDbDir">
-            {{ locBusy ? '处理中…' : '选择目录并迁移…' }}
+            {{ locBusy ? '处理中…' : '选择目录并迁移' }}
           </button>
           <button class="btn sm" type="button" :disabled="!loc.needsRestart && !loc.reset_pending" @click="restartNow">重启并生效</button>
         </div>
@@ -841,7 +1065,7 @@ BASE_URL=http://127.0.0.1:8000"></textarea>
     </section>
 
     <!-- 恢复出厂设置：清库不可逆，所以逐字确认 + 三次点击，误触不了 -->
-    <section v-show="tab === 'about'" data-tab="about" class="card">
+    <section v-if="(tab === 'about' || searching)" :hidden="tab !== 'about'" data-tab="about" class="card">
       <h3>恢复出厂设置</h3>
       <template v-if="isDesktop">
         <div v-if="loc.reset_pending" class="row">
@@ -861,18 +1085,17 @@ BASE_URL=http://127.0.0.1:8000"></textarea>
         </div>
         <div class="row-actions">
           <button class="btn sm danger" type="button" :disabled="!factoryArmed || factoryBusy" @click="factoryConfirm">
-            {{ factoryBusy ? '正在排定…' : factoryArmed ? `确认恢复出厂（第 ${Math.min(factoryClicks + 1, 3)}/3 次）` : '先逐字输入确认语' }}
+            {{ factoryBusy ? '正在排定…' : factoryArmed ? `确认恢复出厂（第 ${Math.min(factoryClicks + 1, 3)}/3 次）` : '输入确认语' }}
           </button>
           <button v-if="factoryClicks" class="btn sm" type="button" @click="resetFactoryFlow">重新开始</button>
         </div>
         <p v-if="factoryPhrase && !factoryArmed" class="muted">输入的文字和确认语不一致，按钮还点不动。</p>
       </template>
       <p v-else class="muted">
-        这项只在桌面端开放：清库要由外壳带着本机 token 走后端接口，网页端不给这个口子。
+        仅桌面端可用。
       </p>
     </section>
-      </div>
-    </Transition>
+    </div>
 
     <AgentsEditor
       :open="gpOpen"
@@ -882,24 +1105,12 @@ BASE_URL=http://127.0.0.1:8000"></textarea>
       @saved="onPromptSaved"
     />
 
-    <!-- 「全部开放」重启后不会自己关（后端刻意留着这个状态），所以进设置页问一次。
-         ack 过就不再问；关掉之后也不再问 —— 两个按钮都会调 /open-all/ack。 -->
-    <KModal :open="cuAckOpen" title="上次重启前「全部开放」是开着的" width="460px" @close="ackKeepOpen">
-      <p class="muted cu-ack-text">
-        Computer Use 的「全部开放」仍在生效：AI 的整屏截图和所有操作都不经过你批准，
-        鼠标、键盘、窗口都归它直接动。它不会因为你重启了 KHarness 就自己关掉。
-      </p>
-      <p class="muted cu-ack-text">现在要不要关掉？关掉后每次操作仍会先问你。</p>
-      <template #footer>
-        <button class="k-btn ghost sm" type="button" @click="ackKeepOpen">保持开启</button>
-        <button class="k-btn danger sm" type="button" @click="ackTurnOff">立即关闭</button>
-      </template>
-    </KModal>
   </div>
 </template>
 
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { useRoute } from 'vue-router';
 import { aiApi, settingsApi } from '../../api';
 import { toast } from '../../stores/toast';
 import { txt } from '../../copy';
@@ -910,9 +1121,14 @@ import KDropdown from '../../ui/KDropdown.vue';
 import KModal from '../../ui/KModal.vue';
 import EfSearch from '../../ui/EfSearch.vue';
 import AgentsEditor from '../../ui/AgentsEditor.vue';
+import MaterialSettings from './MaterialSettings.vue';
+import { APPROVAL_MODES as approvalChoices, approvalLabels, approvalHelp, exemptionWarning } from '../../utils/approval-modes';
+import { FONT_FIELDS, fontChoices, saveFont } from '../../stores/fonts';
 import { visibleThemes, themeState, setTheme, labFlags, setLabFlag } from '../../stores/theme';
+import { UI_STYLES, uiStyle, setUiStyle } from '../../stores/ui-style';
 import { motionState, setMotion } from '../../stores/motion';
 import { uiPrefs } from '../../stores/prefs';
+import { relayStore } from '../../stores/relay';
 import { soundApproval } from '../../utils/sound';
 import { promptDialog } from '../../stores/prompt';
 import { confirmDialog } from '../../stores/confirm';
@@ -920,6 +1136,7 @@ import { debugLog as dbg } from '../../stores/debuglog';
 import { isImeComposing } from '../../utils/ime';
 import { bootReplay } from '../../utils/boot';
 
+const SHOW_LAB = false; // 实验室入口/页面暂时隐藏；页面源码保留，改回 true 即可恢复
 const tabs = [
   { id: 'general', label: '常规' },
   { id: 'security', label: '安全' },
@@ -927,10 +1144,16 @@ const tabs = [
   { id: 'tools', label: '工具' },
   { id: 'mcp', label: 'MCP' },
   { id: 'appearance', label: '外观' },
-  { id: 'lab', label: '实验室' },
+  ...(SHOW_LAB ? [{ id: 'lab', label: '实验室' }] : []),
   { id: 'about', label: '关于' },
 ];
+const route = useRoute();
 const tab = ref('general');
+function applyQueryTab() {
+  const q = String(route?.query?.tab || '');
+  if (q && tabs.some((t) => t.id === q)) tab.value = q;
+}
+watch(() => route?.query?.tab, applyQueryTab);
 
 /* ---------- 条目级搜索（#220） ----------
    索引直接从已挂载的 DOM 里长出来，不维护第二份清单（那份必和页面脱节）。
@@ -938,6 +1161,8 @@ const tab = ref('general');
    标题取整行文字的前 80 字，分区名取卡片自己的标题 —— 两者都参与匹配。 */
 const pageEl = ref(null);
 const setQuery = ref('');
+const searching = computed(() => !!setQuery.value.trim());
+const searchDataPending = ref(false);
 
 function rowIndex() {
   const root = pageEl.value;
@@ -960,9 +1185,13 @@ function rowIndex() {
   return out;
 }
 
-const setHits = computed(() => {
+/* 搜索索引是从 DOM 里长出来的，而分区现在是「按需渲染」（平时只建当前 tab，
+   搜索时靠 setQuery 把全部建出来）—— DOM 更新是异步的，所以这里不能写 computed：
+   得等 nextTick 之后再去读，否则永远搜不到别的分区里的项。 */
+const setHits = ref([]);
+function scanHits() {
   const q = setQuery.value.trim().toLowerCase();
-  if (q.length < 1) return [];
+  if (q.length < 1) { setHits.value = []; return; }
   const rows = rowIndex();
   const hit = [];
   for (const r of rows) {
@@ -976,17 +1205,19 @@ const setHits = computed(() => {
     if (hit.length > 40) break;
   }
   hit.sort((a, b) => a.score - b.score);
-  return hit.slice(0, 12);
-});
+  setHits.value = hit.slice(0, 12);
+}
+watch(setQuery, async () => { await nextTick(); scanHits(); });
 
 async function gotoSetting(h) {
-  if (!h.el.isConnected) { setQuery.value = ''; return toast('这条设置当前不可用（可能被某个开关关掉了）', 'warn'); }
+  if (!h.el.isConnected) { scanHits(); return; }
   tab.value = h.tab;
+  setQuery.value = '';
   await nextTick();
-  h.el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  if (!h.el.isConnected || tab.value !== h.tab) return;
+  h.el.scrollIntoView({ behavior: motionState.on ? 'smooth' : 'instant', block: 'center' });
   h.el.classList.add('set-flash');
   setTimeout(() => h.el.classList.remove('set-flash'), 1600);
-  setQuery.value = '';
 }
 
 const shell = ref('');
@@ -1000,15 +1231,14 @@ const cmdTimeout = ref(null);
 const defaultContext = ref(null);
 // 自动压缩阈值（占上下文窗口的百分比）。以前后端写死 80%，这里没有出口
 const compressThreshold = ref(null);
+// 上游响应超时（秒）：undici 的 headers/body 超时，默认 600 秒，改完立即重建连接池生效
+const upstreamTimeout = ref(null);
 const rlRetryMax = ref(null);
 const gwRetryMax = ref(null);
+const timeoutRetryMax = ref(null);
 // 读到过一次才准保存（那颗按钮在没读到之前是灰的，别让人对着空框点保存）
 const upstreamReady = ref(false);
 const approvalMode = ref('default');
-// FULL-SEND 要实验室总闸开着才摆出来（和会话下拉、控制台同一判据）
-const approvalChoices = computed(() =>
-  (uiPrefs.state.fullSend ? ['default', 'strict', 'exempt', 'fullsend'] : ['default', 'strict', 'exempt'])
-);
 const secretForm = ref('');
 const secrets = ref([]);
 const permMeta = ref({ kinds: [], lists: [], matches: [] });
@@ -1017,10 +1247,25 @@ const permTestForm = reactive({ tool: 'run_command', command: '', paths: '', tex
 const permTestResult = ref(null);
 const perms = ref([]);
 const skillName = ref('');
+const skillDescription = ref('');
 const skillBody = ref('');
+const skillFilename = ref('');
+const skillBusy = ref(false);
+const skillQ = ref('');
 const skills = ref([]);
+/** 技能名/描述/来源三者任一命中即留下 —— 外部技能一多，19 条列表不筛就找不到 */
+const filteredSkills = computed(() => {
+  const q = skillQ.value.trim().toLowerCase();
+  if (!q) return skills.value;
+  return skills.value.filter((s) => `${s.name || ''} ${s.description || ''} ${s.source || ''}`.toLowerCase().includes(q));
+});
+/** 来源徽章配色：内置灰、自定义黄、外部蓝，一眼分得清哪些是别人装的 */
+function srcClass(s) {
+  if (s.source === '自定义') return 'own';
+  if (s.source === '外部') return 'ext';
+  return 'builtin';
+}
 const tools = ref([]);
-const fontChoice = ref(localStorage.getItem('nu_font') || '');
 // 内置几套是「搭配好的栈」（中英回退都写在里面），系统字体表另外并进来 —— 见下面 sysFontItems。
 const BUILTIN_FONTS = [
   { value: '', label: '默认' },
@@ -1047,12 +1292,6 @@ async function loadSystemFonts() {
     const r = await api.systemFonts({});
     if (r && r.ok && Array.isArray(r.fonts)) sysFonts.value = r.fonts;
   } catch (e) { /* 枚举失败就只剩内置那几套，不报错打扰 */ }
-}
-
-function applyFont() {
-  localStorage.setItem('nu_font', fontChoice.value);
-  if (fontChoice.value) document.documentElement.style.setProperty('--font', fontChoice.value);
-  else document.documentElement.style.removeProperty('--font');
 }
 
 const contentWidth = ref(localStorage.getItem('nu_w') || '860');
@@ -1085,24 +1324,6 @@ function toggleLab(k) {
   if (!setLabFlag(k, !labOn[k])) toast(`实验室开关没写进去：${k}`, 'warn');
 }
 
-/* FULL-SEND 总闸：开它要过一次确认（这一档跳过一切审批与越级面），关它不用（往安全方向走不该设卡）。 */
-async function toggleFullSendLab() {
-  const to = !prefs.fullSend;
-  if (to) {
-    const okGo = await confirmDialog(
-      '打开 FULL-SEND 审批档？\n\n'
-      + '这只是让审批下拉里多出这一项，选中的会话才会生效。生效的会话里：任何操作直接执行、不弹卡，'
-      + '权限黑名单 / 高权限底线（关机重启、盘符与系统目录、全屏截取）/ Computer Use 放行 / 项目根与工作目录边界全部跳过。'
-      + 'KHarness 自己的数据目录仍然挡着。\n\n'
-      + 'AI 可以在你这台电脑上做任何它能做的事，出问题不会再有人来拦它。',
-      { title: '启用 FULL-SEND', danger: true, okText: '开启这一档' }
-    );
-    if (!okGo) return;
-  }
-  await savePref({ fullSend: to });
-  if (!to) toast('已关掉 FULL-SEND：用过它的会话自动降回「默认审批」', 'success');
-}
-
 /* ---------------- Computer Use（实验室 → 面板） ----------------
    状态一律以服务端 /state 为准，本地只留「面板开没开」这种视觉状态。
    netwright 是上位引擎（用户自装），没装后端自动全程走坐标引擎 —— 前端不做选择判断，只如实显示。 */
@@ -1117,7 +1338,6 @@ const cu = ref({
   hotkey: '',
   last_stop_ts: '',
   last_stop_reason: '',
-  open_pending_ack: false,
 });
 // 默认展开。这里曾经默认 false，于是「上次已经打开过总开关」的人一进实验室就只剩一颗亮着的开关、
 // 配置项全藏起来（只有点开关那一下会置 true），刷新或换页回来必定复现。
@@ -1125,9 +1345,7 @@ const cuOpen = ref(true);
 const cuBusy = ref(false);
 const cuError = ref('');
 const cuDetecting = ref(false);
-const cuAckOpen = ref(false);
-// 重启警告只问一次：切来切去反复弹同一句「要不要关掉」比不弹还烦人
-const cuAckAsked = ref(false);
+/* 「全部开放」不再弹确认提示，直接开关。 */
 const CU_ENGINES = [
   { value: 'auto', label: '自动（有 netwright 先用它，失败降级坐标）' },
   { value: 'coords', label: '只用坐标引擎（会真的动鼠标）' },
@@ -1154,11 +1372,6 @@ async function loadComputerState() {
     const s = await aiApi.computerState();
     if (s) cu.value = { ...cu.value, ...s, netwright: { status: 'unknown', error: '', tools: 0, ...(s.netwright || {}) } };
     cuError.value = '';
-    // 重启后「全部开放」还开着：后端置了待确认标记，这里问一次（ack 之后不再弹）
-    if (cu.value.open_pending_ack && !cuAckAsked.value) {
-      cuAckAsked.value = true;
-      cuAckOpen.value = true;
-    }
     // 设过快捷键 + 引擎在跑：这一趟顺手问一次钩子状态，别让人对着「未检测」自己猜
     if (cu.value.enabled && cu.value.hotkey && cu.value.daemon && !hotkeyProbed) checkHotkeyActive();
   } catch (e) {
@@ -1193,26 +1406,6 @@ async function setComputerOpenAll(on) {
     cuError.value = errFull(e, '「全部开放」设置失败');
   } finally {
     cuBusy.value = false;
-  }
-}
-
-/** 重启警告的两个出口都算「看过了」，否则每次进设置页都要重弹 */
-async function ackKeepOpen() {
-  cuAckOpen.value = false;
-  try {
-    await aiApi.computerAckOpenAll();
-    cu.value.open_pending_ack = false;
-  } catch (e) { /* 确认没写进去，下次进来再问一次就是了 */ }
-}
-async function ackTurnOff() {
-  cuAckOpen.value = false;
-  try {
-    await aiApi.computerSetOpenAll(false);
-    await aiApi.computerAckOpenAll();
-    await loadComputerState();
-    toast('已关闭全部开放，操作会重新问你', 'success', 2600);
-  } catch (e) {
-    cuError.value = errFull(e, '关闭「全部开放」失败');
   }
 }
 
@@ -1276,11 +1469,10 @@ const CU_MOD_ORDER = [['ctrl', 'ctrlKey'], ['alt', 'altKey'], ['shift', 'shiftKe
 /** 事件 → spec 字符串（小写、+ 连接）。拼不出来就回空串 + 一句为什么不行 */
 function cuSpecFromEvent(e) {
   const mods = CU_MOD_ORDER.filter(([, prop]) => e[prop]).map(([n]) => n);
-  const main = CU_KEY_MAP[e.key]
-    || (/^F([1-9]|1[0-6])$/i.test(e.key || '') ? `f${e.key.slice(1).toLowerCase()}` : '')
-    || (/^[a-z0-9]$/i.test(e.key || '') ? e.key.toLowerCase() : '');
+  const fn = /^F([1-9]|1[0-6])$/i.test(e.key || '') ? `f${e.key.slice(1).toLowerCase()}` : '';
+  const main = CU_KEY_MAP[e.key] || fn || (/^[a-z0-9]$/i.test(e.key || '') ? e.key.toLowerCase() : '');
   if (!main) return { spec: '', why: '' };
-  if (!mods.length) return { spec: '', why: '键盘快捷键要至少带上 Ctrl / Alt / Shift / Win 一个修饰键，否则整机那个键就没用了' };
+  if (!mods.length && !fn) return { spec: '', why: '键盘快捷键要至少带上 Ctrl / Alt / Shift / Win 一个修饰键（F1–F16 可单独设），否则整机那个键就没用了' };
   return { spec: [...mods, main].join('+'), why: '' };
 }
 
@@ -1341,6 +1533,8 @@ const HOTKEY_NAME = {
   backspace: 'Backspace', delete: 'Delete', insert: 'Insert', home: 'Home', end: 'End',
   pageup: 'PgUp', pagedown: 'PgDn', up: '↑', down: '↓', left: '←', right: '→',
   printscreen: 'PrtSc', xbutton1: '鼠标侧键1', xbutton2: '鼠标侧键2',
+  f1: 'F1', f2: 'F2', f3: 'F3', f4: 'F4', f5: 'F5', f6: 'F6', f7: 'F7', f8: 'F8',
+  f9: 'F9', f10: 'F10', f11: 'F11', f12: 'F12', f13: 'F13', f14: 'F14', f15: 'F15', f16: 'F16',
 };
 function hotkeyDisplay(spec) {
   return String(spec || '').split('+').filter(Boolean).map((p) => HOTKEY_NAME[p] || (p.length === 1 ? p.toUpperCase() : p)).join(' + ');
@@ -1431,7 +1625,6 @@ async function emergencyStop() {
   }
 }
 
-watch(tab, (v) => { if (v === 'lab') loadComputerState(); });
 // 离开设置页：还在监听就把全局键监听摘掉（否则整台机器的按键都被这里吃掉），探测的延时也一并清掉
 onUnmounted(() => {
   stopHotkeyCapture();
@@ -1543,18 +1736,53 @@ const widthItems = [
   { value: '1000', label: '宽松 1000px' },
 ];
 
+// 分区各自读数：常规设置不等工具/MCP，也不触发字体枚举或数据库统计。
+// tools 同时被 MCP 页和搜索使用，同一次请求共用结果；失败后下次进入仍可重试。
+const sectionLoads = new Map();
+function loadOnce(key, loader) {
+  if (!sectionLoads.has(key)) {
+    sectionLoads.set(key, Promise.resolve().then(loader).catch((e) => {
+      sectionLoads.delete(key);
+      toastErr(e, `${key}读取失败`);
+    }));
+  }
+  return sectionLoads.get(key);
+}
+
+function loadSection(id) {
+  if (id === 'security') return loadOnce('安全设置', loadSecurity);
+  if (id === 'skills') return loadOnce('技能', loadSkills);
+  if (id === 'tools' || id === 'mcp') {
+    const toolsRequest = loadOnce('工具列表', loadTools);
+    return id === 'tools' ? toolsRequest : Promise.all([toolsRequest, loadOnce('MCP 列表', () => loadMcp(true))]);
+  }
+  if (id === 'appearance') return loadOnce('外观设置', () => Promise.all([loadWhale(), loadSystemFonts()]));
+  if (id === 'about') return Promise.all([loadOnce('版本信息', loadAppInfo), loadOnce('数据目录', loadLoc), loadOnce('数据库信息', () => loadDbInfo(true))]);
+  if (id === 'lab') return loadComputerState();
+}
+
+watch(tab, loadSection);
+// 只有动态列表需要为全局搜索补数据。查询改变或清空后，不发布上一代的搜索结果。
+watch(searching, async (active, _, onCleanup) => {
+  searchDataPending.value = active;
+  if (!active) return;
+  let stale = false;
+  onCleanup(() => { stale = true; });
+  await Promise.all(['security', 'skills', 'mcp'].map(loadSection));
+  await nextTick();
+  if (stale) return;
+  searchDataPending.value = false;
+  scanHits();
+});
+
 onMounted(() => {
-  applyFont();
+  applyQueryTab();
   applyWidth();
-  loadAll();
-  loadDbInfo();
-  loadLoc();
+  loadGeneral();
   loadGlobalPrompt();
-  loadWhale();
-  loadSystemFonts();
-  loadAppInfo();
-  // Computer Use 的状态进页面就读一次：总开关摆在哪都要看得见，重启警告也要靠它
+  if (tab.value !== 'general') loadSection(tab.value);
   loadComputerState();
+  relayStore.load();
 });
 
 // 关于页要显示真实版本号：服务端才知道眼下跑的是装机版还是源码版（非正式版带 d 后缀）
@@ -1563,6 +1791,39 @@ async function loadAppInfo() {
   try { appInfo.value = await settingsApi.appInfo(); } catch (e) { appInfo.value = null; }
 }
 const versionLabel = computed(() => (appInfo.value && appInfo.value.display) || '读取失败');
+
+/* 连续点击版本号五次（相邻两次间隔不超过 1 秒）临时开启调试功能；下次启动自动隐藏。 */
+let versionClicks = 0;
+let lastVersionClick = 0;
+async function onVersionClick() {
+  const now = Date.now();
+  if (now - lastVersionClick > 1000) versionClicks = 0;
+  lastVersionClick = now;
+  versionClicks += 1;
+  if (versionClicks < 5) return;
+  versionClicks = 0;
+  try {
+    await settingsApi.debugUnlock();
+  } catch (e) {
+    return toastErr(e, '开启调试功能失败');
+  }
+  dbg.setDev(true, versionLabel.value);
+  toast('调试功能已开启（仅本次启动有效）', 'success', 3000);
+}
+
+const relayBusy = ref(false);
+async function toggleRelay(on) {
+  relayBusy.value = true;
+  try {
+    const st = await aiApi.relaySetEnabled(!!on);
+    relayStore.apply(st);
+    toast(on ? 'API 中转已开启' : 'API 中转已关闭', 'success', 2400);
+  } catch (e) {
+    toastErr(e, on ? '开启 API 中转失败' : '关闭 API 中转失败');
+  } finally {
+    relayBusy.value = false;
+  }
+}
 
 /**
  * DevTools：桌面端让外壳开这一扇窗自己的开发者工具（页面自己开不了）。
@@ -1579,62 +1840,62 @@ function openDevTools() {
   }).catch((e) => toast(`DevTools 没打开：${e?.message || e}`, 'error', 6000));
 }
 
-async function loadAll() {
-  // 逐项独立加载：任何一项失败都要说出来，别静默用默认值盖住真值
-  const bad = [];
-  try {
-    const sh = await aiApi.getShell();
-    const rawCands = sh?.candidates || [];
-    // 保留服务端给的中文名（PowerShell 5 / Git Bash / WSL Bash…），别只按文件名推，否则两个 bash 同名
-    shellCandidates.value = (Array.isArray(rawCands) ? rawCands : [])
-      .map((c) => (typeof c === 'object' && c ? { value: shellVal(c), label: c.label || '' } : { value: shellVal(c), label: '' }))
-      .filter((c) => c.value);
-    // 服务端字段是 current（早期写成 shell，导致回显永远落到第一个候选）
-    const cur = shellVal(sh?.current || sh?.shell || '');
-    shell.value = cur || shellCandidates.value[0]?.value || '';
-    // 当前值不在候选里 = 用户自己填的路径，回填到「自定义 Shell 路径」里，别让输入框显示成空白
-    shellCustom.value = cur && !shellCandidates.value.some((c) => c.value === cur) ? cur : '';
-  } catch { bad.push('Shell'); }
-  try {
-    const st = await settingsApi.getAll();
-    // 键不在（或值不是数）就留 null：那是「服务端还没存过这一项」，不是「值为 0」
-    const num = (v) => { const n = Number(v); return v === undefined || v === null || v === '' || !Number.isFinite(n) ? null : n; };
-    cmdTimeout.value = num(st?.cmd_timeout_seconds);
-    defaultContext.value = num(st?.default_context_limit);
-    rlRetryMax.value = num(st?.rl_retry_max);
-    compressThreshold.value = num(st?.compress_threshold);
-    gwRetryMax.value = num(st?.gw_retry_max);
-    upstreamReady.value = true;
-  } catch { bad.push('上游设置'); }
-  try {
-    const am = await aiApi.getApprovalMode();
-    approvalMode.value = (am?.mode === 'fullsend' && !uiPrefs.state.fullSend) ? 'default' : (am?.mode || 'default');
-  } catch { bad.push('审批模式'); }
-  try {
-    const s = await aiApi.getSecrets();
-    secrets.value = Array.isArray(s) ? s : (s?.rules || []);
-  } catch { bad.push('脱敏规则'); }
-  try {
-    // 权限接口返回 {rules, kinds, lists, matches}，直接当数组用会永远是空表
-    const pr = await aiApi.getPermissions();
-    perms.value = Array.isArray(pr) ? pr : (pr?.rules || []);
-    permMeta.value = {
-      kinds: pr?.kinds || ['command', 'path', 'keyword', 'tool'],
-      lists: pr?.lists || ['black', 'white'],
-      matches: pr?.matches || ['exact', 'prefix', 'regex', 'contains'],
-    };
-  } catch { bad.push('权限规则'); }
-  try {
-    const sk = await aiApi.getSkills();
-    skills.value = Array.isArray(sk) ? sk : (sk?.list || []);
-  } catch { bad.push('技能'); }
-  try {
-    await loadTools();
-  } catch { bad.push('工具'); }
-  try {
-    await loadMcp();
-  } catch { bad.push('MCP'); }
-  if (bad.length) toast(`部分设置读取失败：${bad.join('、')}（显示的可能是默认值）`, 'warn', 5000);
+async function loadGeneral() {
+  await Promise.all([
+    loadShell().catch((e) => toastErr(e, 'Shell 设置读取失败')),
+    settingsApi.getAll().then(applyUpstream).catch((e) => toastErr(e, '上游设置读取失败')),
+  ]);
+}
+
+async function loadShell() {
+  const sh = await aiApi.getShell();
+  const rawCands = sh?.candidates || [];
+  shellCandidates.value = (Array.isArray(rawCands) ? rawCands : [])
+    .map((c) => (typeof c === 'object' && c ? { value: shellVal(c), label: c.label || '' } : { value: shellVal(c), label: '' }))
+    .filter((c) => c.value);
+  const cur = shellVal(sh?.current || sh?.shell || '');
+  shell.value = cur || shellCandidates.value[0]?.value || '';
+  shellCustom.value = cur && !shellCandidates.value.some((c) => c.value === cur) ? cur : '';
+}
+
+function applyUpstream(st) {
+  // 未设置不是 0，保存时仍只提交实际填写的数字。
+  const num = (v) => { const n = Number(v); return v === undefined || v === null || v === '' || !Number.isFinite(n) ? null : n; };
+  cmdTimeout.value = num(st?.cmd_timeout_seconds);
+  defaultContext.value = num(st?.default_context_limit);
+  rlRetryMax.value = num(st?.rl_retry_max);
+  compressThreshold.value = num(st?.compress_threshold);
+  upstreamTimeout.value = num(st?.upstream_timeout_sec);
+  gwRetryMax.value = num(st?.gw_retry_max);
+  timeoutRetryMax.value = num(st?.upstream_timeout_retry_max);
+  upstreamReady.value = true;
+}
+
+function loadSecurity() {
+  return Promise.all([
+    loadOnce('审批模式', async () => {
+      const am = await aiApi.getApprovalMode();
+      approvalMode.value = am?.mode || 'default';
+    }),
+    loadOnce('脱敏规则', async () => {
+      const s = await aiApi.getSecrets();
+      secrets.value = Array.isArray(s) ? s : (s?.rules || []);
+    }),
+    loadOnce('权限规则', async () => {
+      const pr = await aiApi.getPermissions();
+      perms.value = Array.isArray(pr) ? pr : (pr?.rules || []);
+      permMeta.value = {
+        kinds: pr?.kinds || ['command', 'path', 'keyword', 'tool'],
+        lists: pr?.lists || ['black', 'white'],
+        matches: pr?.matches || ['exact', 'prefix', 'regex', 'contains'],
+      };
+    }),
+  ]);
+}
+
+async function loadSkills() {
+  const sk = await aiApi.getSkills();
+  skills.value = Array.isArray(sk) ? sk : (sk?.list || []);
 }
 
 /** 工具清单（含 MCP 发现出来的）；启用/删除 MCP 服务器后要重新拉一次 */
@@ -1655,15 +1916,15 @@ const prefs = uiPrefs.state;
 async function savePref(patch) {
   if (patch.compressKeep !== undefined) patch.compressKeep = Math.min(50, Math.max(0, Math.round(Number(patch.compressKeep) || 0)));
   if (patch.approvalTimeout !== undefined) patch.approvalTimeout = Math.min(3600, Math.max(30, Math.round(Number(patch.approvalTimeout) || 180)));
-  if (patch.volume !== undefined) patch.volume = Math.min(1, Math.max(0, Number(patch.volume) || 0));
+  if (patch.volume !== undefined) patch.volume = Math.min(2, Math.max(0, Number(patch.volume) || 0));
   if (patch.imgMaxSide !== undefined) patch.imgMaxSide = Math.min(8192, Math.max(0, Math.round(Number(patch.imgMaxSide) || 0)));
   if (patch.repeatBreak !== undefined) patch.repeatBreak = Math.min(20, Math.max(2, Math.round(Number(patch.repeatBreak) || 3)));
   // 0 是有效值（不限），不能像上面那几条一样用 || 兜默认数，否则「填 0」会被吃回 5
   if (patch.agentParallel !== undefined) {
     const n = Math.round(Number(patch.agentParallel));
-    patch.agentParallel = Number.isFinite(n) ? Math.min(50, Math.max(0, n)) : 5;
+    patch.agentParallel = Number.isFinite(n) ? Math.min(50, Math.max(0, n)) : 0;
   }
-  if (patch.stallMin !== undefined) patch.stallMin = Math.min(2000, Math.max(60, Math.round(Number(patch.stallMin) || 240)));
+  if (patch.stallMin !== undefined) patch.stallMin = Math.min(2000, Math.max(60, Math.round(Number(patch.stallMin) || 180)));
   const okk = await uiPrefs.save(patch);
   if (okk && patch.volume !== undefined && patch.sound !== false) soundApproval();
   return okk;
@@ -1733,7 +1994,7 @@ async function saveUpstream() {
   // 想真的设成 0（不限）就明明白白填 0，那是有效值，不是空。
   const payload = {};
   for (const [key, val] of [['cmd_timeout_seconds', cmdTimeout.value], ['default_context_limit', defaultContext.value],
-    ['compress_threshold', compressThreshold.value], ['rl_retry_max', rlRetryMax.value], ['gw_retry_max', gwRetryMax.value]]) {
+    ['compress_threshold', compressThreshold.value], ['upstream_timeout_sec', upstreamTimeout.value], ['rl_retry_max', rlRetryMax.value], ['gw_retry_max', gwRetryMax.value], ['upstream_timeout_retry_max', timeoutRetryMax.value]]) {
     if (val !== null && val !== undefined && String(val).trim() !== '') payload[key] = Number(val);
   }
   if (!Object.keys(payload).length) {
@@ -1751,6 +2012,7 @@ async function saveUpstream() {
       return toastErr(new Error(`提交：${JSON.stringify(payload)}；读回：${got}`),
         txt('settings.notStored', { keys: miss.join('、') }), 8000, { where: 'settings.saveUpstream' });
     }
+    applyUpstream(st);
   } catch (e) {
     return toastErr(e, '上游设置保存失败');
   }
@@ -1765,18 +2027,15 @@ async function saveUpstream() {
   if (cmdTimeout.value !== null) localStorage.setItem('nu_cmd_timeout', String(cmdTimeout.value));
   if (defaultContext.value !== null) localStorage.setItem('nu_ctx', String(defaultContext.value));
   if (rlRetryMax.value !== null) localStorage.setItem('nu_rl', String(rlRetryMax.value));
-  await loadAll();   // 用服务端真值回填，保存后看到的和刷新后看到的一致
+  if (shell.value) await loadShell().catch((e) => toastErr(e, 'Shell 设置读取失败'));
   toast('已保存', 'success');
 }
 
 async function setApproval(mode) {
   if (mode === 'fullsend') {
     const okGo = await confirmDialog(
-      '把「全局默认审批」设成 FULL-SEND？\n\n'
-      + '此后每一条没单独设过审批模式的会话都直接执行一切操作 —— 跳过黑名单、高权限底线（含全屏截取）、'
-      + 'Computer Use 放行与项目根边界。只有 KHarness 自己的数据目录仍然挡着。\n\n'
-      + '想只在个别会话里用，就别动这里，去那条会话的下拉里选。',
-      { title: '全局默认 → FULL-SEND', danger: true, okText: '设为全局默认' }
+      exemptionWarning('global'),
+      { title: '将免除审批设为全局默认', danger: true, okText: '设为全局默认' }
     );
     if (!okGo) return;
   }
@@ -1870,73 +2129,53 @@ async function runPermTest() {
 }
 
 async function importSkill() {
-  if (!skillName.value.trim() || !skillBody.value.trim()) return toast('技能名与正文都要填', 'warn');
+  if (skillBusy.value || !skillBody.value.trim()) return;
+  const payload = { name: skillName.value.trim(), description: skillDescription.value.trim(), content: skillBody.value, filename: skillFilename.value };
+  skillBusy.value = true;
   try {
-    await aiApi.importSkill({ name: skillName.value.trim(), content: skillBody.value });
+    try { await aiApi.importSkill(payload); }
+    catch (e) {
+      if (e?.response?.status !== 409 || !e.response.data?.data?.exists) throw e;
+      if (!(await confirmDialog('同名技能已存在。是否替换其 SKILL.md？附带资源不会被删除。', { title: '确认替换技能', okText: '替换' }))) return;
+      await aiApi.importSkill({ ...payload, overwrite: true });
+    }
     skillName.value = '';
+    skillDescription.value = '';
     skillBody.value = '';
-    skills.value = (await aiApi.getSkills()) || [];
-    toast('技能已导入', 'success');
+    skillFilename.value = '';
+    await loadSkills();
+    toast('技能已保存', 'success');
   } catch (e) {
-    toastErr(e, '导入失败');
-  }
+    toastErr(e, '技能保存失败');
+  } finally { skillBusy.value = false; }
 }
 
 const skillFileEl = ref(null);
-function pickSkillFile() {
-  if (skillFileEl.value) skillFileEl.value.click();
-}
+function pickSkillFile() { skillFileEl.value?.click(); }
 
-/**
- * 从本地 .md 导入技能：先读文件，再弹窗让他命名（默认就是去掉 .md 后缀的文件名）。
- * 撞名时服务端回 409，这里问一句要不要覆盖，而不是静悄悄把别人的技能换掉。
- */
 async function onPickSkillFile(ev) {
-  const file = ev.target.files && ev.target.files[0];
+  const file = ev.target.files?.[0];
   ev.target.value = '';
-  if (!file) return;
-  let text = '';
+  if (!file || skillBusy.value) return;
+  if (file.size > 200 * 1024) return toast('技能文件大小上限为 200 KB。', 'warn');
+  if (skillBody.value.trim() && !(await confirmDialog('读取此文件将替换编辑区中尚未保存的技能草稿。', { title: '载入技能文件', okText: '载入' }))) return;
   try {
-    text = await file.text();
-  } catch (e) {
-    return toastErr(e, '读不出这个文件');
-  }
-  if (!text.trim()) return toast('这个文件是空的', 'warn');
-  const guess = String(file.name || '').replace(/\.(md|markdown)$/i, '').trim() || 'skill';
-  const name = await promptDialog({
-    title: '导入技能',
-    label: `来自 ${file.name}（${(text.length / 1024).toFixed(1)} KB），给它起个名字`,
-    value: guess,
-    confirmText: '导入',
-  });
-  if (!name) return;
-  const send = async (overwrite) => {
-    await aiApi.importSkill({ name, content: text, overwrite });
-    skills.value = (await aiApi.getSkills()) || [];
-    toast(`技能「${name}」已导入`, 'success');
-  };
-  try {
-    await send(false);
-  } catch (e) {
-    if (e?.response?.status !== 409) return toastErr(e, '导入失败');
-    if (!(await confirmDialog(`已有同名技能「${name}」，要覆盖它吗？`))) return;
-    try {
-      await send(true);
-    } catch (e2) {
-      toastErr(e2, '覆盖导入失败');
-    }
-  }
+    const text = await file.text();
+    if (!text.trim()) return toast('技能文件为空。', 'warn');
+    skillName.value = '';
+    skillDescription.value = '';
+    skillFilename.value = file.name;
+    skillBody.value = text;
+    toast('文件已载入编辑区，保存后生效', 'info');
+  } catch (e) { toastErr(e, '技能文件读取失败'); }
 }
 
 async function removeSkill(s) {
-  // 服务端是 unlinkSync，没有回收站：这个 .md 删掉就真的没了
-  if (!(await confirmDialog(`删除技能「${s.name}」？文件直接从技能目录移除，不进回收站，找不回来。`, { title: '删除技能', danger: true, okText: '删除' }))) return;
+  if (!(await confirmDialog('移除技能「' + s.name + '」的入口文件？附带资源将保留，此操作不可撤销。', { title: '移除技能', danger: true, okText: '移除' }))) return;
   try {
-    await aiApi.deleteSkill(s.name);
-    skills.value = skills.value.filter((x) => x.name !== s.name);
-  } catch (e) {
-    toastErr(e, '删除失败');
-  }
+    await aiApi.deleteSkill(s.key || s.name);
+    await loadSkills();
+  } catch (e) { toastErr(e, '技能移除失败'); }
 }
 
 /* ---------- 工具：按「内置增强 / MCP / 外部接口」三节 + 提供方·类别分组 ---------- */
@@ -2038,12 +2277,14 @@ const MCP_TRANSPORTS = [
 const mcpServers = ref([]);
 const mcpBusy = ref(0);
 const mcpSaving = ref(false);
+/** 新增/编辑收进弹窗：页面上只留「添加」按钮 + 条目（大表单常驻占屏，他点名要改的） */
+const mcpModalOpen = ref(false);
 const emptyMcp = () => ({ id: 0, name: '', transport: 'stdio', command: '', argsText: '', cwd: '', envText: '', url: '', headersText: '', enabled: true });
 const mcpForm = reactive(emptyMcp());
 
 function mcpStatusText(s) {
   if (s.enabled && s.connected) return '已连接';
-  return { live: '就绪未启用', error: '连接失败', dead: '子进程已退出', off: '未启用' }[s.status] || s.status || '未启用';
+  return { live: '就绪未启用', connecting: '连接中…', error: '连接失败', dead: '子进程已退出', off: '未启用' }[s.status] || s.status || '未启用';
 }
 
 /** 与 server/utils/mcp.js 的 slug() 同规则，仅用于界面展示真实工具名 */
@@ -2059,12 +2300,45 @@ function mcpSlug(name) {
    这里只做「空 → 空串」的规整，让后端走它那套「JSON 数组 / 一行一个 / 单行空格分隔」。 */
 const mcpRawText = (t) => String(t == null ? '' : t).trim();
 
-async function loadMcp() {
+async function loadMcp(retryOnNextVisit = false) {
   try {
     const list = await aiApi.getMcpServers();
     mcpServers.value = (Array.isArray(list) ? list : []).map((s) => ({ ...s, open: false }));
   } catch (e) {
+    if (retryOnNextVisit) throw e;
     toastErr(e, 'MCP 列表读取失败');
+  }
+}
+
+/* ---- 粘贴 JSON 导入 ---- */
+const mcpJsonOpen = ref(false);
+const mcpJsonText = ref('');
+const mcpJsonBusy = ref(false);
+const mcpJsonResult = ref(null);
+
+function openMcpJson() {
+  mcpJsonText.value = '';
+  mcpJsonResult.value = null;
+  mcpJsonOpen.value = true;
+}
+
+async function importMcpJson() {
+  mcpJsonBusy.value = true;
+  mcpJsonResult.value = null;
+  try {
+    const r = await aiApi.importMcpServers(mcpJsonText.value);
+    const results = (r?.data && r.data.results) || [];
+    mcpJsonResult.value = results;
+    const bad = results.filter((x) => !x.ok);
+    toast(r?.message || '已导入', bad.length ? 'warn' : 'success');
+    await loadMcp();
+    // 连接是后台做的：逐个盯到出结果
+    for (const x of results.filter((y) => y.ok && y.id)) watchMcpConnecting(x.id);
+    if (!bad.length) mcpJsonOpen.value = false;
+  } catch (e) {
+    toastErr(e, '导入失败');
+  } finally {
+    mcpJsonBusy.value = false;
   }
 }
 
@@ -2087,10 +2361,16 @@ async function saveMcp() {
   try {
     const body = mcpBodyFromForm();
     const r = mcpForm.id ? await aiApi.updateMcpServer(mcpForm.id, body) : await aiApi.createMcpServer(body);
-    toast(r?.message || '已保存', r?.data?.error ? 'warn' : 'success');
+    toast(r?.message || '已保存', 'success');
+    const wasConnecting = !!(r?.data?.connecting);
     resetMcpForm();
     await loadMcp();
-    await loadTools();          // 工具清单多了 MCP 一节，设置页要跟着刷新
+    if (wasConnecting) {
+      // 握手在后台（npx 现拉包能到几十秒），这里轮询到出结果为止；出结果再刷一次工具清单。
+      watchMcpConnecting(r.data?.row?.id);
+    } else {
+      await loadTools();        // 工具清单多了 MCP 一节，设置页要跟着刷新
+    }
   } catch (e) {
     // 后端会把「哪一行不对、为什么」写清楚（例如 args 是 JSON 数组但写法有误：…）。
     // 以前这里统一换成一句「args/env 得是合法 JSON」，把位置信息和原因都吞掉了。
@@ -2100,7 +2380,36 @@ async function saveMcp() {
   }
 }
 
+// 轮询一条 MCP server 的连接状态：connecting 期间每 1.5s 刷一次列表，
+// 出结果（live / error）或 90s 超时就收手，最后补一次工具清单刷新。
+function watchMcpConnecting(id, tries = 60) {
+  const tick = async () => {
+    await loadMcp();
+    const row = (mcpServers.value || []).find((x) => x.id === id);
+    const st = row && row.status;
+    if (!st || st !== 'connecting' || tries <= 0) {
+      await loadTools();
+      if (row && st === 'live') toast(`已连接，发现 ${row.tools || 0} 个工具`, 'success');
+      else if (row && st === 'error') toastErr({ message: row.last_error || '连接失败' }, '连接失败');
+      return;
+    }
+    setTimeout(tick, 1500);
+  };
+  setTimeout(tick, 1200);
+}
+
+function openMcpForm() {
+  Object.assign(mcpForm, emptyMcp());
+  mcpModalOpen.value = true;
+}
+
+function closeMcpForm() {
+  mcpModalOpen.value = false;
+  Object.assign(mcpForm, emptyMcp());
+}
+
 function resetMcpForm() {
+  mcpModalOpen.value = false;
   Object.assign(mcpForm, emptyMcp());
 }
 
@@ -2128,6 +2437,7 @@ function editMcp(s) {
     headersText: mcpPairsToText(s.headers),
     enabled: !!s.enabled,
   });
+  mcpModalOpen.value = true;
 }
 
 /** 这台服务器发现出来的工具整组开关（按 provider 认，服务器名就是 provider） */
@@ -2144,10 +2454,13 @@ const canRestart = typeof window !== 'undefined' && !!(window.khDesktop && windo
 const isDesktop = canRestart;
 const exportUrl = '/api/ai/database/export';
 
-async function loadDbInfo() {
+async function loadDbInfo(retryOnNextVisit = false) {
   try {
     dbInfo.value = (await aiApi.getDatabase()) || {};
-  } catch (e) { /* 拦截器已经提示过 */ }
+  } catch (e) {
+    if (retryOnNextVisit) throw e;
+    // 主动刷新失败时保留上次已知数据，拦截器已提示。
+  }
 }
 
 function pickImportFile() {
@@ -2285,10 +2598,16 @@ async function reconnectMcp(s) {
   mcpBusy.value = s.id;
   try {
     const r = await aiApi.reconnectMcpServer(s.id);
-    const n = r?.data?.tools?.length || 0;
-    toast(r?.data?.error ? `连接失败：${r.data.error}` : `已连接，发现 ${n} 个工具`, r?.data?.error ? 'error' : 'success');
-    await loadMcp();
-    await loadTools();
+    // 连接在后台做（握手可能几十秒，同步等会撞 30s 超时）：这里轮询到出结果
+    if (r?.data?.connecting) {
+      toast(r?.message || '正在重连…', 'success');
+      watchMcpConnecting(s.id);
+    } else {
+      const n = r?.data?.tools?.length || 0;
+      toast(r?.data?.error ? `连接失败：${r.data.error}` : `已连接，发现 ${n} 个工具`, r?.data?.error ? 'error' : 'success');
+      await loadMcp();
+      await loadTools();
+    }
   } catch (e) {
     toastErr(e, '重连失败');
   } finally {
@@ -2413,17 +2732,8 @@ pre.cu-err {
 .cu-ellip { max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cu-ack-text { margin: 0 0 8px; line-height: 1.7; }
 .page { padding: 24px 28px 40px; max-width: 900px; margin: 0 auto; }
-/* 分页切换：新的从下面一点淡入，旧的快速让开，150ms 内完事。
-   容器保持普通块级流 —— 卡片自己带 margin-top，别再叠一层 flex gap。 */
-.pane-wrap { display: block; }
-.pane-enter-active { transition: opacity 0.16s ease, transform 0.18s var(--ease); }
-.pane-leave-active { transition: opacity 0.09s ease; }
-.pane-enter-from { opacity: 0; transform: translateY(8px); }
-.pane-leave-to { opacity: 0; }
-
-  html[data-motion='off'] .pane-enter-active,
-
-  html[data-motion='off'] .pane-leave-active{ transition: none; }
+/* 搜索用的非当前分区不参与布局，也不进入键盘导航。 */
+.pane-wrap > [hidden] { display: none; }
 
 .page-head { display: flex; align-items: flex-start; gap: 16px; margin-bottom: 16px; }
 .page-head h1 { margin: 0; font-size: 20px; }
@@ -2479,6 +2789,9 @@ pre.cu-err {
 }
 .card h3 { margin: 0 0 12px; font-size: 14px; }
 .form { display: flex; flex-direction: column; gap: 12px; max-width: 560px; }
+.ui-style-choices { display: flex; flex-wrap: wrap; gap: 8px; }
+.appearance-option { display: grid; gap: 4px; }
+.appearance-option .field-note { margin: 0 0 0 24px; }
 .field { display: flex; flex-direction: column; gap: 6px; }
 .field span { font-size: 12px; color: var(--text-3); }
 /* 勾选项：方框和文字并排，整行可点 */
@@ -2584,6 +2897,16 @@ h4.sub { margin: 16px 0 8px; font-size: 13px; color: var(--text-2); }
 .btn.ap-fs-btn { color: var(--danger, #e5484d); border-color: var(--danger, #e5484d); }
 /* 「调试」那两行：一颗键 + 一句说明，说明占剩下的宽度 */
 .dbg-row .btn i { margin-right: 6px; }
+.version-click {
+  padding: 0;
+  color: var(--text-2);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 4px;
+}
+.version-click:hover { color: var(--text); }
+.version-click:active { transform: scale(0.98); }
 .dbg-row .muted { flex: 1; min-width: 0; line-height: 1.5; }
 .btn.ap-fs-btn.primary { background: var(--danger, #e5484d); color: #fff; border-color: transparent; }
 .btn.danger { color: var(--danger); }
@@ -2722,4 +3045,28 @@ a.k-btn { display: inline-flex; align-items: center; text-decoration: none; }
 .tag.mcp-live { color: var(--ok); border-color: var(--ok-line); }
 .tag.mcp-error, .tag.mcp-dead { color: var(--danger); border-color: var(--danger-line); }
 .tag.mcp-off { color: var(--text-3); }
+/* 技能来源徽章（内置 / 自定义 / 外部）+ 目录形态标记 */
+.skill-tools { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+.skill-tools .k-input { flex: 1; }
+/* MCP：页面上只留这颗按钮（表单在弹窗里） */
+.mcp-head { display: flex; justify-content: flex-end; margin-top: 10px; }
+.src-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 5px;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 15px;
+  border: 1px solid currentColor;
+  border-radius: 3px;
+  vertical-align: middle;
+  opacity: 0.9;
+}
+.src-badge.builtin { color: var(--text-3); }
+.src-badge.own { color: var(--warn, #b8860b); }
+.src-badge.ext { color: var(--info, #2b6cb0); }
+.src-badge.dir { color: var(--text-3); }
+.src-badge.sub { color: var(--text-3); font-style: italic; }
+.src-badge.entry { color: var(--ok, #2f855a); }
+.muted.tiny { font-size: 11px; opacity: 0.8; }
 </style>

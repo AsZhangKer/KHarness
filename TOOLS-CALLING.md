@@ -14,7 +14,7 @@
 {
   "tool": "run_command",
   "arguments": {
-    "command": "git -C D:\\projects\\foo status --short"
+    "command": "git -C D:\\projects\\my-project status --short"
   }
 }
 ```

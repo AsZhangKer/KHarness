@@ -8,7 +8,7 @@
         :class="[item.type, { clickable: !!copyBody(item) }]"
         role="button"
         :tabindex="copyBody(item) ? 0 : -1"
-        :title="copyBody(item) ? '点击复制完整报错报告（概括 + 详情 + 异常链 + 最近日志）' : '点击关闭'"
+        :title="copyBody(item) ? '点击复制完整报错' : '点击关闭'"
         @click="onClick(item)"
         @keydown.enter.prevent="onClick(item)"
       >

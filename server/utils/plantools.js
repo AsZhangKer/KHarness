@@ -57,6 +57,36 @@ function setTaskStatus(chatId, seq, status, errorSummary) {
   return { tasks: listTasks(c), updated: n };
 }
 
+/**
+ * 删掉计划里的一条，或者一次清空。
+ *
+ * 删完把 seq 重排成 1..n（连号）：工具约定「seq 从 1 开始、照返回里的行首数字来」，
+ * 留一个 1,3,4 的窟窿只会让模型下一次传错号 —— 正文协议那版就是栽在编号错位上。
+ */
+function deleteTasks(chatId, seq, all) {
+  const c = Number(chatId);
+  if (!Number.isInteger(c) || c < 1) return { error: '当前对话还没有会话 ID，无法删除计划任务。' };
+  const before = listTasks(c);
+  if (!before.length) return { error: '当前会话还没有计划任务，没有可删的。' };
+  if (all) {
+    const n = db.prepare('DELETE FROM tasks WHERE chat_id = ?').run(c).changes;
+    return { tasks: [], removed: n, cleared: true };
+  }
+  const n = Number(seq);
+  if (!Number.isInteger(n) || n < 1) {
+    return { error: `seq 要是从 1 开始的整数（收到 ${JSON.stringify(seq)}）；想清空整张表就传 all=true。当前列表：${render(before)}` };
+  }
+  const row = db.prepare('SELECT id FROM tasks WHERE chat_id = ? AND seq = ?').get(c, n);
+  if (!row) return { error: `编号 ${n} 在当前计划里不存在（共 ${before.length} 条）。当前列表：${render(before)}` };
+  db.transaction(() => {
+    db.prepare('DELETE FROM tasks WHERE id = ?').run(row.id);
+    const rest = db.prepare('SELECT id FROM tasks WHERE chat_id = ? ORDER BY seq ASC, id ASC').all(c);
+    const upd = db.prepare('UPDATE tasks SET seq = ? WHERE id = ?');
+    rest.forEach((r, i) => upd.run(i + 1, r.id));
+  })();
+  return { tasks: listTasks(c), removed: 1, removedSeq: n };
+}
+
 /** 回给模型的文本：带编号的整张表，模型下次调用直接照这个编号来。 */
 function render(tasks) {
   return (tasks || []).map((t) => `${t.seq}. [${t.status}] ${t.content}${t.error_summary ? `（${t.error_summary}）` : ''}`).join('\n');
@@ -100,6 +130,20 @@ const PLAN_TOOLS = [
       description: '读取本会话当前的计划任务列表（含每条的编号与状态）。不确定列表现在长什么样、或要确认编号时调它，不要凭记忆猜 seq。',
       parameters: { type: 'object', properties: {} }
     }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'plan_delete',
+      description: '删除计划里的一条，或清空整张计划表。传 seq 删那一条（剩余条目会自动重排成 1..n，返回里的编号就是新的）；删掉整份计划传 all=true。只想改内容不要用这个，用 plan_write 重建。',
+      parameters: {
+        type: 'object',
+        properties: {
+          seq: { type: 'string', description: '要删除的任务编号（从 1 开始）；与 all=true 二选一' },
+          all: { type: 'boolean', description: 'true = 清空整张计划表' }
+        }
+      }
+    }
   }
 ];
 
@@ -111,7 +155,11 @@ const PLAN_SCHEMAS = {
     status: { type: 'string', required: true, desc: 'pending / doing / done / failed' },
     error: { type: 'string', required: false, desc: 'status=failed 时的失败原因摘要' }
   },
-  plan_list: {}
+  plan_list: {},
+  plan_delete: {
+    seq: { type: 'string', required: false, desc: '要删除的任务编号（从 1 开始）' },
+    all: { type: 'boolean', required: false, desc: 'true = 清空整张计划表' }
+  }
 };
 
 const PLAN_NAMES = new Set(PLAN_TOOLS.map((t) => t.function.name));
@@ -133,7 +181,14 @@ async function exec(name, args, ctx = {}) {
     if (!t.length) return { output: '当前会话还没有计划任务。需要多步执行时先调 plan_write 建一份。' };
     return { output: render(t) };
   }
+  if (name === 'plan_delete') {
+    const r = deleteTasks(chatId, args?.seq, args?.all === true || args?.all === 'true');
+    if (r.error) return { error: r.error };
+    if (r.cleared) return { output: `计划已清空（删除 ${r.removed} 条）。右侧「计划」面板现在是空的。` };
+    const rest = r.tasks.length ? `\n${render(r.tasks)}` : '\n（已空）';
+    return { output: `第 ${r.removedSeq} 条已删除，剩余编号已重排${rest}` };
+  }
   return { error: `未知的计划工具：${name}` };
 }
 
-module.exports = { PLAN_TOOLS, PLAN_SCHEMAS, PLAN_NAMES, exec, listTasks, applyPlan, setTaskStatus, render, STATUSES };
+module.exports = { PLAN_TOOLS, PLAN_SCHEMAS, PLAN_NAMES, exec, listTasks, applyPlan, setTaskStatus, deleteTasks, render, STATUSES };

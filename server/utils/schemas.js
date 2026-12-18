@@ -16,12 +16,34 @@ const TOOL_SCHEMAS = {
     offset: { type: 'number', required: false, desc: '从第几个字符开始返回（上一次结尾提示的 next 值），默认 0' },
     limit: { type: 'number', required: false, desc: '本次最多返回多少字符，默认 8000，上限 40000' }
   },
-  load_skill: { name: { type: 'string', required: true, desc: '技能名称' } },
-  use_skill: { name: { type: 'string', required: true, desc: '技能名称' } },
+  load_skill: { name: { type: 'string', required: true, desc: '技能名称' }, file: { type: 'string', required: false, desc: '技能根目录内的资源相对路径' } },
+  use_skill: { name: { type: 'string', required: true, desc: '技能名称' }, file: { type: 'string', required: false, desc: '技能根目录内的资源相对路径' } },
   delete_file: { path: { type: 'string', required: true, desc: '要删除的文件路径（严格模式下进回收站）' } },
   delete_dir: { path: { type: 'string', required: true, desc: '要删除的目录路径（先做整树快照，可撤销恢复；严格模式下进回收站）' } },
   create_dir: { path: { type: 'string', required: true, desc: '要创建的目录路径' } },
-  rename_file: { path: { type: 'string', required: true, desc: '原文件路径' }, new_path: { type: 'string', required: true, desc: '新文件路径' } }
+  rename_file: { path: { type: 'string', required: true, desc: '原文件路径' }, new_path: { type: 'string', required: true, desc: '新文件路径' } },
+  scheduled_task: {
+    action: { type: 'string', required: true, desc: '操作：list / get / create / update / delete' },
+    id: { type: 'number', required: false, desc: '任务 ID（get/update/delete 必填）' },
+    name: { type: 'string', required: false, desc: '任务名称' },
+    prompt: { type: 'string', required: false, desc: '任务内容/提示词（create 必填）' },
+    schedule_type: { type: 'string', required: false, desc: 'daily / weekdays / weekly / custom / once / rrule' },
+    time_of_day: { type: 'string', required: false, desc: '时间 HH:MM 或 HH:MM:SS' },
+    weekday: { type: 'number', required: false, desc: '每周重复的星期（0=周日…6=周六）' },
+    custom_mode: { type: 'string', required: false, desc: 'custom 模式：weekly / monthly' },
+    weekdays: { type: 'string', required: false, desc: 'custom+weekly 的星期列表，如 "1,3,5"（0=周日）' },
+    month_days: { type: 'string', required: false, desc: 'custom+monthly 的日期列表，如 "1,15,31"' },
+    run_date: { type: 'string', required: false, desc: 'once 的日期 YYYY-MM-DD' },
+    timezone: { type: 'string', required: false, desc: '时区（留空=系统时区）' },
+    rrule: { type: 'string', required: false, desc: 'rrule 的 DTSTART + RRULE 文本' },
+    exec_mode: { type: 'string', required: false, desc: '执行位置：new_reuse / new_each / existing' },
+    project_id: { type: 'number', required: false, desc: '关联工作区 ID（不填=默认工作区）' },
+    target_chat_id: { type: 'number', required: false, desc: 'exec_mode=existing 时的已有会话 ID' },
+    model_id: { type: 'number', required: false, desc: '模型行 ID（新会话模式必填）' },
+    thinking_level: { type: 'string', required: false, desc: '思考强度：minimal/low/medium/high/xhigh/auto' },
+    notify: { type: 'string', required: false, desc: '通知：important/always/fail/none' },
+    enabled: { type: 'boolean', required: false, desc: '是否启用' }
+  }
 };
 
 // 旧工具名 → 新工具名：模型沿用旧调用习惯（或历史轨迹重放）时仍然可用，但不再出现在工具清单里

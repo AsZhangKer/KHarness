@@ -1,9 +1,9 @@
 <template>
-  <div class="page">
+  <div class="page usage-page">
     <header class="page-head">
       <div>
         <h1><i class="fas fa-chart-column"></i> 用量统计</h1>
-        <p>估算不保证准确</p>
+        <p>{{ isQuietUi ? '按日期汇总请求用量与估算费用' : '估算不保证准确' }}</p>
       </div>
       <div class="page-actions">
         <button class="k-pill" type="button" :title="compact ? '切换完整数字' : '切换 K/M 缩写'" @click="compact = !compact">
@@ -44,8 +44,11 @@
           <span v-if="hoverDay.cost">¥ {{ Number(hoverDay.cost).toFixed(4) }}</span>
         </template>
         <template v-else>
-          <span>鼠标移到某一天看具体数字</span>
-          <span class="dim">刻度按上面的峰值等比缩放</span>
+          <template v-if="!isQuietUi">
+            <span>鼠标移到某一天看具体数字</span>
+            <span class="dim">刻度按上面的峰值等比缩放</span>
+          </template>
+          <span v-else-if="daily.length">{{ daily.length }} 天 · 日均 {{ fmt(daily.reduce((sum, day) => sum + dayTotal(day), 0) / daily.length) }}</span>
         </template>
       </div>
       <div class="chart-wrap">
@@ -81,7 +84,7 @@
       <div class="legend">
         <span><i class="swatch inp"></i> 输入</span>
         <span><i class="swatch out"></i> 输出</span>
-        <span class="dim">点数字看整表：下面「按日明细」是精确值</span>
+        <span v-if="!isQuietUi" class="dim">点数字看整表：下面「按日明细」是精确值</span>
       </div>
       </template>
       <div v-if="!daily.length" class="muted">暂无数据</div>
@@ -139,6 +142,7 @@ import { computed, onMounted, ref, watch } from 'vue';
 import { aiApi } from '../../api';
 import { formatTokens, formatCompact } from '../../utils/format';
 import { themeState } from '../../stores/theme';
+import { isQuietUi } from '../../stores/ui-style';
 import KEmpty from '../../ui/KEmpty.vue';
 import KDropdown from '../../ui/KDropdown.vue';
 import EndfieldPriceChart from './EndfieldPriceChart.vue';

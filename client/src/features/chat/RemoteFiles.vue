@@ -1,6 +1,6 @@
 <template>
   <aside class="rf" :class="{ collapsed }">
-    <button v-if="collapsed" class="rf-edge" type="button" title="展开远端文件区" @click="collapsed = false">
+    <button v-if="collapsed" class="rf-edge" type="button" title="远端文件" @click="collapsed = false">
       <i class="fas fa-folder-tree"></i>
     </button>
     <!-- 收起/展开走宽度过渡（和左右侧栏同一套手感）；内容用 v-show 让位，
@@ -14,7 +14,8 @@
           <i class="fas fa-arrow-up"></i>
         </button>
         <button class="icon-btn sm" type="button" title="刷新" :disabled="loading" @click="load(path)">
-          <i class="fas" :class="loading ? 'fa-circle-notch fa-spin' : 'fa-rotate'"></i>
+          <BusyIcon v-if="loading" :size="12" />
+          <i v-else class="fas fa-rotate"></i>
         </button>
         <button class="icon-btn sm" type="button" title="收起" @click="collapsed = true">
           <i class="fas fa-angles-right"></i>
@@ -27,13 +28,13 @@
       </div>
 
       <div class="rf-tools">
-        <button class="k-btn ghost sm" type="button" title="在当前目录新建目录" @click="newDir">
+        <button class="k-btn ghost sm" type="button" title="新建目录" @click="newDir">
           <i class="fas fa-folder-plus"></i> 目录
         </button>
-        <button class="k-btn ghost sm" type="button" title="在当前目录新建文件" @click="newFile">
+        <button class="k-btn ghost sm" type="button" title="新建文件" @click="newFile">
           <i class="fas fa-file-circle-plus"></i> 文件
         </button>
-        <button class="k-btn ghost sm" type="button" :disabled="!cwdSettable" title="把会话的工作目录切到这里" @click="setAsCwd">
+        <button class="k-btn ghost sm" type="button" :disabled="!cwdSettable" title="切换到此目录" @click="setAsCwd">
           <i class="fas fa-crosshairs"></i> 设为工作目录
         </button>
       </div>
@@ -68,7 +69,7 @@
             </button>
           </template>
           <template v-else>
-            <span v-if="preview.saving" class="muted"><i class="fas fa-circle-notch fa-spin"></i> 保存中</span>
+            <span v-if="preview.saving" class="muted"><BusyIcon :size="12" /> 保存中</span>
             <button class="k-btn sm" type="button" :disabled="preview.saving || preview.content === preview.origin" @click="saveFile">
               <i class="fas fa-floppy-disk"></i> 保存
             </button>
@@ -108,6 +109,7 @@
  * 只走 /api/ai/remote 的 SFTP 接口；写操作一律由后端记可撤销记录，这里不自己 rm。
  */
 import { computed, ref, watch } from 'vue';
+import BusyIcon from '../../ui/BusyIcon.vue';
 import { aiApi } from '../../api';
 import { toast } from '../../stores/toast';
 import { toastErr, errFull } from '../../utils/errText';

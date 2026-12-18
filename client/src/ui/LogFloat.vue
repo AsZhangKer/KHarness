@@ -8,16 +8,16 @@
       <header class="lf-head" @mousedown.prevent="startDrag">
         <span class="lf-title">后台日志</span>
         <span class="lf-ver mono">{{ s.version || '—' }}</span>
-        <span class="lf-dot" :class="{ on: s.connected }" :title="s.connected ? '实时连接中' : '未连接（正式版没有这条通道，或后端没起来）'"></span>
+        <span class="lf-dot" :class="{ on: s.connected }" :title="s.connected ? '实时连接中' : '未连接'"></span>
         <span class="lf-count mono">{{ visible.length }} / {{ s.lines.length }}</span>
         <span class="grow"></span>
-        <button type="button" class="lf-btn" :title="s.paused ? '继续跟随最新一行' : '暂停跟随（往上翻不会被顶走）'" @click.stop="s.paused = !s.paused">
+        <button type="button" class="lf-btn" :title="s.paused ? '继续跟随' : '暂停跟随'" @click.stop="s.paused = !s.paused">
           {{ s.paused ? '已暂停' : '跟随' }}
         </button>
-        <button type="button" class="lf-btn" :class="{ act: s.showHb }" title="显示轮询 / SSE 这类心跳行" @click.stop="s.showHb = !s.showHb">心跳</button>
-        <button type="button" class="lf-btn" title="复制当前筛出来的这些行" @click.stop="copy">复制</button>
-        <button type="button" class="lf-btn" title="清空（服务端那份也清）" @click.stop="store.clear()">清空</button>
-        <button type="button" class="lf-btn" title="关闭这条实时通道" @click.stop="store.close()">✕</button>
+        <button type="button" class="lf-btn" :class="{ act: s.showHb }" title="显示心跳行" @click.stop="s.showHb = !s.showHb">心跳</button>
+        <button type="button" class="lf-btn" title="复制筛选结果" @click.stop="copy">复制</button>
+        <button type="button" class="lf-btn" title="清空（含服务端）" @click.stop="store.clear()">清空</button>
+        <button type="button" class="lf-btn" title="关闭" @click.stop="store.close()">✕</button>
       </header>
 
       <div class="lf-filters">
@@ -32,7 +32,8 @@
       </div>
 
       <div ref="bodyEl" class="lf-body" @scroll="onScroll">
-        <div v-for="l in visible" :key="l.id" class="lf-line" :class="'lv-' + l.level">
+        <button v-if="visible.length > shown.length" type="button" class="lf-btn lf-more" @click="showEarlier">显示更早的日志（剩 {{ visible.length - shown.length }} 行）</button>
+        <div v-for="l in shown" :key="l.id" class="lf-line" :class="'lv-' + l.level">
           <span class="mono t">{{ l.at.slice(11) }}</span>
           <span class="mono g">{{ l.tag }}</span>
           <span v-if="l.ms" class="mono ms">{{ l.ms }}ms</span>
@@ -54,12 +55,15 @@
  * 比自己算四条边少一套状态）。位置与尺寸记进 localStorage，下次打开还在老地方 ——
  * 这扇窗通常会开着跟一整轮任务，每次都重新摆很烦。
  */
-import { nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { debugLog as store } from '../stores/debuglog';
 import { toast } from '../stores/toast';
 
 const s = store.state;
 const visible = store.visible;
+const PAGE = 120;
+const displayLimit = ref(PAGE);
+const shown = computed(() => s.open ? visible.value.slice(-displayLimit.value) : []);
 const counts = store.counts;
 const bodyEl = ref(null);
 const LS = 'nu_logfloat';
@@ -128,7 +132,7 @@ function onScroll(ev) {
 }
 
 watch(
-  () => [visible.value.length, visible.value[visible.value.length - 1]?.text?.length || 0],
+  () => shown.value.at(-1)?.id,
   async () => {
     if (s.paused || !nearBottom.value) return;
     await nextTick();
@@ -137,7 +141,18 @@ watch(
   }
 );
 
-watch(() => s.open, (o) => { if (o) { pos.value = readPos(); nearBottom.value = true; nextTick(() => { const el = bodyEl.value; if (el) el.scrollTop = el.scrollHeight; }); } });
+watch(() => s.open, (o) => { if (o) { displayLimit.value = PAGE; pos.value = readPos(); nearBottom.value = true; nextTick(() => { const el = bodyEl.value; if (el) el.scrollTop = el.scrollHeight; }); } });
+watch(() => [s.filter, s.showHb], () => { displayLimit.value = PAGE; });
+async function showEarlier() {
+  const el = bodyEl.value;
+  if (!el) return;
+  const height = el.scrollHeight;
+  const top = el.scrollTop;
+  nearBottom.value = false;
+  displayLimit.value += PAGE;
+  await nextTick();
+  if (el === bodyEl.value) el.scrollTop = top + el.scrollHeight - height;
+}
 
 async function copy() {
   const text = store.textOf(visible.value);

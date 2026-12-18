@@ -29,7 +29,7 @@ let hideTimer = null;
 function scheduleHide() {
   if (hideTimer) clearTimeout(hideTimer);
   hideTimer = setTimeout(() => {
-    if (!state.pinned) state.open = false;
+    if (!state.pinned && !state.working) state.open = false;
   }, AUTO_HIDE_MS);
 }
 

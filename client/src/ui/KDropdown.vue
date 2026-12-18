@@ -25,18 +25,14 @@
       <i v-if="ef" class="car" aria-hidden="true"></i>
       <i v-else class="fas fa-chevron-down caret"></i>
     </button>
-    <!-- 面板默认 Teleport 到 body：右栏 .dock-inner 是 overflow:hidden（卡片四角要真的裁住行背景），
-         以前面板做它的孩子就被裁掉 —— 「点了没反应」是这条的成因，和主题无关。
-         但终末地这一件不能搬走：母本的连体写法是「面板 absolute 做胶囊的兄弟 + 胶囊 z-index:2 压在口上」，
-         搬到 body 变 fixed 之后面板永远盖在按钮上面（.app-root 自己就是层叠上下文，按钮抬不过 z-index:80）
-         ⇒ :disabled="ef" 让它留在原地，靠 composer 那层已登记的 overflow:visible 出头。 -->
-    <Teleport to="body" :disabled="ef">
+    <!-- 终末地默认保留连体样式；只有会裁切菜单的右栏或弹窗使用独立浮层。 -->
+    <Teleport to="body" :disabled="!floating">
       <Transition name="kdd">
         <div
           v-if="open"
           ref="menuEl"
           class="k-dd-menu"
-          :class="[ef ? ['pop', 'mnu', 'ef-dd__menu'] : ['dropdown-panel', 'light'], 'place-' + place]"
+          :class="[ef ? ['pop', 'mnu', 'ef-dd__menu'] : ['dropdown-panel', 'light'], 'place-' + place, { 'k-dd-floating': floating }]"
           role="listbox"
           :style="menuStyle"
         >
@@ -168,6 +164,8 @@ function clipBox() {
 // 终末地不写这套：面板留在组件里、由母本 .ef-dd__menu 自己 absolute 定位（连体），
 // 这里只留「向上还是向下」这一个判断给 place 类用。
 const menuStyle = ref({});
+const detachedMenu = ref(false);
+const floating = computed(() => !ef.value || detachedMenu.value);
 function positionMenu() {
   const el = triggerEl.value;
   if (!el) return;
@@ -177,7 +175,7 @@ function positionMenu() {
   place.value = props.placement === 'top' ? 'top'
     : props.placement === 'bottom' ? 'bottom'
     : (below < 260 && r.top > below) ? 'top' : 'bottom';
-  if (ef.value) {
+  if (!floating.value) {
     // 终末地：面板留在触发条里（母本连体写法），宽度交给 CSS 的 width:max-content ——
     // 文案比触发条长时面板横向自己变长，而不是一律砍成省略号。
     // 长在哪边：**取空间大的那一边**（母本只写了 left:0;right:0 的等宽情形，没规定方向）。
@@ -239,12 +237,14 @@ function positionMenu() {
     return;
   }
   const gap = 4;
-  const wanted = Math.max(r.width, parseFloat(props.width) || 0);
+  const wanted = Math.max(r.width, /^\d+(?:\.\d+)?px$/.test(props.width) ? parseFloat(props.width) : 0);
   const width = Math.min(wanted, window.innerWidth - 16);
   const style = {
     width: `${Math.round(width)}px`,
     left: `${Math.round(Math.min(Math.max(8, r.left), Math.max(8, window.innerWidth - width - 8)))}px`,
   };
+  const room = place.value === 'top' ? r.top : below;
+  style.maxHeight = Math.max(0, Math.min(280, room - gap - 8)) + 'px';
   if (place.value === 'top') style.bottom = `${Math.round(window.innerHeight - r.top + gap)}px`;
   else style.top = `${Math.round(r.bottom + gap)}px`;
   menuStyle.value = style;
@@ -318,6 +318,7 @@ function onDoc(e) {
 }
 onMounted(() => document.addEventListener('mousedown', onDoc));
 onBeforeUnmount(() => {
+  clearTimeout(settleTimer);
   document.removeEventListener('mousedown', onDoc);
   window.removeEventListener('resize', positionMenu);
   window.removeEventListener('scroll', positionMenu, true);
@@ -333,9 +334,11 @@ watch(open, (v) => {
     // 看着像"关不掉"）。清掉后容器回到 width:auto ⇒ 按当前标签的自然宽重排；
     // 若选中项的标签变长了，重排后自然就是新的宽度，不需要旧的 --dd-w 帮忙。
     if (ef.value) rootEl.value?.style.removeProperty('--dd-w');
+    menuStyle.value = {};
     q.value = '';
     return;
   }
+  detachedMenu.value = !!rootEl.value?.closest('.dock-inner, .k-modal-root');
   const idx = visibleItems.value.findIndex((x) => isOn(x));
   cursor.value = idx >= 0 ? idx : 0;
   // 落点若正好是分隔线/置灰项，挪到最近的可选项上（否则回车会点了个寂寞）
@@ -364,7 +367,13 @@ function scrollTo(i) {
   const menu = menuEl.value;
   if (!menu) return;
   const el = menu.querySelector(`.k-dd-item[data-i="${i}"]`) || menu.querySelector('.k-dd-item.on');
-  if (el) el.scrollIntoView({ block: 'center' });
+  if (!el) return;
+  const item = el.getBoundingClientRect();
+  const box = menu.getBoundingClientRect();
+  // 只滚菜单本身；scrollIntoView 会顺带滚动弹窗或右栏，改变触发条的坐标。
+  if (item.top < box.top || item.bottom > box.bottom) {
+    menu.scrollTop += item.top - box.top - (box.height - item.height) / 2;
+  }
 }
 
 /* 过滤后行数变了：游标回到第一项，面板宽度（max-content）也要重新量 */

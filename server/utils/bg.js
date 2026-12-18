@@ -101,8 +101,11 @@ function start(command, cwd, chatId = null) {
   child.on('error', (e) => {
     task.state = 'failed';
     task.endedAt = Date.now();
-    appendTail(`\n[启动错误] ${String(e.message || e)}\n`);
-    try { stream.end(); } catch (e2) {}
+    // 这里以前只传了一个参数（appendTail 的第一个形参是 task）：spawn 一失败就
+    // 在读 undefined 的 tail 上抛 TypeError，而它跑在事件回调里、没人接 ——
+    // 整个服务进程被带走。启动失败只该让这个任务失败，不该杀掉 KHarness。
+    try { appendTail(task, '\n[启动错误] ' + String((e && e.message) || e) + '\n'); } catch (e2) { /* 日志失败不影响状态 */ }
+    try { stream.end(); } catch (e2) { /* 已关 */ }
     task.stream = null;
     procguard.release(child.pid);
   });
@@ -194,13 +197,47 @@ async function kill(id, chatId = null) {
   return { output: `已请求终止任务 ${t.id}（PID ${t.pid}）。${r.note}。状态：${r.method}` };
 }
 
-// 服务退出时统一清理，避免留下孤儿进程
+// 服务退出时统一清理，避免留下孤儿进程。
+// 退出钩子（process.on('exit')）里只能跑同步代码 —— 原来的 killTree 是异步的，
+// 进程先退了，taskkill 根本没来得及发出去，于是 AI 起的 dev server 就成了孤儿。
+// 这里改成同步版：同步 tasklist 复核镜像 + taskkill /T /F，一个一个收干净。
 function shutdownAll() {
+  let killed = 0;
   for (const t of tasks.values()) {
     if (t.state !== 'running') continue;
     t.killed = true;
-    procguard.killTree(t.pid).catch(() => {});
+    try { const r = procguard.killTreeSync(t.pid); if (r && r.ok) killed += 1; } catch (e) { /* 单个失败不影响别的 */ }
   }
+  return killed;
 }
 
-module.exports = { start, status, list, kill, shutdownAll, tasks, owned, visibleFor, BG_DIR, TAIL_LINES };
+/** 等一批后台任务全部终止（不再 running）。timeoutMs<=0 = 不设上限（对应 wait_background 工具）。 */
+async function waitAll(handles, timeoutMs = 0, chatId = null) {
+  const ids = [...new Set((Array.isArray(handles) ? handles : String(handles || '').split(/[\s,]+/)).map((s) => String(s).trim()).filter(Boolean))];
+  if (!ids.length) return { error: 'wait_background:至少要给一个后台任务 handle（用 background_list 看有哪些）' };
+  const missing = ids.filter((id) => !tasks.get(id));
+  if (missing.length) return { error: `wait_background:找不到任务 ${missing.join(', ')}（用 background_list 看当前有哪些；服务重启后旧任务不保留）` };
+  const foreign = ids.filter((id) => !owned(tasks.get(id), chatId));
+  if (foreign.length) return { error: `wait_background:任务 ${foreign.join(', ')} 属于别的会话，本会话等不到也管不了它们` };
+
+  const cap = Number(timeoutMs) > 0 ? Number(timeoutMs) : 0;
+  const deadline = cap ? Date.now() + cap : Infinity;
+  let timedOut = false;
+  for (;;) {
+    if (ids.every((id) => tasks.get(id).state !== 'running')) break;
+    if (Date.now() >= deadline) { timedOut = true; break; }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  return {
+    items: ids.map((id) => {
+      const t = tasks.get(id);
+      return {
+        id: t.id, state: STATE_TEXT[t.state] || t.state, exit: t.exitCode ?? null,
+        runtime: runtimeText(t), tail: t.tail.slice(-20).join('\n'),
+      };
+    }),
+    timedOut,
+  };
+}
+
+module.exports = { start, status, list, kill, waitAll, shutdownAll, tasks, owned, visibleFor, BG_DIR, TAIL_LINES };

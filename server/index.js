@@ -13,6 +13,12 @@ const { initDatabase, dataHome } = require('./database');
 
 initDatabase();
 
+// 全局系统提示词：启动时若全局 AGENTS.md 不存在或为空，自动写入出厂模板
+try {
+  const g = require('./utils/agentsmd').ensureGlobalDefault();
+  if (g && g.written) console.log(`[agentsmd] 已生成全局默认提示词：${g.file}`);
+} catch (e) { /* 提示词文件创建失败不拦启动 */ }
+
 // 局域网手机审批/回答桥：按 settings.lanbridge_enabled 开关启停（默认关）
 // 放在 initDatabase 之后、listen 之前，避免广播/监听抢在库就绪前
 const lanbridge = require('./utils/lanbridge');
@@ -83,18 +89,48 @@ app.use('/api', (req, res, next) => {
       ms,
       text: `${req.method} ${req.originalUrl} → ${status}`,
     });
+    // 慢请求单独标红：「设置页拉数据超时 / 卡顿」这类报障，光看 200 看不出来是慢在哪一条
+    // （2026-11-30 那次 GET /ai/computer/state 客户端 10s 超时，服务端单测只有 3ms ——
+    //  要么事件循环被别的同步活卡住，要么请求根本没派发到，这条日志能分清）。
+    if (ms >= 1500 && !hb) logbus.push({ level: 'warn', tag: 'perf', ms, text: `慢请求 ${req.method} ${req.originalUrl} ${ms}ms` });
   });
   next();
 });
 
-// 调试通道（日志快照 / SSE / 清空）：正式版里这条路由自己会 404
+/**
+ * 事件循环阻塞探针（perf_hooks.monitorEventLoopDelay）。
+ * better-sqlite3 是同步的、cuse 里还有 execFileSync —— 任何一处同步活超过几百毫秒，
+ * 整个服务端就停在那儿，期间所有 HTTP 请求排队，客户端看到的就是「超时」。
+ * 每 10 秒采一次，p99 超过 300ms 就记一行（空转不记，免得刷屏）。
+ */
+try {
+  const { monitorEventLoopDelay } = require('perf_hooks');
+  const h = monitorEventLoopDelay({ resolution: 20 });
+  h.enable();
+  setInterval(() => {
+    const p99 = h.percentile(99) / 1e6;   // ns → ms
+    const max = h.max / 1e6;
+    if (p99 >= 300) logbus.push({ level: 'warn', tag: 'perf', text: `事件循环阻塞：p99 ${p99.toFixed(0)}ms，本轮最大 ${max.toFixed(0)}ms（同步活把服务端卡住了）` });
+    h.reset();
+  }, 10000).unref();
+} catch (e) { /* 老环境没有 perf_hooks 就算了，不影响启动 */ }
+
+
+// 调试通道（日志快照 / SSE / 清空）：默认关闭，连点版本号五次后临时放行
 app.use('/api/debug', require('./routes/debug'));
+// 定时任务：页面 CRUD + 调度器运行结果
+app.use('/api/scheduled', require('./routes/scheduled'));
+// API 中转配置（实际 /v1 服务由 utils/relay 单独监听全局端口）
+app.use('/api/relay', require('./routes/relay'));
 
 // 远程主机（SSH/SFTP）挂在更具体的前缀上，必须先于 /api/ai 注册，否则会被主路由吃掉
 app.use('/api/ai/remote', require('./routes/remote'));
 app.use('/api/ai/term', require('./routes/terminal'));   // 终端抽屉：SSE 输出 + POST 输入
 // Computer Use 同理：/api/ai/computer 要早于 /api/ai
 app.use('/api/ai/computer', require('./routes/computer'));
+// 全局事件流要挂在 /api/ai 之前：ai.js 里没有这条路由，挂后面会被它 404 掉
+app.use('/api/ai/events', require('./routes/aievents'));
+app.use('/api/ai/files', require('./routes/aifiles'));
 app.use('/api/ai', require('./routes/ai'));
 app.use('/api/settings', require('./routes/settings'));
 
@@ -214,6 +250,10 @@ const server = app.listen(PORT_FINAL, HOST, () => {
       : (ir ? (ir.ok ? `（已应用导入的数据库，备份在 ${ir.backup || '无'}）` : `（导入未应用：${ir.error}）`) : ''));
   // 机器可读的一行，给 Electron 主进程等就绪信号用
   console.log(`KH_READY url=http://127.0.0.1:${actual}`);
+  // 定时任务调度器：用本进程实际端口回调 /api/ai/chat，启动后立即检查一次到期任务
+  try { require('./utils/scheduler').start({ port: actual, host: '127.0.0.1' }); } catch (e) { console.log('[scheduler] 启动失败：', e && e.message); }
+  // API 中转：上次开着的话按保存的端口重新监听（0.0.0.0 + IPv6 双栈，局域网可用）
+  try { require('./utils/relay').autoStart().then(() => { const s = require('./utils/relay').status(); if (s.listening) console.log(`[relay] API 中转已监听端口 ${s.port}`); else if (s.enabled && s.error) console.log(`[relay] ${s.error}`); }); } catch (e) { console.log('[relay] 启动失败：', e && e.message); }
   // MCP server 异步拉起：慢/挂都不该拖住服务就绪，单个失败也只记录不抛出
   const mcp = require('./utils/mcp');
   mcp.connectAll().then((rs) => {
@@ -222,13 +262,8 @@ const server = app.listen(PORT_FINAL, HOST, () => {
       else console.log(`[mcp] ${r.name} 已连接，${(r.tools || []).length} 个工具`);
     }
   }).catch((e) => console.log('[mcp] 启动连接异常：', e && e.message));
-  // Computer Use：如果重启后「全部开放」还开着，不自动关（主人的口径），
-  // 但置一个待确认标记，前端读到就弹一次警告询问是否关掉。
+  // Computer Use：重启后保持原开关状态；「全部开放」不再弹提示。
   const cuse = require('./utils/cuse');
-  if (cuse.isOpenAll()) {
-    cuse.setSetting('computer_open_pending_ack', '1');
-    console.log('[computer] 「全部开放」仍开着，界面会提示一次');
-  }
   // 总开关开着就把坐标引擎和急停快捷键先挂上：快捷键是「出事立刻停手」的东西，
   // 不能等 AI 真要动手时才起进程（那中间有一段按了没反应）。netwright 探测同样放这里。
   if (cuse.isEnabled()) {
@@ -252,10 +287,25 @@ const cleanupBg = () => {
   try { require('./utils/remote').closeAll(); } catch (e) { /* 同上 */ }
   // 终端会话：pty / ssh shell 都是子进程，服务退了不能留
   try { require('./utils/term').shutdownAll(); } catch (e) { /* 同上 */ }
+  /* 子智能体记录：进程要退了，库里的那些「运行中」立刻变成幽灵（重启后没有句柄能救），
+     而已经交回的历史也没用了 —— 统一清空，下次打开右栏是干净的。 */
+  try { const n = require('./utils/subagent').purgeAll(); if (n > 0) console.log('[exit] 清理子智能体记录 ' + n + ' 条'); } catch (e) { /* 同上 */ }
   // 局域网手机桥：关掉广播定时器与 TCP 监听，别留孤儿句柄
   try { require('./utils/lanbridge').stopServer(); require('./utils/lanbridge').stopBroadcaster(); } catch (e) { /* 同上 */ }
+  try { require('./utils/scheduler').stop(); } catch (e) { /* 同上 */ }
+  try { require('./utils/relay').shutdown(); } catch (e) { /* 同上 */ }
   // Computer Use 的 PowerShell 坐标引擎与 netwright 子进程同理（快捷键钩子挂在它们里面）
   try { require('./utils/cuse').shutdownAll(); } catch (e) { /* 同上 */ }
+  /* 兜底：把 procguard 登记过、还活着的子进程全部同步整树结束。
+     前面那些 shutdownAll 各自只管自己那一块；run_command 的前台命令、侧栏试跑这类
+     临时子进程没有归属模块，退出时全靠这一句收尾 —— 不收就是孤儿。
+     只杀「本服务 claim 过」的 PID（并且复核镜像名），不会误伤别人的进程。 */
+  try {
+    const n = require('./utils/procguard').killAllOwnedSync();
+    if (n > 0) console.log(`[exit] 回收残留子进程 ${n} 个`);
+  } catch (e) { /* 回收失败不阻塞退出 */ }
 };
 process.on('exit', cleanupBg);
+// The Electron-owned backend must not outlive its parent, including on unexpected exit.
+if (process.send && process.env.KH_SHUTDOWN_TOKEN) process.once('disconnect', () => process.exit(0));
 ['SIGINT', 'SIGTERM', 'SIGHUP'].forEach(sig => process.on(sig, () => { cleanupBg(); process.exit(0); }));

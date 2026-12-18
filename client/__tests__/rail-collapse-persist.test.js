@@ -21,7 +21,7 @@ const { fx } = vi.hoisted(() => ({
       { id: 2, name: '后端服务', root_path: 'D:/work/be', sort_order: 2 },
     ],
     chats: [{ id: 11, project_id: 1, title: '修登录页' }],
-    hosts: [{ id: 5, name: '实验室机器', host: '10.0.0.5', port: 22, username: 'root' }],
+    hosts: [{ id: 5, name: '实验室机器', host: '203.0.113.5', port: 22, username: 'root' }],
   },
 }));
 
@@ -56,7 +56,7 @@ beforeEach(() => {
     { id: 1, name: '前端演练', root_path: 'D:/work/fe', sort_order: 1 },
     { id: 2, name: '后端服务', root_path: 'D:/work/be', sort_order: 2 },
   ];
-  fx.hosts = [{ id: 5, name: '实验室机器', host: '10.0.0.5', port: 22, username: 'root' }];
+  fx.hosts = [{ id: 5, name: '实验室机器', host: '203.0.113.5', port: 22, username: 'root' }];
 });
 
 describe('折叠清单本身', () => {
@@ -131,7 +131,7 @@ describe('远程主机：刷新页面不再全展开回来', () => {
   it('新加的一台连接默认展开', async () => {
     setCollapsed('h', 5, true);
     await remoteStore.refresh();
-    fx.hosts = [...fx.hosts, { id: 6, name: '第二台', host: '10.0.0.6', port: 22, username: 'root' }];
+    fx.hosts = [...fx.hosts, { id: 6, name: '第二台', host: '203.0.113.6', port: 22, username: 'root' }];
     await remoteStore.refresh();
     expect(remoteStore.state.hosts.find((h) => h.id === 6).open).toBe(true);
     expect(remoteStore.state.hosts.find((h) => h.id === 5).open).toBe(false);

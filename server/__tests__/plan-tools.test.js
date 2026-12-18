@@ -162,12 +162,12 @@ describe('没有会话 ID 时（侧栏/托管直调、新会话首条消息前�
 });
 
 describe('设置页与挂载条件', () => {
-  it('这三个工具没注册进 toolgate，所以设置→工具里不会出现（它的开关是会话的 Plan 模式）', () => {
-    for (const n of ['plan_write', 'plan_update', 'plan_list']) {
+  it('这四个工具没注册进 toolgate，所以设置→工具里不会出现（它的开关是会话的 Plan 模式）', () => {
+    for (const n of ['plan_write', 'plan_update', 'plan_list', 'plan_delete']) {
       expect(toolgate.registry.has(n)).toBe(false);
       expect(toolgate.isGateTool(n)).toBe(false);
     }
-    expect([...plantools.PLAN_NAMES].sort()).toEqual(['plan_list', 'plan_update', 'plan_write']);
+    expect([...plantools.PLAN_NAMES].sort()).toEqual(['plan_delete', 'plan_list', 'plan_update', 'plan_write']);
   });
 
   it('挂载只跟 plan_mode 走：关着时 tools 清单里没有计划工具，也没有它们的说明', () => {
@@ -198,5 +198,45 @@ describe('设置页与挂载条件', () => {
     expect(block).toContain('plan_list');
     expect(block).toMatch(/已废弃|不要再写/);
     expect(block).not.toMatch(/'<task-status idx="1" status="doing"\/>'/);
+  });
+});
+
+describe('plan_delete 删一条 / 清空', () => {
+  it('按 seq 删一条，剩下的编号重排成 1..n（不许留窟窿，模型会照行首数字传）', async () => {
+    await plantools.exec('plan_write', { items: '甲\n乙\n丙\n丁' }, { chatId: CHAT });
+    const r = await plantools.exec('plan_delete', { seq: '2' }, { chatId: CHAT });
+    expect(r.error).toBeUndefined();
+    expect(table()).toBe('1:pending 2:pending 3:pending');
+    expect(rows().map((x) => x.content)).toEqual(['甲', '丙', '丁']);
+    expect(r.output).toContain('第 2 条已删除');
+    expect(r.output).toContain('2. [pending] 丙');
+  });
+
+  it('删完最后一条就是空表，回执里说明已空', async () => {
+    await plantools.exec('plan_write', { items: '唯一一条' }, { chatId: CHAT });
+    const r = await plantools.exec('plan_delete', { seq: '1' }, { chatId: CHAT });
+    expect(rows().length).toBe(0);
+    expect(r.output).toContain('已空');
+  });
+
+  it('编号不存在时明确报错并列出当前列表，不做静默 no-op', async () => {
+    await plantools.exec('plan_write', { items: '甲\n乙' }, { chatId: CHAT });
+    const r = await plantools.exec('plan_delete', { seq: '9' }, { chatId: CHAT });
+    expect(r.error).toMatch(/编号 9 在当前计划里不存在/);
+    expect(r.error).toContain('1. [pending] 甲');
+    expect(rows().length).toBe(2);   // 一条都不能误删
+  });
+
+  it('all=true 清空整张表', async () => {
+    await plantools.exec('plan_write', { items: '甲\n乙\n丙' }, { chatId: CHAT });
+    const r = await plantools.exec('plan_delete', { all: true }, { chatId: CHAT });
+    expect(r.error).toBeUndefined();
+    expect(rows().length).toBe(0);
+    expect(r.output).toContain('计划已清空');
+  });
+
+  it('本来就没有计划时给可读的说明，而不是抛错', async () => {
+    const r = await plantools.exec('plan_delete', { seq: '1' }, { chatId: CHAT });
+    expect(r.error).toMatch(/还没有计划任务/);
   });
 });

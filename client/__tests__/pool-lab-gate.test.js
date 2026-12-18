@@ -1,10 +1,4 @@
-/**
- * ⑦ 多模型池挪进实验室（第六十二轮）：半废弃的入口必须真的收起来。
- *
- * 挂真 ChatComposer，输入 '/' 看补全列表：闸关着时 /pool 和 /supervise 都不该出现，
- * 开了才回来。这一条之所以要挂起来点：这两项是靠一个 computed 过滤掉的，
- * 漏改一处不会出现报错，只会出现「列表里看不到但敲进去照样能用」或者反过来。
- */
+// 已退役的命令不能被旧设置恢复。
 import { describe, it, expect, vi, beforeAll, afterEach } from 'vitest';
 import { createApp, h, nextTick, ref } from 'vue';
 import ChatComposer from '../src/features/chat/ChatComposer.vue';
@@ -58,23 +52,35 @@ describe('实验室闸与 / 命令补全', () => {
     expect(names.length).toBeGreaterThan(3);
   });
 
-  it('实验室打开多模型池后 /pool 回来，且只影响这一项', async () => {
+  it('旧多模型池设置不能恢复 /pool', async () => {
     uiPrefs.state.poolOn = true;
     uiPrefs.state.supervisorOn = false;
     await mountComposer();
     const names = cmdNames();
-    expect(names).toContain('/pool');
+    expect(names).not.toContain('/pool');
     expect(names).not.toContain('/supervise');
   });
 
-  it('筛成 /po 时关着闸仍然搜不到它（不是只是不显示首屏前 8 条）', async () => {
+  it('筛成 /poo 时关着闸仍然搜不到 /pool（不是只是不显示首屏前 8 条）', async () => {
     uiPrefs.state.poolOn = false;
-    draftText.value = '/po';
+    draftText.value = '/poo';
     await mountComposer();
     expect(cmdNames()).toEqual([]);
-    draftText.value = '/po';
+    draftText.value = '/poo';
     uiPrefs.state.poolOn = true;
     await nextTick();
-    expect(cmdNames()).toEqual(['/pool']);
+    expect(cmdNames()).toEqual([]);
+  });
+
+  it('/prompt-bypass 与 /pb 出现在命令补全里', async () => {
+    draftText.value = '/';
+    uiPrefs.state.poolOn = false;
+    await mountComposer();
+    draftText.value = '/pb';
+    await nextTick();
+    expect(cmdNames()).toContain('/pb');
+    draftText.value = '/prompt';
+    await nextTick();
+    expect(cmdNames()).toContain('/prompt-bypass');
   });
 });

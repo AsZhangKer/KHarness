@@ -1,7 +1,7 @@
 <template>
   <aside ref="railEl" class="rail" :class="{ collapsed, peek: collapsed && peek }">
     <!-- 和右栏那颗一模一样的把手，只是箭头方向反过来：左栏收起到左边 -->
-    <button ref="toggleEl" class="rail-toggle" type="button" :title="collapsed ? '展开会话栏（也可把鼠标贴到屏幕左边）' : '收起会话栏'" @click="collapsed = !collapsed">
+    <button ref="toggleEl" class="rail-toggle" type="button" :title="collapsed ? '展开会话栏' : '收起会话栏'" @click="collapsed = !collapsed">
       <i class="fas" :class="collapsed ? 'fa-chevron-right' : 'fa-chevron-left'"></i>
     </button>
     <!-- 收起时栏内内容整体让位，只剩这颗把手（和右栏 .dock / .dock-inner 同一套做法） -->
@@ -9,17 +9,52 @@
       <div class="brand">
         <img src="/icon.png" alt="" />
         <strong>KHarness</strong>
-        <span class="tag">NewUI</span>
       </div>
 
       <div class="actions">
-        <button class="action primary" type="button" @click="$emit('new-project')">
-          <i class="fas fa-folder"></i> 新建项目
-        </button>
-        <button class="action" type="button" @click="$emit('new-chat')">
-          <i class="fas fa-plus"></i> 新建会话
-        </button>
+        <div class="action-row">
+          <button class="action primary" type="button" @click="$emit('create')">
+            <i class="fas fa-plus" aria-hidden="true"></i> 新建
+          </button>
+          <button
+            ref="moreBtn"
+            class="action"
+            type="button"
+            :aria-expanded="moreOpen"
+            aria-haspopup="menu"
+            @click.stop="toggleMore"
+          >
+            <i class="fas fa-ellipsis" aria-hidden="true"></i> 更多
+          </button>
+        </div>
       </div>
+
+      <Teleport to="body">
+        <Transition name="more-pop">
+          <div
+            v-if="moreOpen"
+            ref="moreMenu"
+            class="rail-more-menu"
+            :style="moreStyle"
+            role="menu"
+            aria-label="更多"
+            @click.stop
+          >
+            <button type="button" role="menuitem" @click="pickMore('mcp')">
+              <i class="fas fa-plug" aria-hidden="true"></i>
+              <span>MCP Server</span>
+            </button>
+            <button type="button" role="menuitem" @click="pickMore('skills')">
+              <i class="fas fa-book" aria-hidden="true"></i>
+              <span>Skills</span>
+            </button>
+            <button type="button" role="menuitem" @click="pickMore('scheduled')">
+              <i class="fas fa-calendar-check" aria-hidden="true"></i>
+              <span>定时任务</span>
+            </button>
+          </div>
+        </Transition>
+      </Teleport>
 
       <!-- 条目级搜索（#220，和设置页那条搜索同一思路）：会话/项目/主机一多就翻不到。
            只按标题过滤、命中即展开 —— 搜正文要走服务端检索，那是另一件事。 -->
@@ -47,7 +82,7 @@
       </div>
 
       <div v-if="!localProjects.length && !localFreeChats.length && !filtering" class="tree-empty">
-        暂无项目，请点击「新建项目」或「新建会话」。
+        暂无项目。
       </div>
 
       <div v-for="p in shownProjects" :key="'p' + p.id" class="proj">
@@ -86,7 +121,7 @@
               @click="$emit('select-chat', c.id)"
               @contextmenu.prevent="$emit('menu', { kind: 'chat', item: c, x: $event.clientX, y: $event.clientY })"
             >
-              <i v-if="busyIds.includes(c.id)" class="fas fa-circle-notch fa-spin spin"></i>
+              <BusyIcon v-if="busyIds.includes(c.id)" :size="12" />
               <i v-else-if="c.pinned" class="fas fa-thumbtack pin"></i>
               <span class="name" :title="p.name + ' / ' + (c.title || '新会话')">
                 {{ p.name }} / {{ c.title || '新会话' }}
@@ -108,7 +143,7 @@
         </button>
       </div>
       <div v-if="!hosts.length && !filtering" class="tree-empty">
-        还没有远程主机，点击 + 新建SSH连接。
+        暂无远程主机，点击 + 新建。
       </div>
       <div v-for="h in shownHosts" :key="'h' + h.id" class="proj">
         <button
@@ -120,7 +155,7 @@
           <i class="fas" :class="h.open ? 'fa-chevron-down' : 'fa-chevron-right'"></i>
           <i class="fas fa-server"></i>
           <span class="name" :title="h.username + '@' + h.host + ':' + h.port">{{ h.name }}</span>
-          <i v-if="h.testing" class="fas fa-circle-notch fa-spin state" title="正在测试连接"></i>
+          <BusyIcon v-if="h.testing" :size="12" class="state" title="正在测试连接" />
           <i v-else-if="h.last_error" class="fas fa-triangle-exclamation state bad" :title="'上次连接失败：' + h.last_error"></i>
           <i v-else-if="h.last_ok" class="fas fa-circle-check state ok" title="上次连接正常"></i>
           <span class="row-x" title="删除连接" @click.stop="$emit('remove-host', h)">
@@ -155,7 +190,7 @@
                   @click="$emit('select-chat', c.id)"
                   @contextmenu.prevent="$emit('menu', { kind: 'chat', item: c, x: $event.clientX, y: $event.clientY })"
                 >
-                  <i v-if="busyIds.includes(c.id)" class="fas fa-circle-notch fa-spin spin"></i>
+                  <BusyIcon v-if="busyIds.includes(c.id)" :size="12" />
                   <i v-else-if="c.pinned" class="fas fa-thumbtack pin"></i>
                   <span class="name" :title="rp.name + ' / ' + (c.title || '新会话')">{{ rp.name }} / {{ c.title || '新会话' }}</span>
                   <span class="row-x" title="删除会话" @click.stop="$emit('remove-chat', c)">
@@ -175,7 +210,7 @@
             @click="$emit('select-chat', c.id)"
             @contextmenu.prevent="$emit('menu', { kind: 'chat', item: c, x: $event.clientX, y: $event.clientY })"
           >
-            <i v-if="busyIds.includes(c.id)" class="fas fa-circle-notch fa-spin spin"></i>
+            <BusyIcon v-if="busyIds.includes(c.id)" :size="12" />
             <i v-else class="fas fa-globe"></i>
             <span class="name" :title="c.title || '新会话'">{{ c.title || '新会话' }}</span>
             <span class="row-x" title="删除会话" @click.stop="$emit('remove-chat', c)">
@@ -183,7 +218,7 @@
             </span>
           </button>
           <div v-if="!shownRemoteProjects(h.id).length && !shownRemoteFreeChats(h.id).length && !filtering" class="tree-empty indent">
-            这台机器下还没有项目。右键连接选「新建远端项目」，选好远端目录即可。
+            暂无项目。右键连接 → 新建远端项目。
           </div>
           </div>
         </div>
@@ -204,7 +239,7 @@
         @click="$emit('select-chat', c.id)"
         @contextmenu.prevent="$emit('menu', { kind: 'chat', item: c, x: $event.clientX, y: $event.clientY })"
       >
-        <i v-if="busyIds.includes(c.id)" class="fas fa-circle-notch fa-spin spin"></i>
+        <BusyIcon v-if="busyIds.includes(c.id)" :size="12" />
         <i v-else-if="c.pinned" class="fas fa-thumbtack pin"></i>
         <span class="name" :title="c.title || '新会话'">{{ c.title || '新会话' }}</span>
         <span class="row-x" title="删除会话" @click.stop="$emit('remove-chat', c)">
@@ -216,14 +251,16 @@
 
     <div class="foot">
       <!-- 桌面端的回收站入口在窗口顶栏「文件」菜单里（WindowBar）；浏览器打开时那条栏压根不渲染，
-           所以这里只在非桌面端留一颗按钮，否则网页模式下就彻底没有入口了 -->
+           所以这里只在非桌面端留一颗按钮，否则网页模式下就彻底没有入口了。
+           图标放右端那颗圆盘里（与「新建会话 / 新建项目」同一套 .action 语言）：
+           以前图标裸在文字左边，底部两颗与顶部两颗是两种写法。 -->
       <button v-if="!isDesktop" class="action" type="button" @click="$emit('open-recycle')">
-        <i class="fas fa-trash-can"></i> 回收站
+        回收站 <i class="fas fa-trash-can"></i>
       </button>
       <!-- 这里叫「选项」不叫「设置」：系统里另有一页就叫「设置」（系统 → 设置），
            两个入口同名会让人以为点进去是同一个地方。路由和事件名照旧不动。 -->
       <button class="action" type="button" @click="$emit('open-settings')">
-        <i class="fas fa-gear"></i> 选项
+        选项 <i class="fas fa-gear"></i>
       </button>
     </div>
     </div>
@@ -231,7 +268,8 @@
 </template>
 
 <script setup>
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import BusyIcon from '../../ui/BusyIcon.vue';
 import { useSlidingPill } from '../../ui/useSlidingPill';
 import { useEdgePeek } from '../../ui/useEdgePeek';
 
@@ -245,7 +283,51 @@ const props = defineProps({
   railW: { type: Number, default: 260 },
 });
 
-const emit = defineEmits(['new-project', 'new-chat', 'select-chat', 'toggle-project', 'open-settings', 'remove-project', 'remove-chat', 'menu', 'open-recycle', 'reorder', 'new-host', 'toggle-host', 'remove-host']);
+const emit = defineEmits(['create', 'new-project', 'new-chat', 'select-chat', 'toggle-project', 'open-settings', 'remove-project', 'remove-chat', 'menu', 'open-recycle', 'reorder', 'new-host', 'toggle-host', 'remove-host', 'open-mcp', 'open-skills', 'open-scheduled']);
+
+/* 「更多」侧边下拉：挂在 body 上做 fixed 定位，避免被 .rail-inner 的 overflow:hidden 裁掉 */
+const moreOpen = ref(false);
+const moreBtn = ref(null);
+const moreMenu = ref(null);
+const moreStyle = ref({});
+function placeMore() {
+  const r = moreBtn.value?.getBoundingClientRect();
+  if (!r) return;
+  const width = 196;
+  const left = Math.max(8, Math.min(r.left, window.innerWidth - width - 8));
+  const top = Math.min(r.bottom + 6, Math.max(8, window.innerHeight - 150));
+  moreStyle.value = { left: `${left}px`, top: `${top}px`, width: `${width}px` };
+}
+function toggleMore() {
+  moreOpen.value = !moreOpen.value;
+  if (moreOpen.value) nextTick(placeMore);
+}
+function closeMore() { moreOpen.value = false; }
+function pickMore(kind) {
+  closeMore();
+  if (kind === 'mcp') emit('open-mcp');
+  else if (kind === 'skills') emit('open-skills');
+  else if (kind === 'scheduled') emit('open-scheduled');
+}
+function onMoreDocDown(e) {
+  if (!moreOpen.value) return;
+  if (moreMenu.value?.contains(e.target) || moreBtn.value?.contains(e.target)) return;
+  closeMore();
+}
+function onMoreKey(e) { if (e.key === 'Escape') closeMore(); }
+function onMoreViewport() { if (moreOpen.value) closeMore(); }
+onMounted(() => {
+  document.addEventListener('pointerdown', onMoreDocDown, true);
+  document.addEventListener('keydown', onMoreKey);
+  window.addEventListener('resize', onMoreViewport);
+  window.addEventListener('scroll', onMoreViewport, true);
+});
+onBeforeUnmount(() => {
+  document.removeEventListener('pointerdown', onMoreDocDown, true);
+  document.removeEventListener('keydown', onMoreKey);
+  window.removeEventListener('resize', onMoreViewport);
+  window.removeEventListener('scroll', onMoreViewport, true);
+});
 
 /** 桌面端（自绘顶栏那条栏会渲染）与浏览器模式的区分：回收站入口只在一边出现，别两边都没有 */
 const isDesktop = typeof window !== 'undefined' && !!(window.khDesktop && window.khDesktop.frameless);
@@ -530,6 +612,35 @@ function onDragEnd() {
   gap: 2px;
   padding: 4px 8px 10px;
 }
+.action-row { display: flex; gap: 4px; }
+.action-row .action { flex: 1; justify-content: center; gap: 6px; padding: 8px 6px; white-space: nowrap; }
+.rail-more-menu {
+  position: fixed;
+  z-index: 310;
+  display: grid;
+  gap: 2px;
+  padding: 6px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 10px);
+  box-shadow: var(--shadow);
+}
+.rail-more-menu button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 6px;
+  color: var(--text);
+  text-align: left;
+  font-size: 12px;
+}
+.rail-more-menu button:hover { background: var(--bg-hover); }
+.rail-more-menu button i { width: 15px; text-align: center; color: var(--text-3); }
+.more-pop-enter-active, .more-pop-leave-active { transition: opacity 0.12s ease, transform 0.12s ease; }
+.more-pop-enter-from, .more-pop-leave-to { opacity: 0; transform: translateY(-4px); }
+@media (prefers-reduced-motion: reduce) { .more-pop-enter-active, .more-pop-leave-active { transition: none; } }
 .action {
   display: flex;
   align-items: center;
@@ -542,6 +653,7 @@ function onDragEnd() {
 }
 .action:hover { background: var(--bg-hover); }
 .action.primary { background: var(--bg-panel); }
+.action.primary:is(:hover, :focus-visible) { background: var(--bg-hover); color: var(--text); }
 .action i { width: 16px; text-align: center; color: var(--text-2); }
 /* 条目级搜索框（#220）：贴着那两颗动作按钮，收栏时跟着一起让位 */
 .rail-search { position: relative; padding: 0 8px 8px; }

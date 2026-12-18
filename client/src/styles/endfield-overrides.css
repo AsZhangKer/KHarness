@@ -183,9 +183,13 @@
   font-weight: 500;
   box-shadow: none;
 }
-/* 母本行与行之间没有分隔线（靠 6px 缝），把旧的那道 inset 1px 撤掉 */
-:root[data-theme='endfield'] .rail .proj-head + .proj-body .chat-row:first-child,
-:root[data-theme='endfield'] .rail .chat-row + .chat-row {
+/* 母本行与行之间没有分隔线（靠 6px 缝），把旧的那道 inset 1px 撤掉。
+   ⚠ 必须带 :not(.active)：这条的选择器（:root + .rail + .proj-head + .proj-body + .chat-row + :first-child
+   = 0,6,0）比下面的 .chat-row.active（0,4,0）更高，不带这个排除就会把**每个项目下第一个会话**
+   的左侧 4px 黄条一起清掉 —— 表现就是「只有每组的头一条选中时没有黄条」。
+   同理 .chat-row + .chat-row 那条也加，避免以后有人改成整块选择器又踩一次。 */
+:root[data-theme='endfield'] .rail .proj-head + .proj-body .chat-row:first-child:not(.active),
+:root[data-theme='endfield'] .rail .chat-row + .chat-row:not(.active) {
   box-shadow: none;
 }
 :root[data-theme='endfield'] .rail .chat-row:hover {
@@ -197,6 +201,12 @@
 :root[data-theme='endfield'] .rail .proj-head.active {
   background: #2e2e2e;
   color: #f2f2f2;
+  box-shadow: inset 4px 0 0 #ffff0e;
+}
+/* 兜底：endfield-parts 那条「首行/相邻行补 hairline」的选择器权重（0,5,0）压得过上一行（0,4,0），
+   这里用更长的选择器（0,7,0）把黄条钉死 —— 少这一条就只会在「每个项目的第一条会话」上丢黄条。 */
+:root[data-theme='endfield'] .rail .proj-head + .proj-body .chat-row.active:first-child,
+:root[data-theme='endfield'] .rail .chat-row.active + .chat-row.active {
   box-shadow: inset 4px 0 0 #ffff0e;
 }
 :root[data-theme='endfield'] .rail .chat-row.active .name,
@@ -336,6 +346,39 @@
 :root[data-theme='endfield'] .k-dd-menu.ef-dd__menu .ef-dd__label {
   flex: 0 1 auto;
   min-width: 0;
+}
+
+/* ──────────────────────────────────────────────────────────────────────────
+   母本 .ef-dd__btn 是**无条件** z-index:2（「胶囊压在菜单口上」那一下）。
+   母本整页只有一个下拉，所以看不出这条的副作用：
+   我们同一列常并排好几颗（字体 / 消息区最大宽度 / 思考档位 / 审批档），
+   菜单一打开，**其他几颗的按钮也带着 z-index:2 浮在菜单之上** ——
+   截图里「默认」那颗白胶囊直接穿过了「消息区最大宽度」的深灰菜单，
+   看着像菜单里混进了一个按钮。
+
+   口径：抬起来的只能是**打开着的那一颗**。其余退回 0（不参与层叠），
+   菜单自己是 z-index:1，于是能干净地盖住它们；被点开那颗仍按母本压在菜单口上。
+   ────────────────────────────────────────────────────────────────────────── */
+:root[data-theme='endfield'] .k-dropdown.ef-dd .ef-dd__btn { z-index: 0; }
+:root[data-theme='endfield'] .k-dropdown.ef-dd.is-open { z-index: 30; }
+:root[data-theme='endfield'] .k-dropdown.ef-dd.is-open .ef-dd__btn { z-index: 2; }
+/* 在裁切容器内使用独立浮层；普通终末地下拉仍保持母本 CSS 连体位置。 */
+:root[data-theme='endfield'] .k-dd-menu.pop.ef-dd__menu.k-dd-floating {
+  display: block;
+  position: fixed;
+  inset: auto;
+  z-index: 130;
+  min-width: 0;
+  max-width: calc(100vw - 16px);
+  padding: 5px;
+  background: #484747;
+  border-radius: 10px;
+}
+:root[data-theme='endfield'] .k-dd-menu.k-dd-floating .k-dd-item {
+  height: auto;
+  min-height: 28px;
+  padding: 5px 8px;
+  font-size: 12px;
 }
 
 /* ──────────────────────────────────────────────────────────────────────────
@@ -721,9 +764,19 @@
 }
 :root[data-theme='endfield'] .page .table tbody tr:hover { background: rgba(33, 33, 33, 0.05); }
 
-/* ⑧ 小钮字号：.btn.sm / .k-btn.sm 原来是 11px，比正文小两档，在表里读不出来 */
+/* ⑧ 小钮字号：.btn.sm / .k-btn.sm 原来是 11px，比正文小两档，在表里读不出来。
+      这里用 :where 之外的三段式把特异性压到「组件 scoped 之后仍能赢」：
+      ManageModelsPage 等页面自带的 `.btn.sm { padding: 4px 8px; font-size: 11px }`
+      带 scoped 属性同特异度、后加载，以前会把终末地这一档顶回 11px / 4px 内距 ——
+      表现就是「模型列表里的按钮比别处矮一截、字小一号」。 */
+:root[data-theme='endfield'] .page .card .btn.sm,
+:root[data-theme='endfield'] .page .card .k-btn.sm,
 :root[data-theme='endfield'] .btn.sm,
-:root[data-theme='endfield'] .k-btn.sm { font-size: 12px; }
+:root[data-theme='endfield'] .k-btn.sm { font-size: 12px; padding: 6px 12px; min-width: 0; }
+/* 行内一排操作按钮：宽度按内容走，但给一个最小宽度，避免「编辑 / 删除」这种两字钮
+   与「管理模型」四字钮并排时参差得像没对齐 */
+:root[data-theme='endfield'] .page .card .row-actions .btn.sm,
+:root[data-theme='endfield'] .page .card .row .btn.sm { min-width: 64px; justify-content: center; }
 
 /* ⑨ 行内文字链（工具清单的「全开 / 全关」、MCP 的「展开工具清单」）：
       一律 --text-3 压在白卡上偏灰 ⇒ 收到 #3a3a3a 过 AA，hover 才给纯黑 */

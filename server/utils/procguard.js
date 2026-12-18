@@ -89,4 +89,60 @@ async function killTree(pid) {
   return { ok: true, method: 'already-gone', note: `PID ${n} 已不存在，无需清理` };
 }
 
-module.exports = { claim, release, isOwned, killTree, _owned: owned };
+/**
+ * 同步版整树结束（**只在进程退出时用**）。
+ * 退出钩子里没法 await：process.on('exit') 只给同步代码，异步的 killTree 会被直接掐断，
+ * 结果就是「服务退了，AI 起的 dev server 还在跑」—— 这就是留孤儿的原因。
+ * 校验口径与异步版一致：只杀本服务登记过的、且不是自身/父进程的；镜像名用同步 tasklist 复核。
+ */
+function tasklistImageSync(pid) {
+  if (!isWin()) return null;
+  try {
+    const out = require('child_process').execFileSync(
+      'tasklist',
+      ['/FI', 'PID eq ' + Number(pid), '/FO', 'CSV', '/NH'],
+      { windowsHide: true, timeout: 4000, encoding: 'utf8' }
+    );
+    const line = String(out || '').split(/\r?\n/).find((l) => l && l.includes(String(pid)));
+    if (!line) return null;
+    const m = line.match(/^"([^"]+)"/);
+    return m ? m[1].toLowerCase() : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function killTreeSync(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 1) return { ok: false, note: 'PID 非法（' + pid + '）' };
+  if (isProtectedPid(n)) return { ok: false, note: 'PID ' + n + ' 属于系统或本服务自身链路，已拒绝终止' };
+  const rec = owned.get(n);
+  if (!rec) return { ok: false, note: 'PID ' + n + ' 不是本服务登记的进程，已拒绝终止' };
+  owned.delete(n);
+  if (isWin()) {
+    const now = tasklistImageSync(n);
+    if (now === null) return { ok: true, method: 'already-gone' };
+    if (rec.image && now !== rec.image) {
+      return { ok: false, method: 'image-mismatch', note: 'PID ' + n + ' 现为「' + now + '」，与登记的「' + rec.image + '」不符（PID 可能已被回收）' };
+    }
+    try {
+      require('child_process').execFileSync('taskkill', ['/PID', String(n), '/T', '/F'], { windowsHide: true, timeout: 8000, stdio: 'ignore' });
+      return { ok: true, method: 'taskkill /T /F' };
+    } catch (e) {
+      return { ok: false, method: 'taskkill', note: String((e && e.message) || e).slice(0, 160) };
+    }
+  }
+  try { process.kill(-n, 'SIGKILL'); return { ok: true, method: 'killpg' }; } catch (e) { /* 组不存在 */ }
+  try { process.kill(n, 'SIGKILL'); return { ok: true, method: 'kill' }; } catch (e) { return { ok: true, method: 'already-gone' }; }
+}
+
+/** 退出时统一回收：把所有登记过、还活着的子进程整树结束。返回杀了几个。 */
+function killAllOwnedSync() {
+  let n = 0;
+  for (const pid of [...owned.keys()]) {
+    try { const r = killTreeSync(pid); if (r.ok) n += 1; } catch (e) { /* 单个失败不影响别的 */ }
+  }
+  return n;
+}
+
+module.exports = { claim, release, isOwned, killTree, killTreeSync, killAllOwnedSync, _owned: owned };

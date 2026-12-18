@@ -32,6 +32,24 @@ const db = new Database(dbPath);
 
 db.pragma('journal_mode = WAL');
 
+/* ---- 读延迟相关的 PRAGMA（2026-12-10 实测后加的，数字见提交说明） ----
+ * 库到一两百 MB 后，页缓存 16MB 命中率很低，老是走 read() 系统调用：
+ * 实测「取一个会话最近 60 条（约 120MB 轨迹）」从 90ms 降到 17ms。
+ * 全是**只影响读取路径**的参数，不改一个字节的数据，也不改查询语义：
+ *   mmap_size   把库文件映射进地址空间，按需调页，省掉一次内核→用户态拷贝；
+ *   cache_size  页缓存提到 64MB（原来是 16MB），库比缓存大时这是命中率的分水岭；
+ *   temp_store  ORDER BY / GROUP BY 的临时表放内存（默认落磁盘临时文件）；
+ *   autocheckpoint WAL 每 8MB 再检查点一次（原 4MB），减少写之间插进来的刷盘。
+ * 任何一条设不上都不该影响启动 —— 老库/特殊文件系统上见过 mmap 报错。 */
+for (const p of [
+  'mmap_size = 536870912',      // 512MB：大于库文件就整库映射，按需调入，不占物理内存
+  'cache_size = -65536',        // 64MB
+  'temp_store = MEMORY',
+  'wal_autocheckpoint = 2000',  // 8MB
+]) {
+  try { db.pragma(p); } catch (e) { /* 这条不生效就算了，别让整个服务起不来 */ }
+}
+
 // KHarness 数据表：模型/提供商/测试结果/对话 + 站点设置
 // （桌面端 harness 去鉴权：ai_chats.user_id 保留列但恒为 1，无 users 表）
 function createSchema() {
@@ -242,8 +260,62 @@ function createSchema() {
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );
 
+    -- 定时任务：按本机时区到点把说明当作用户消息发给指定模型
+    CREATE TABLE IF NOT EXISTS scheduled_tasks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL DEFAULT '',
+      prompt TEXT NOT NULL,
+      schedule_type TEXT NOT NULL DEFAULT 'daily',
+      time_of_day TEXT NOT NULL DEFAULT '09:00',
+      weekday INTEGER NOT NULL DEFAULT 1,
+      custom_mode TEXT NOT NULL DEFAULT 'weekly',
+      weekdays TEXT NOT NULL DEFAULT '',
+      month_days TEXT NOT NULL DEFAULT '',
+      run_date TEXT NOT NULL DEFAULT '',
+      timezone TEXT NOT NULL DEFAULT '',
+      rrule TEXT NOT NULL DEFAULT '',
+      exec_mode TEXT NOT NULL DEFAULT 'new_each',
+      project_id INTEGER,
+      target_chat_id INTEGER,
+      model_id INTEGER,
+      thinking_level TEXT NOT NULL DEFAULT 'medium',
+      new_chat INTEGER NOT NULL DEFAULT 1,
+      notify TEXT NOT NULL DEFAULT 'important',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      next_run_at INTEGER,
+      last_run_at TEXT,
+      last_status TEXT DEFAULT '',
+      last_error TEXT DEFAULT '',
+      last_chat_id INTEGER,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    -- OpenAI 兼容 API 中转：多个中转共用全局端口与 API Key，映射后的公开模型名全局唯一
+    CREATE TABLE IF NOT EXISTS relays (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL DEFAULT '',
+      provider_id INTEGER NOT NULL,
+      passthrough INTEGER NOT NULL DEFAULT 1,
+      rpm INTEGER NOT NULL DEFAULT 0,
+      rph INTEGER NOT NULL DEFAULT 0,
+      rpd INTEGER NOT NULL DEFAULT 0,
+      max_thinking_level TEXT NOT NULL DEFAULT '',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS relay_models (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      relay_id INTEGER NOT NULL,
+      upstream_model_id TEXT NOT NULL,
+      public_model_id TEXT NOT NULL COLLATE NOCASE UNIQUE,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (relay_id) REFERENCES relays(id) ON DELETE CASCADE
+    );
+
     CREATE INDEX IF NOT EXISTS idx_ai_chats_user ON ai_chats(user_id);
     CREATE INDEX IF NOT EXISTS idx_ai_chat_messages_chat ON ai_chat_messages(chat_id);
+    CREATE INDEX IF NOT EXISTS idx_relay_models_relay ON relay_models(relay_id);
   `);
 }
 
@@ -363,7 +435,21 @@ const MIGRATIONS = [
   // 本轮 token 明细（{prompt,completion,cached,reasoning,rounds} 一份 JSON）：
   // 右栏「用量信息」那四格以前只活在 SSE done 帧的内存里，一刷新就归零，
   // 也从来没有「上一轮的结果」可看（他第七十四轮报的那条）。回合末随 assistant 消息落库。
-  'ALTER TABLE ai_chat_messages ADD COLUMN usage_json TEXT'
+  'ALTER TABLE ai_chat_messages ADD COLUMN usage_json TEXT',
+  // 这条用户消息是用 /prompt-bypass（/pb）发的：状态保留在消息行上，刷新后气泡旁仍能标出黄色感叹号
+  'ALTER TABLE ai_chat_messages ADD COLUMN prompt_bypass INTEGER DEFAULT 0',
+  // 定时任务：自定义重复（按周多选 / 按月多选日期）与关闭新聊天时绑定的执行器会话
+  'ALTER TABLE scheduled_tasks ADD COLUMN custom_mode TEXT DEFAULT \'weekly\'',
+  'ALTER TABLE scheduled_tasks ADD COLUMN weekdays TEXT DEFAULT \'\'',
+  'ALTER TABLE scheduled_tasks ADD COLUMN month_days TEXT DEFAULT \'\'',
+  'ALTER TABLE scheduled_tasks ADD COLUMN target_chat_id INTEGER',
+  // 自动化任务增强：名称、执行位置、关联工作区、仅一次日期、时区、RRULE 自定义规则
+  'ALTER TABLE scheduled_tasks ADD COLUMN name TEXT DEFAULT \'\'',
+  'ALTER TABLE scheduled_tasks ADD COLUMN exec_mode TEXT DEFAULT \'\'',
+  'ALTER TABLE scheduled_tasks ADD COLUMN project_id INTEGER',
+  'ALTER TABLE scheduled_tasks ADD COLUMN run_date TEXT DEFAULT \'\'',
+  'ALTER TABLE scheduled_tasks ADD COLUMN timezone TEXT DEFAULT \'\'',
+  'ALTER TABLE scheduled_tasks ADD COLUMN rrule TEXT DEFAULT \'\''
 ];
 
 // 上游协议：openai（默认，现状行为）/ anthropic / custom（用户自填端点与字段映射）
@@ -383,11 +469,11 @@ const UNDO_MIGRATIONS = [
 // 数据修复：早期版本把「空回复」也记为可用并记录了延迟，这里统一改判不可用并清掉延迟，
 // 以免这些模型继续出现在测速统计 / 延迟排序里（幂等，可重复执行）
 const DATA_FIXUPS = [
-  "UPDATE ai_model_results SET status = 'error', latency_ms = NULL, " +
-  "error = COALESCE(NULLIF(error, ''), '历史空回复记录，已按不可用处理') " +
-  "WHERE status = 'ok' AND (reply IS NULL OR trim(reply) = '' OR reply LIKE '%空回复%')",
-  // 早期回合级 cwd 校验借用了本机 fs.statSync：远程会话的 '/home/ker' 在 Windows 上被看成
-  // 'D:\home\ker' → 判「目录不存在」→ 掉回本机默认目录并写回库里，之后每条远端命令的 cd 前置都失败。
+  /* 2026-12-10 撤掉这条：它每次启动都在改模型的「可用/异常」状态，
+     而用户的口径是「只有模型列表里手动测试才能改状态」。
+     历史数据保持原样，打开模型页看到的就是当初测出来的结果。 */
+  // 早期回合级 cwd 校验借用了本机 fs.statSync：远程会话的 '/home/user' 在 Windows 上被看成
+  // 'D:\home\user' → 判「目录不存在」→ 掉回本机默认目录并写回库里，之后每条远端命令的 cd 前置都失败。
   // 这里按「远端项目根 → 连接起始目录 → 家目录」重填；判据是首字符不是 '/'（含空串与盘符路径）。
   "UPDATE ai_chats SET cwd = COALESCE(" +
   "(SELECT CASE WHEN substr(p.root_path,1,1)='/' THEN p.root_path END FROM projects p WHERE p.id = ai_chats.project_id)," +
@@ -397,7 +483,9 @@ const DATA_FIXUPS = [
   " WHERE remote_id IS NOT NULL AND substr(COALESCE(cwd,''),1,1) <> '/'",
   // 终端的「管理员权限」开关撤了（走 UAC 代理会把新建终端整个卡住）；这行设置再没人读，顺手清掉，
   // 免得以后有人看见 term_admin='1' 以为还有这条能力。
-  "DELETE FROM settings WHERE key = 'term_admin'"
+  "DELETE FROM settings WHERE key = 'term_admin'",
+  // 定时任务旧行补执行位置：原本关掉「每次新聊天」的对应「使用已有会话」，其余保持「每次新建会话」
+  "UPDATE scheduled_tasks SET exec_mode = CASE WHEN COALESCE(new_chat, 1) = 0 THEN 'existing' ELSE 'new_each' END WHERE COALESCE(exec_mode, '') = ''"
 ];
 
 function runMigrations() {
@@ -571,6 +659,7 @@ function initDatabase() {
   if (initialized) return;
   createSchema();
   runMigrations();
+  require('./utils/approval-upgrade').retireApprovalLab(db);
   // 放在 runMigrations 之后：重建用的是「补齐所有历史列之后」的那份原文
   migrateChatModelNullable();
   insertDefaultData();

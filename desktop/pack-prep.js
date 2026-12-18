@@ -89,6 +89,7 @@ const SERVER_SKIP_DIRS = [
 // 精确到文件的排除：本机数据/隐私，一律不进安装包
 const SERVER_SKIP_FILES = [
   'data/weather-cities.json', // 第三方下载的城市表，首用时会重新拉
+  'Microsoft/Windows/PowerShell/ModuleAnalysisCache', // Windows 在测试环境生成的本机缓存
 ];
 // 这些前缀开头的文件一律跳过（数据库及其临时/备份副本，里面有真实密钥和全部对话）
 const SERVER_SKIP_PREFIX = ['kh.db'];
@@ -119,7 +120,7 @@ fs.cpSync(path.join(ROOT, 'server'), payload, {
     if (!rel) return true;
     if (shouldSkip(rel)) return false;
     /* npm 会在 server/node_modules 里放一个和根包同名的 junction 指回仓库根
-       （实测：server\node_modules\kharness → D:\1\kharness-NewUI-dev）。
+       （实测：server\node_modules\kharness → D:\projects\kharness）。
        跟着它递归就是无限套娃 —— 而 build/server-payload 正好也在根里，于是越拷越深，
        直到撞上 Windows 路径长度上限，表现为「系统找不到指定的路径」，Inno/NSIS 直接编不过。
        所以：链接一律不带（真需要依赖的话它是实体目录），再兜一层「不许出现 build/server-payload」。 */
@@ -195,6 +196,28 @@ if (!fs.existsSync(path.join(payload, 'node_modules', 'better-sqlite3', 'build',
 if (fs.existsSync(path.join(payload, 'data', 'defaults.js')) === false) {
   console.log('!! server/data/defaults.js 漏了：database.js 启动就要 require 它');
   process.exit(1);
+}
+
+/* ---------- 3.5) Node ABI 自检（1.5.16 那次翻车换来的） ----------
+ * 包里带的 node.exe 是「运行 pack-prep 的那个 node」，而 better-sqlite3 的 .node 是按
+ * 某一份 Node ABI 编的 —— 两者不一致时，装完点开就是黑一下没了，desktop.log 里只有
+ * 一句 ERR_DLOPEN_FAILED（1.5.16：捆了 Node 26 的运行时 + Node 22 ABI 的原生模块）。
+ * 这里在打包前就用**即将进包的那个 node** 真 require 一次，错了当场停，别等用户装。
+ */
+{
+  const probe = path.join(payload, 'node_modules', 'better-sqlite3');
+  const r = spawnSync(nodeDst, ['-e', `const db = new (require(${JSON.stringify(probe)}))(':memory:'); if (db.prepare('SELECT 1 AS ready').get().ready !== 1) process.exit(1); db.close(); console.log('ok')`], { encoding: 'utf8' });
+  const out = `${r.stdout || ''}${r.stderr || ''}`.trim();
+  if (r.status !== 0 || !/ok/.test(out)) {
+    const ver = spawnSync(nodeDst, ['-v'], { encoding: 'utf8' }).stdout.trim();
+    console.log(`!! 包内 node（${ver}）加载 better-sqlite3 失败 —— 装机后后端一定起不来：`);
+    console.log(out.split('\n').slice(0, 8).map((x) => '   ' + x).join('\n'));
+    console.log(`   出包用的 node 是 ${process.version}（${process.execPath}）`);
+    console.log('   修法：用与 server/node_modules 里原生模块同一 ABI 的 node 跑 pack-prep，');
+    console.log('         或先用那份 node 在 server/ 下 npm rebuild better-sqlite3。');
+    process.exit(1);
+  }
+  console.log(`Node ABI 自检通过：包内 ${spawnSync(nodeDst, ['-v'], { encoding: 'utf8' }).stdout.trim()} 能加载 better-sqlite3`);
 }
 
 /* ---------- 4) 前端产物 ---------- */

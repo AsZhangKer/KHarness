@@ -32,8 +32,21 @@ export function normDiffLine(l) {
  * 返回每行 {kind, mark, html}；html 已转义，可直接 v-html。
  */
 export function diffView(rows, lang) {
-  const norm = (rows || []).map(normDiffLine);
-  const htmls = highlightToLines(norm.map((r) => r.text).join('\n'), lang);
+  const norm = (Array.isArray(rows) ? rows : []).map(normDiffLine);
+  // 只高亮已知语言、可控体积；很长的单行（例如压缩后的 JSON）按纯文本完整显示。
+  const sample = norm.map((r) => r.text).join('\n');
+  const htmls = lang && sample.length <= 30_000 ? highlightToLines(sample, lang) : [];
   norm.forEach((r, i) => { r.html = htmls[i] || escapeHtml(r.text); });
   return norm;
+}
+
+export function diffStats(rows) {
+  let added = 0;
+  let removed = 0;
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const { kind } = normDiffLine(row);
+    if (kind === 'add') added++;
+    else if (kind === 'del') removed++;
+  }
+  return { added, removed };
 }

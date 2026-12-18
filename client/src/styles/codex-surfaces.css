@@ -1,0 +1,116 @@
+/* Codex: keep KHarness's layout and the selected theme. Neutral anchors set the
+   visual hierarchy; a little of the theme comes through on every large surface. */
+:root[data-ui-style='codex'] {
+  --codex-canvas: color-mix(in srgb, #181818 88%, var(--bg-main));
+  --codex-rail: color-mix(in srgb, #1c1c1c 86%, var(--bg));
+  --codex-panel: color-mix(in srgb, #222 84%, var(--bg-elev));
+  --codex-float: color-mix(in srgb, #272727 84%, var(--surface-pop));
+  --codex-composer: color-mix(in srgb, #353535 86%, var(--bg-panel));
+  --codex-active: color-mix(in srgb, #2e2e2e 75%, var(--bg-active));
+  --codex-hover: color-mix(in srgb, var(--codex-composer) 72%, var(--codex-rail));
+  --codex-line: color-mix(in srgb, var(--text) 9%, transparent);
+  --codex-control-line: color-mix(in srgb, var(--text) 16%, transparent);
+  --codex-muted: color-mix(in srgb, var(--text) 64%, var(--codex-canvas));
+  --codex-text: color-mix(in srgb, var(--text) 86%, var(--codex-canvas));
+  --codex-toggle: #087fc8;
+  --radius-sm: 10px;
+  --radius-xs: 7px;
+}
+:root[data-ui-style='codex'][data-theme-mode='light'] {
+  --codex-canvas: color-mix(in srgb, #fcfcfc 72%, var(--bg-main));
+  --codex-rail: color-mix(in srgb, #f2f2f2 74%, var(--bg));
+  --codex-panel: color-mix(in srgb, #f6f6f6 73%, var(--bg-panel));
+  --codex-float: color-mix(in srgb, #fff 72%, var(--surface-pop));
+  --codex-composer: color-mix(in srgb, #ededed 73%, var(--bg-active));
+  --codex-active: color-mix(in srgb, #e2e2e2 68%, var(--bg-active));
+  --codex-toggle: #0968ac;
+}
+
+:root[data-ui-style='codex'] :is(.chat-page, .chat-page .main, .chat-page .stream, .shell-main) {
+  background-color: var(--codex-canvas);
+  color: var(--codex-text);
+}
+:root[data-ui-style='codex'] :is(.kh-winbar, .shell-nav, .rail-inner, .dock-inner) {
+  background: var(--codex-rail);
+  border-color: var(--codex-line);
+  box-shadow: none;
+}
+:root[data-ui-style='codex'] .titlebar { border-color: var(--codex-line); }
+:root[data-ui-style='codex'] :is(.brand strong, .wb-brand strong, .page-head h1, .page section[data-tab] > h3) {
+  font-weight: 600;
+  letter-spacing: -.015em;
+}
+:root[data-ui-style='codex'] :is(.nav-pill, .tree-pill, .k-tabs .k-tab-bar, .rail .action.primary) {
+  border-color: transparent;
+  background: var(--codex-active);
+  box-shadow: none;
+}
+:root[data-ui-style='codex'] :is(.nav-link, .rail .action, .wb-mbtn, .k-tabs .k-tab) {
+  border-radius: var(--radius-sm);
+  color: var(--codex-muted);
+  font-weight: 500;
+}
+:root[data-ui-style='codex'] :is(.nav-link, .rail .action, .wb-mbtn, .k-tabs .k-tab):is(:hover, .active, .on, .primary) {
+  color: var(--text);
+}
+:root[data-ui-style='codex'] :is(.nav-link, .rail .action, .wb-mbtn, .k-tabs .k-tab):hover { background: var(--codex-hover); }
+:root[data-ui-style='codex'] :is(.rail-toggle, .dock-toggle, .titlebar .icon-btn) { box-shadow: none; border-color: var(--codex-line); }
+
+/* The composer reads as one surface; its controls don't each need a frame. */
+:root[data-ui-style='codex'] .composer .box.ui-chat-input {
+  background: var(--codex-composer);
+  border-color: var(--codex-line);
+  border-radius: 20px;
+  box-shadow: none;
+}
+:root[data-ui-style='codex'] .composer .box.ui-chat-input:focus-within { border-color: var(--codex-control-line); }
+:root[data-ui-style='codex'] .composer .comp-wrap { background: transparent; }
+:root[data-ui-style='codex'] .composer textarea::placeholder { color: var(--codex-muted); }
+:root[data-ui-style='codex'] .composer .bar :is(.icon-btn, .k-dd-trigger, .model-more, .bar-btn) {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--codex-text);
+  border-radius: var(--radius-sm);
+}
+:root[data-ui-style='codex'] .composer .bar :is(.icon-btn, .k-dd-trigger, .model-more, .bar-btn):hover {
+  background: var(--codex-hover);
+  color: var(--text);
+}
+:root[data-ui-style='codex'] .composer .send:not(:disabled):is(:hover, :active) { transform: none; }
+:root[data-ui-style='codex'] .chat-page .empty h2 { color: var(--codex-text); font-weight: 550; letter-spacing: -.02em; }
+:root[data-ui-style='codex'] :is(.user-body, .msg .step:not(.err), .msg .reason) { background-color: var(--codex-panel); border-color: var(--codex-line); box-shadow: none; }
+
+/* Settings: quiet section rules, solid small controls, one blue toggle accent. */
+:root[data-ui-style='codex'] .page section.card[data-tab] {
+  background: transparent;
+  border-color: var(--codex-line) transparent transparent;
+  border-radius: 0;
+  box-shadow: none;
+}
+:root[data-ui-style='codex'] .page section[data-tab] .form > :is(.field, .appearance-option) {
+  box-shadow: 0 1px var(--codex-line);
+}
+:root[data-ui-style='codex'] .page :is(.field > span:first-child, .k-label) { color: var(--codex-text); font-weight: 550; }
+:root[data-ui-style='codex'] .page :is(.field-note, .page-head p, .theme-desc) { color: var(--codex-muted); }
+:root[data-ui-style='codex'] :is(.k-input, .k-dd-trigger, .page .nu-input, .page .k-btn:not(.danger):not(.primary)) {
+  background: var(--codex-panel);
+  border-color: var(--codex-control-line);
+  box-shadow: none;
+}
+:root[data-ui-style='codex'] :is(.k-input, .k-dd-trigger, .page .nu-input, .page .k-btn:not(.danger):not(.primary)):not(:disabled):hover {
+  background: var(--codex-hover);
+}
+:root[data-ui-style='codex'] :is(.theme-card, .ui-style-choices .k-btn):not(.on):not(.primary) { background: var(--codex-panel); border-color: var(--codex-line); }
+:root[data-ui-style='codex'] .theme-card.on { background: var(--codex-active); border-color: var(--codex-control-line); }
+:root[data-ui-style='codex'] :is(.k-switch.on, .k-switch[aria-checked='true']) { background: var(--codex-toggle); border-color: transparent; --on-accent: #fff; }
+:root[data-ui-style='codex'] :is(.k-modal, .k-dd-menu, .ctx-menu, .title-menu, .cmd-pop) {
+  background-color: var(--codex-float);
+  border-color: var(--codex-control-line);
+  border-radius: var(--radius);
+}
+:root[data-ui-style='codex'] :is(.page, .chat-page, .td) { font-variant-numeric: tabular-nums; }
+:root[data-ui-style='codex'] :is(.k-input, .k-dd-trigger, .nav-link, .k-tab, .rail .action, .composer button):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+}

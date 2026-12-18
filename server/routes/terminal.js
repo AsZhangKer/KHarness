@@ -91,7 +91,7 @@ router.post('/:id/close', wrap((req, res) => {
 
 /** 输出流：EventSource 直连（不走 axios），所以这条路由不能被 json 解析器影响 */
 router.get('/:id/stream', (req, res) => {
-  if (!term.attach(req.params.id, res)) {
+  if (!term.attach(req.params.id, res, req.get('Last-Event-ID'))) {
     res.status(404).json({ code: 404, message: '终端会话不存在或已被回收' });
   }
 });

@@ -65,17 +65,21 @@ describe('② 量不到洞时绝不宣布「已就绪」，也绝不发空 bound
   });
 
   it('已就绪那条分支只在真有 bounds 时才发（bounds:null 等于把视图抹成 0×0）', () => {
-    expect(s).toMatch(/} else if \(bounds\) \{[\s\S]{0,200}op: 'bounds'/);
+    expect(s).toMatch(/} else if \(bounds && !heldNativeBounds\) \{[\s\S]{0,200}op: 'bounds'/);
     expect(s).not.toMatch(/else \{\s*await bv\(\{ op: 'bounds', bounds \}\)/);
   });
 });
 
-describe('③ 五秒重试里真的在重试', () => {
+describe('③ 等着固定视口就位，不边量边改尺寸', () => {
   const s = seg('const deadline = Date.now() + 5000;', 'async function cdp');
 
-  it('视图没建起来时重试的是 ensureView，不是空转的 syncBounds', () => {
-    expect(s).toMatch(/if \(!viewReady\) \{ await ensureView\(\)/);
-    expect(s).toMatch(/else \{ await syncBounds\(\); \}/);
+  it('先建视图再锁定边界，之后只读取真实尺寸', () => {
+    const setup = seg('async function settleForAction()', 'const deadline = Date.now() + 5000;');
+    const create = setup.indexOf('await ensureView()');
+    expect(create).toBeGreaterThan(-1);
+    expect(setup.indexOf("op: 'hold-layout'")).toBeGreaterThan(create);
+    expect(s).toContain('await guestBox()');
+    expect(s).not.toMatch(/await (?:syncBounds|ensureView)\(/);
   });
 
   it('洞根本没撑开时报的是这一栏的尺寸（noHole），不是看不懂的「面板 0×0」', () => {

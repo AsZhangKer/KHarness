@@ -231,9 +231,44 @@ function write(file, content) {
   return { bytes: Buffer.byteLength(text, 'utf8'), tokens: estimateTokens(text) };
 }
 
+/* 全局系统提示词的出厂模板：{date} / {time} / {os} / {cwd} 是注入时展开的占位符。
+   只有文件不存在或内容为空白时才写入，已有内容一个字都不动。 */
+const GLOBAL_DEFAULT_CONTENT = `使用用户的语言。
+现在是 {date}, {time}, 你在{os}上, 工作目录为 {cwd} .
+
+- 任何要安装的依赖/软件，先 ask_user 说明「装什么、为什么要、多大体积、装到哪」，等用户回答再动手。
+- 搜索别只用 web_fetch：需要实时信息用搜索工具；需要看页面正文或手动操作，用内嵌浏览器。
+- 任务失败要讲清原因；遇到不可抗力或需要用户亲手操作的地方，认真汇报步骤，别糊弄过去。
+- 回答少用术语、多说白话，可以贴近用户的语言风格，但别失了助手身份与分寸。
+- skills存放在 ~/.agents/skills/ 下
+- 要搜东西时不要仅用 web_fetch，可用内嵌浏览器配合搜索工具一起用。
+`;
+
+/** 启动时调用：全局 AGENTS.md 不存在或为空就自动写入出厂模板 */
+function ensureGlobalDefaultAt(dir) {
+  try {
+    const d = String(dir || '').trim();
+    if (!d) return { written: false };
+    fs.mkdirSync(d, { recursive: true });
+    const file = resolveAgentsFile(d, { create: true });
+    if (!file) return { written: false };
+    const cur = read(file);
+    if (cur.exists && String(cur.content || '').trim()) return { written: false, file };
+    write(file, GLOBAL_DEFAULT_CONTENT);
+    return { written: true, file };
+  } catch (e) {
+    return { written: false, error: String((e && e.message) || e) };
+  }
+}
+
+function ensureGlobalDefault() {
+  return ensureGlobalDefaultAt(globalDir());
+}
+
 module.exports = {
   AGENTS_MD_MAX_BYTES, NAMES, globalDir, defaultCwd,
   loadAgentsMd, loadAgentsMdWithFallback, resolveAgentsFile, estimateTokens,
   collect, collectRemote, promptBlock, read, write,
   VAR_KEYS, promptVars, renderVars, osLabel,
+  GLOBAL_DEFAULT_CONTENT, ensureGlobalDefaultAt, ensureGlobalDefault,
 };

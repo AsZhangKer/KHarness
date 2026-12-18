@@ -7,14 +7,15 @@
 const express = require('express');
 const logbus = require('../utils/logbus');
 const build = require('../utils/build');
+const debugSession = require('../utils/debug-session');
 const { ok, wrap } = require('../utils/respond');
 
 const router = express.Router();
 
-// 每一扇门都先问这个：正式版没有调试
+// 调试通道默认关闭，任何版本都要在设置 → 关于 连点版本号五次临时开启（重启后失效）
 router.use((req, res, next) => {
-  if (build.isDev()) return next();
-  res.status(404).json({ code: 404, message: '调试通道仅开发版可用' });
+  if (debugSession.isUnlocked()) return next();
+  res.status(404).json({ code: 404, message: '调试功能尚未开启：请在设置 → 关于连点版本号五次' });
 });
 
 router.get('/logs', wrap((req, res) => {

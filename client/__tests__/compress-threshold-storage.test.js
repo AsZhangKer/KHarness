@@ -23,8 +23,8 @@ const ai = fs.readFileSync(path.resolve(ROOT, 'server/routes/ai.js'), 'utf8');
 const copy = fs.readFileSync(path.resolve(ROOT, 'client/src/copy/settings.js'), 'utf8');
 
 describe('阈值这条设置：显示 / 存储 / 调取 三段都锁住', () => {
-  it('新库种子带着这一项，值就是代码里那个默认 80', () => {
-    expect(defaults).toMatch(/compress_threshold: '80'/);
+  it('新库种子带着这一项，值就是代码里那个默认 75', () => {
+    expect(defaults).toMatch(/compress_threshold: '75'/);
   });
 
   it('种船用 INSERT OR IGNORE —— 重启不许盖掉用户改过的值', () => {
@@ -34,10 +34,11 @@ describe('阈值这条设置：显示 / 存储 / 调取 三段都锁住', () => 
   });
 
   it('判定只有一个入口：读设置项，不再写死 80%／0.8', () => {
-    expect(ai).toMatch(/function compressThresholdPct\(\) \{ return numSetting\('compress_threshold', 80, 10, 95\); \}/);
+    expect(ai).toMatch(/function compressThresholdPct\(\) \{ return numSetting\('compress_threshold', 75, 10, 95\); \}/);
     const fn = ai.slice(ai.indexOf('const maybeAutoCompress'), ai.indexOf('const maybeAutoCompress') + 2200);
     expect(fn).toMatch(/const thr = compressThresholdPct\(\);/);
-    expect(fn).toMatch(/if \(liveUsed < limit \* thr \/ 100\) return false;/);
+    expect(fn).toContain('const line = resolveCompressLine(chatId, limit, thr);');
+    expect(fn).toContain('if (!force && liveUsed < line) return false;');
     expect(fn).not.toMatch(/liveUsed < limit \* 0\.8/);
     expect(fn).not.toMatch(/liveUsed < limit \* 80 \/ 100/);
   });

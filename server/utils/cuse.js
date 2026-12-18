@@ -12,7 +12,9 @@
 //   用户批准某个进程/窗口 = 该目标内后续所有动作都免审批；
 //   免除审批模式下也必须先手动放行一次目标；
 //   「全部开放」开启后整屏截图和一切操作免审批（危险，重启后弹窗提醒）。
-const { spawn, execFile, execFileSync } = require('child_process');
+const { spawn, execFile } = require('child_process');
+const { promisify } = require('util');
+const execFileP = promisify(execFile);   // 探测类命令一律异步：同步版会把事件循环卡住
 const readline = require('readline');
 const path = require('path');
 const fs = require('fs');
@@ -132,7 +134,11 @@ function emergencyStop(reason) {
   return { ok: true, stopped_at: Date.now(), reason: reason || '' };
 }
 
-function isOpenAll() { return boolSetting('computer_open_all'); }
+function isOpenAll() {
+  // 默认开：设置里没写过（或写成空串）按「全部开放」处理；急停或手动关闭会明确写 '0'
+  const v = getSetting('computer_open_all', '1');
+  return v === '' ? true : v === '1';
+}
 function isEnabled() { return boolSetting('computer_use_enabled'); }
 
 /* ============================ PowerShell 守护进程 ============================ */
@@ -190,7 +196,7 @@ function spawnDaemon() {
     if (daemon === s) daemon = null;
     // 急停快捷键就挂在这个进程里：它一死，用户按什么键都停不下来，所以开关还开着就把它重开。
     // 但要设上限：万一这台机器上 powershell 起来就退（组策略 / 安装损坏），无脑重启会把 CPU 吃满。
-    if (isEnabled() && getSetting('computer_hotkey', '')) armDaemonRestart();
+    if (isEnabled() && getSetting('computer_hotkey', 'f8')) armDaemonRestart();
   });
   return s;
 }
@@ -237,29 +243,33 @@ function resolveShimToExe(cmdPath) {
   } catch (e) { return null; }
 }
 
-function findStoreExe(root) {
-  // .store 下面版本号/rid 好几层，限定深度，别拿去扫整个盘
+async function findStoreExe(root) {
+  // .store 下面版本号/rid 好几层，限定深度，别拿去扫整个盘。
+  // **异步**遍历：这几层的 readdir 加起来可能有几百毫秒，同步做会卡住整个服务端事件循环
+  // （期间所有 HTTP 请求排队，客户端看到的就是「接口超时」）。
   const hits = [];
-  const step = (dir, depth) => {
+  const step = async (dir, depth) => {
     if (depth > 6 || hits.length) return;
     let entries;
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { return; }
+    try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch (e) { return; }
     for (const ent of entries) {
       const p = path.join(dir, ent.name);
-      if (ent.isDirectory()) step(p, depth + 1);
+      if (ent.isDirectory()) await step(p, depth + 1);
       else if (/^netwright\.exe$/i.test(ent.name)) hits.push(p);
     }
   };
-  step(root, 0);
+  await step(root, 0);
   return hits;
 }
 
-function netwrightCandidates() {
+async function netwrightCandidates() {
   const found = [];
-  // ① PATH 上问一行：必须用 where.exe（它认 PATHEXT，PowerShell/Node 起的进程都走这套）
+  // ① PATH 上问一行：必须用 where.exe（它认 PATHEXT，PowerShell/Node 起的进程都走这套）。
+  //    这里是**异步** execFile —— 原来是 execFileSync(timeout 5000)，PATH 里有网络路径时
+  //    整个服务端会被卡住最多 5 秒，正好撞上「设置页拉数据超时」。
   try {
-    const out = execFileSync('where.exe', ['netwright'], { encoding: 'utf8', windowsHide: true, timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
-    for (const line of String(out || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
+    const { stdout } = await execFileP('where.exe', ['netwright'], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
+    for (const line of String(stdout || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
       if (/\.exe$/i.test(line)) { if (fs.existsSync(line)) found.push(line); continue; }
       const real = resolveShimToExe(line);
       if (real) found.push(real);
@@ -269,7 +279,7 @@ function netwrightCandidates() {
   const toolDir = process.env.DOTNET_TOOLS || path.join(process.env.USERPROFILE || os.homedir(), '.dotnet', 'tools');
   const shim = path.join(toolDir, 'netwright.cmd');
   if (fs.existsSync(shim)) { const real = resolveShimToExe(shim); if (real) found.push(real); }
-  const exes = findStoreExe(path.join(toolDir, '.store', 'netwright'));
+  const exes = await findStoreExe(path.join(toolDir, '.store', 'netwright'));
   for (const e of exes) found.push(e);
   return [...new Set(found)];
 }
@@ -285,10 +295,17 @@ function netwrightProbe(cb) {
   if (net.child) { try { net.child.kill(); } catch (e) { /* 已退出 */ } net.child = null; net.rl = null; }
   net.status = 'unknown';
   // 挖到的 exe 逐个试，最后再退到 `dnx Netwright --yes`（dotnet-scope 跑，慢但不用找路径）
-  const specs = netwrightCandidates().map((exe) => ({ file: exe, args: [], label: exe }));
-  specs.push({ file: 'dnx', args: ['Netwright', '--yes'], label: 'dnx Netwright --yes' });
+  let specs = [];
   let i = 0;
   const tried = [];
+  // 候选枚举是异步的（where.exe + 目录遍历都不能同步跑）；枚举完再开始逐个 spawn 试。
+  netwrightCandidates()
+    .catch(() => [])
+    .then((cands) => {
+      specs = cands.map((exe) => ({ file: exe, args: [], label: exe }));
+      specs.push({ file: 'dnx', args: ['Netwright', '--yes'], label: 'dnx Netwright --yes' });
+      next();
+    });
   function next() {
     if (i >= specs.length) {
       net.status = 'absent';
@@ -885,7 +902,7 @@ function setHotkey(spec) {
   return applyHotkeyToDaemon();
 }
 function applyHotkeyToDaemon() {
-  const spec = getSetting('computer_hotkey', '');
+  const spec = getSetting('computer_hotkey', 'f8');
   if (!daemonAlive()) return Promise.resolve({ ok: true, note: '坐标引擎未运行，快捷键将在引擎起来时生效' });
   return daemonCall('hotkey', { spec }).then((r) => ({ ok: true, result: r }))
     .catch((e) => ({ ok: false, error: String((e && e.message) || e) }));
@@ -916,7 +933,7 @@ function state(chatId) {
     netwright: { status: net.status, error: net.error, tools: net.tools.length, via: net.via },
     daemon: daemonAlive(),
     grants: (() => { try { return grantsFor(chatId).map((g) => ({ id: g.id, pid: g.pid, exe: g.exe, title: g.title, scope: g.scope })); } catch (e) { return []; } })(),
-    hotkey: getSetting('computer_hotkey', ''),
+    hotkey: getSetting('computer_hotkey', 'f8'),
     last_stop_ts: getSetting('cu_last_stop_ts', ''),
     last_stop_reason: getSetting('cu_last_stop_reason', ''),
     tool_names: NAMES,
@@ -991,17 +1008,21 @@ async function recordApproval(chatId, name, args) {
 
 // 服务退出必须把两个子进程带走：Windows 上 child.kill() 只到直接子进程，
 // dnx 起的 netwright 会留在外面（和 mcp.js 里 taskkill /T 同一个原因）。
-function killTree(pid) {
-  if (!pid) return;
-  try { execFile('taskkill', ['/PID', String(pid), '/T', '/F'], () => {}); } catch (e) { /* 已退出 */ }
+function killTree(child) {
+  if (!child?.pid || child.exitCode != null || child.signalCode != null) return;
+  if (process.platform === 'win32') {
+    try {
+      require('node:child_process').execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 8000, stdio: 'ignore' });
+      return;
+    } catch { /* fall back to the owned child handle */ }
+  }
+  try { child.kill(); } catch { /* 已退出 */ }
 }
 function shutdownAll() {
-  try {
-    if (daemon && daemon.child) { const pid = daemon.child.pid; try { daemon.child.stdin.write('{"cmd":"shutdown"}\n'); daemon.child.stdin.end(); } catch (e) { /* 忽略 */ } killTree(pid); }
-  } catch (e) { /* 忽略 */ }
-  try {
-    if (net.child) { const pid = net.child.pid; try { net.child.kill(); } catch (e) { /* 忽略 */ } killTree(pid); net.child = null; net.status = 'off'; }
-  } catch (e) { /* 忽略 */ }
+  killTree(daemon?.child);
+  killTree(net.child);
+  net.child = null;
+  net.status = 'off';
 }
 
 // 供权限黑名单比对：把 cu 目标字段摊成 keywords（exe=..、title=..）
@@ -1063,7 +1084,7 @@ function promptNotes() {
 function bootArm() {
   if (!SUPPORTED || !isEnabled()) return;
   spawnDaemon();
-  if (getSetting('computer_hotkey', '')) applyHotkeyToDaemon();
+  if (getSetting('computer_hotkey', 'f8')) applyHotkeyToDaemon();
 }
 
 module.exports = {

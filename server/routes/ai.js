@@ -29,17 +29,22 @@ const ctxparts = require('../utils/ctxparts'); // 工具往返入库 + 单条/�
 const proxylayer = require('../utils/proxy');   // 代理统一判定：全局禁用开关 + 代理连不上退回直连
 const subagent = require('../utils/subagent');
 const plantools = require('../utils/plantools');   // Plan 模式的计划任务工具（只在 plan_mode 开着时挂载，不进设置→工具）
-const orchestrator = require('../utils/orchestrator');   // 托管模式：监工 ⇄ 工作者
+const scheduledStore = require('../utils/scheduled-store');   // 定时/自动化任务：Agent 工具与设置页共用校验
 const sidebar = require('../utils/sidebar');
-const supervisor = require('../utils/supervisor');
 const mcp = require('../utils/mcp');
+const selfguard = require('../utils/selfguard');
 const toolgate = require('../utils/toolgate');
 const lanbridge = require('../utils/lanbridge');   // 局域网手机审批/回答桥
+const aibroadcast = require('../utils/aibroadcast');   // 一轮生成的实时广播（两端同步）
 const procguard = require('../utils/procguard');
 const { buildShell } = require('../utils/shellcmd');
 const shellprobe = require('../utils/shellprobe');   // 本机 shell 探测（Windows/Linux 共用一份）
 const protocols = require('../utils/protocols');
 const turntrace = require('../utils/turntrace');   // 中断回合的工具轨迹清单（#267）
+
+const { readHistoryPage, stripLegacyToolLog } = require('../utils/chat-history');
+const { CONTEXT_KIND, IMPORT_MAX_STEPS, exportContext } = require('../utils/chat-context-export');
+const { parseSkillFile, prepareSkillImport, readSkillEntries, readSkillResource, MAX_SKILL_BYTES } = require('../utils/agent-skills');
 
 const router = express.Router();
 
@@ -68,6 +73,15 @@ function errDetail(e) {
   let c = e.cause;
   for (let depth = 0; c && depth < 3; depth++, c = c.cause) {
     push([c.code, c.errno, c.syscall, c.message].filter(Boolean).join(' '));
+  }
+  const all = bits.join(' ');
+  // 连接层自己的超时（不是上游回的错）：说清楚是「等多久没等到」，别让人以为是模型报错
+  if (/UND_ERR_HEADERS_TIMEOUT/i.test(all)) {
+    const min = Math.round((require('../utils/netclient').upstreamTimeout() || 0) / 60000);
+    push(`（${min} 分钟内没等到上游的响应头：多半是代理或上游排队，本轮已中止，历史未受影响；可直接重发，或在 设置 → 常规 调大「上游响应超时」）`);
+  } else if (/UND_ERR_BODY_TIMEOUT/i.test(all)) {
+    const min = Math.round((require('../utils/netclient').upstreamTimeout() || 0) / 60000);
+    push(`（上游开始响应后连续 ${min} 分钟没有新数据，按卡死中止；历史未受影响）`);
   }
   return bits.join('｜').substring(0, 600);
 }
@@ -138,6 +152,10 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const os = require('os');
 const IS_WIN = process.platform === 'win32';
 
+const paste = require('../utils/paste-documents');
+const pasteDocs = paste.createPasteDocuments();
+process.once('exit', pasteDocs.clear);
+
 // 当前 Agent Shell（settings 表 agent_shell；空 = 系统默认）
 function getShellSetting() {
   return (db.prepare("SELECT value FROM settings WHERE key = 'agent_shell'").get()?.value || '').trim();
@@ -153,17 +171,9 @@ function numSetting(key, def, min, max) {
 }
 
 /**
- * 监工 / 托管是不是开着（实验室开关，settings.supervisor_enabled，**默认关**）。
- * 这条线半废弃了：功能保留、入口收起来 —— 关着的时候右栏页签和 /supervise 命令都不出现，
- * 两条 run 路由也在这里拒掉，防止有人从接口直接拉一场已经不维护的执行。
+ * 文字级卡带检测（判据与实现见 utils/stallwatch.js）。
+ * 默认开；关掉或调阈值走 设置 → 常规 的 stall_guard_enabled / stall_min_chars。
  */
-function supervisorOn() {
-  try { return db.prepare("SELECT value FROM settings WHERE key = 'supervisor_enabled'").get()?.value === '1'; } catch (e) { return false; }
-}
-const SUPERVISOR_OFF = 'AI 监工 / 托管已半废弃，默认关闭。要用的话去 设置 → 实验室功能 → AI 监工 打开。';
-
-// ---------- 文字级卡带检测（判据与实现见 utils/stallwatch.js） ----------
-// 默认开；关掉或调阈值走 设置 → 常规 的 stall_guard_enabled / stall_min_chars。
 const stallwatch = require('../utils/stallwatch');
 function stallGuardOn() {
   try {
@@ -171,20 +181,34 @@ function stallGuardOn() {
     return v === undefined || v === null || v === '' ? true : v === '1';
   } catch (e) { return true; }
 }
-function stallMinChars() { return numSetting('stall_min_chars', 240, 60, 2000); }
+function stallMinChars() { return numSetting('stall_min_chars', 180, 60, 2000); }
 
 /** 上下文自动压缩阈值（占窗口的百分比）。第六十九轮前写死 80%，没得调；现在是 设置 → 常规 的 compress_threshold */
-function compressThresholdPct() { return numSetting('compress_threshold', 80, 10, 95); }
+function compressThresholdPct() { return numSetting('compress_threshold', 75, 10, 95); }
 
-// 本轮工具结果「自动落盘」总闸：默认开（原行为 —— 同轮累计超预算就把最早的折成摘要 + 全文写缓存文件）。
-// 读大项目时这条会反咬：前脚读完的文件被折走，模型只能重读，重读回来又把后脚读的挤掉。
-// 关掉之后本轮一个字都不折，全靠会话压缩（80% 线）与上游超长时的「裁尾 + 压缩 + 重发」自救。
+/**
+ * 传给 protocols.buildChatRequest 的会话 ID（opencode 提供商专用，见 protocols.withOpencodeSession）。
+ *
+ * 上游拿它做**路由亲和**（同一会话固定落到同一台后端）与 **prompt 缓存**命中，
+ * 所以它必须是「同一个对话从头到尾同一个值」——每一轮、每一次重试、进程重启后都不变，
+ * 而且不同对话必须不同。用 chatId 派生正好满足：它是库里的主键，天然稳定且唯一。
+ *
+ * 千万别拿每次请求都变的 trace id / 时间戳来填：那等于每轮都换会话，
+ * 路由亲和失效、缓存全不命中，还会被上游当成不同会话（官方文档专门点了这个坑）。
+ * 没有会话可言的单发（测速、拉模型列表、标题）由 protocols 自己给 oneshot-<随机>。
+ */
+function opencodeSessionFor(chatId) {
+  const id = Number(chatId) || 0;
+  return id > 0 ? `kh-chat-${id}` : '';
+}
+
+// 本轮工具结果「自动落盘」总闸：默认关（设置 → 常规 可打开）。关掉之后本轮一个字都不折，全靠会话压缩与上游超长时的「裁尾 + 压缩 + 重发」自救。
 // 走 设置 → 常规 的 round_tool_fold（一轮开始时读一次，中途改设置不影响正在跑的这一轮）。
 function roundToolFoldOn() {
   try {
     const v = db.prepare("SELECT value FROM settings WHERE key = 'round_tool_fold'").get()?.value;
-    return v === undefined || v === null || v === '' ? true : v === '1';
-  } catch (e) { return true; }
+    return v === '1';
+  } catch (e) { return false; }
 }
 
 // ---------- 编码自适配（中文环境核心修复） ----------
@@ -331,33 +355,29 @@ const collectAgentsMdRemote = (hostRow, projectRoot, cwd) => agentsMd.collectRem
 // ---------- 敏感数据脱敏（只脱"进入 AI 上下文"的数据；AI 输出的代码绝不脱敏） ----------
 let secretsCache = { at: 0, list: [] };
 function escapeRe(s) { return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+function readSecretPatterns() {
+  const rows = db.prepare('SELECT pattern FROM secrets ORDER BY id ASC').all();
+  const keys = db.prepare("SELECT DISTINCT api_key FROM ai_providers WHERE api_key IS NOT NULL AND length(api_key) >= 8")
+    .all().map(r => r.api_key);
+  return [
+    // 先屏蔽完整密钥，避免较短密钥或用户正则先替换其中一段，留下其余字符。
+    ...keys.sort((a, b) => b.length - a.length).map(k => new RegExp(escapeRe(k), 'g')),
+    ...rows.flatMap(({ pattern }) => {
+      try { return [new RegExp(pattern, 'g')]; } catch { return []; }
+    }),
+  ];
+}
+
 function getSecretPatterns() {
   const now = Date.now();
-  if (now - secretsCache.at > 5000) {
-    const rows = db.prepare('SELECT id, pattern FROM secrets ORDER BY id ASC').all();
-    // 除了用户手填的正则，提供商表里的真实 key 也必须算进去：
-    // 本机 secrets 表往往是空的，只靠手填规则等于没脱敏，而 key 就在 kh.db 里躺着。
-    const keys = db.prepare("SELECT DISTINCT api_key FROM ai_providers WHERE api_key IS NOT NULL AND length(api_key) >= 8")
-      .all().map(r => r.api_key);
-    secretsCache = {
-      at: now,
-      list: [
-        ...rows.map(r => {
-          try { return { id: r.id, re: new RegExp(r.pattern, 'g') }; }
-          catch (e) { return { id: r.id, re: null, bad: r.pattern }; }
-        }),
-        ...keys.map((k, i) => ({ id: 'provider:' + i, re: new RegExp(escapeRe(k), 'g') })),
-      ]
-    };
-  }
+  if (now - secretsCache.at > 5000) secretsCache = { at: now, list: readSecretPatterns() };
   return secretsCache.list;
 }
 
 const REDACTED = '***REDACTED***';
-function redactSecrets(text) {
+function redactSecrets(text, patterns = getSecretPatterns()) {
   let out = String(text ?? '');
-  for (const { re, bad } of getSecretPatterns()) {
-    if (bad) continue;
+  for (const re of patterns) {
     re.lastIndex = 0;
     out = out.replace(re, REDACTED);
   }
@@ -447,7 +467,28 @@ function markDoingTaskFailed(chatId, errorSummary) {
 const SENSITIVE_DIRS = /^\/(etc|root|sys|proc|boot|dev|usr|sbin|bin|lib|opt|srv|run|var)(\/|$)/;
 // Windows 系统敏感目录（正则不依赖运行平台，Linux 上出现此类路径字符串同样拦截）
 const SENSITIVE_DIRS_WIN = /^[a-zA-Z]:[\\/](windows|program files( \(x86\))?|programdata)([\\/]|$)/i;
-const DANGEROUS_CMD = /\b(rm|dd|mkfs|mke2fs|shutdown|reboot|halt|poweroff|fdisk|parted|blockdev|kill|killall|pkill|chmod|chown|shred|wipefs|format|del|rd|rmdir)\b|\bsudo\b|\bsu\b|\|\s*(ba)?sh\b|:\(\)\{/;
+/* 危险命令底噪（2026-10-24 重写，46 条边界用例全过）。
+ *
+ * 旧版两个毛病，都是他实拍出来的：
+ *   ① 误伤：`\bformat\b` 命中 PowerShell 的 Format-Table / Format-List —— 一条纯查询被判成
+ *      「格式化磁盘」弹红框；`\brd\b` 同理命中 `grep -rd`、`ls -rd` 这类参数。
+ *   ② 漏判：`kill` 整词匹配不到 `taskkill` / `Stop-Process` / `Remove-Item` / `Format-Volume`
+ *      这些 PowerShell 里真正会杀进程、删文件、格式化磁盘的 cmdlet。
+ *
+ * 现在的规矩：
+ *   · Unix 短词前面不能是 '-'（`(?<!-)`）：`grep -rd` 是参数不是 rmdir，`--halt` 是开关不是关机；
+ *   · `format` 只认「format D:」「format /q」「单独一个 format」，`Format-Table` 后面没空格因此安全；
+ *   · PowerShell 的删除/杀进程/关机/格式化/清盘 cmdlet 显式列出，Format-Table 这种输出格式不在内。
+ * 判红只影响「要不要人工点一下」，所以短词宁可放过几个参数形态，也别让纯查询天天弹红框。
+ */
+const DANGEROUS_CMD = new RegExp([
+  String.raw`(?<!-)\b(?:rm|dd|mkfs(?:\.\w+)?|mke2fs|shutdown|reboot|halt|poweroff|fdisk|parted|blockdev|kill(?:all)?|pkill|chmod|chown|shred|wipefs|del|rd|rmdir|truncate)\b`,
+  String.raw`\bformat(?=\s+[A-Za-z]:|\s+\/|\s+-?[a-z]*\s*$)`,
+  String.raw`\bsudo\b|(?<!-)\bsu\b`,
+  String.raw`\|\s*(?:ba|z|k)?sh\b`,
+  String.raw`:\(\)\s*\{`,
+  String.raw`\b(?:taskkill|Stop-Process|Stop-Computer|Stop-Service|Restart-Computer|Restart-Service|Remove-Item|Clear-Disk|Format-Volume|Clear-RecycleBin|Initialize-Disk)\b`,
+].join('|'), 'i');
 
 // 统一的审批判定：权限规则（黑/白名单）→ 审批模式（严格/默认/免除/FULL-SEND）→ 高权限底线
 // 返回 { need, level:'orange'|'red'|null, reason, isHigh, denied?:string }
@@ -488,6 +529,16 @@ function decideApproval2(chatId, name, args, cwd, projectRoot, bypass, cuPre) {
     if (cuPre.pass) return { need: false, level: null, reason: null, isHigh: false, cuPass: true };
     if (cuPre.need) return { need: true, level: 'red', reason: cuPre.reason, isHigh: true, cuGrant: true };
   }
+  // 定时/自动化任务管理：除「免除审批」(fullsend) 外，任何模式（含宽松审批、白名单、bypass）都必须人工审批。
+  // fullsend 已在上面直接放行；黑名单也已在上面拒绝，这里专门卡住白名单/宽松模式的自动放行。
+  if (name === 'scheduled_task') {
+    const act = String(args?.action || '操作').trim();
+    return {
+      need: true, level: 'orange',
+      reason: `AI 请求管理定时任务（${act}），除「免除审批」模式外都需要你确认`,
+      isHigh: false,
+    };
+  }
   const whiteAllowed = pv.verdict === 'allow';
 
   // 识别高权限操作（任何模式下都必须人工审批）
@@ -500,7 +551,7 @@ function decideApproval2(chatId, name, args, cwd, projectRoot, bypass, cuPre) {
 
   if (isHigh) {
     const why = name === 'screen_capture'
-      ? '全屏截取会把屏幕上的一切（包括 KHarness 之外的窗口和内容）交给模型。这是高权限操作：即使开着免除审批也要你当场确认。'
+      ? '全屏截取会把屏幕上的一切（包括 KHarness 之外的窗口和内容）交给模型。这是高权限操作：宽松审批下仍需你确认。'
       : (reason || '此操作涉及关机/重启/格式化磁盘等高风险权限操作，必须由你确认');
     return { need: true, level: 'red', reason: why, isHigh: true };
   }
@@ -546,8 +597,8 @@ function decideApproval2(chatId, name, args, cwd, projectRoot, bypass, cuPre) {
 }
 
 // 收集一次工具调用的判定对象：命令原文 + 全部涉及路径（绝对化）+ 参数文本
-// remote=true 时路径按 posix 绝对化（远程会话的 cwd 是 /home/ker 这种远端路径，
-// 用 path.resolve 会得出 D:\home\ker，越界判定立刻全错 → 每次操作都弹审批）
+// remote=true 时路径按 posix 绝对化（远程会话的 cwd 是 /home/user 这种远端路径，
+// 用 path.resolve 会得出 D:\home\user，越界判定立刻全错 → 每次操作都弹审批）
 function collectToolSubjects(name, args, cwd, remote = false) {
   const paths = [];
   const keywords = [];
@@ -555,7 +606,9 @@ function collectToolSubjects(name, args, cwd, remote = false) {
   const pushPath = (raw) => {
     if (typeof raw !== 'string' || !raw.trim()) return;
     if (remote) { paths.push(remoteexec.rj(cwd, raw)); return; }
-    try { paths.push(path.resolve(cwd || process.cwd(), raw)); } catch (e) { paths.push(raw); }
+    // /d/test 这种 Git Bash 写法先还原成 D:\test，否则 resolve 出来是 D:\d\test
+    const fixed = msysToWinPath(raw);
+    try { paths.push(path.resolve(cwd || process.cwd(), fixed)); } catch (e) { paths.push(fixed); }
   };
   if (name === 'run_command' || name === 'run_background') {
     // 后台任务与前台命令同等对待：命令内容一样要过危险命令判定与权限规则
@@ -593,13 +646,15 @@ function withinCwd(p, cwd, remote) {
 }
 
 function checkApproval(name, args, cwd, projectRoot = null, remote = false) {
+  if (name === 'read_file' && paste.isReference(args?.path)) return null;
   const rp = remote ? remoteUtil.posixPath(cwd || '/') : cwd;   // 远程会话一律用 posix 的 cwd 做边界
   if (FILE_TARGET_TOOLS.has(name)) {
     // 项目会话：文件工具由 guardTargetPath 硬边界统一处理（拒绝时作为 tool_result 让 AI 反思），不走人工审批
     if (projectRoot) return null;
     const targets = [args?.path, name === 'rename_file' ? args?.new_path : null].filter(v => typeof v === 'string' && v.trim());
     for (const t of targets) {
-      const p = remote ? remoteexec.rj(rp, t) : path.resolve(cwd, t);
+      const fixed = remote ? t : msysToWinPath(t);
+      const p = remote ? remoteexec.rj(rp, fixed) : path.resolve(cwd, fixed);
       // 对原始输入与 resolve 结果都做检测（跨平台：Windows 盘符路径在 Linux 上 resolve 后会被当相对路径拼接）
       if (SENSITIVE_DIRS.test(p) || SENSITIVE_DIRS_WIN.test(p) || SENSITIVE_DIRS.test(t) || SENSITIVE_DIRS_WIN.test(t)) {
         return { level: 'red', reason: `访问系统敏感目录：${p}` };
@@ -616,9 +671,12 @@ function checkApproval(name, args, cwd, projectRoot = null, remote = false) {
     // 命令中出现的绝对路径若在工作目录之外 → 橙色审批
     // 注意：/c、/y、/Force 这类命令行开关不是路径（旧实现按正则贪婪匹配会把它们误判为越界路径）
     for (const raw of perms.extractPaths(cmd)) {
-      const p = remote ? remoteexec.rj(rp, raw) : (path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(cwd || process.cwd(), raw));
+      const fixed = remote ? raw : msysToWinPath(raw);
+      const p = remote ? remoteexec.rj(rp, fixed) : (path.isAbsolute(fixed) ? path.normalize(fixed) : path.resolve(cwd || process.cwd(), fixed));
       if (SENSITIVE_DIRS.test(p)) return { level: 'red', reason: `命令涉及系统敏感目录：${p}` };
       if (withinCwd(p, remote ? rp : cwd, remote)) continue;
+      // Git Bash 里的 /dev/null、/tmp 这类 POSIX 系统路径不算越界（它们在 Windows 上没有盘符可言）
+      if (!remote && /^\/(dev|tmp|usr|bin|sbin|etc|proc|var)(\/|$)/.test(raw)) continue;
       if (/^\/(tmp|usr\/bin|bin|sbin)(\/|$)/.test(p) || p === '/usr/bin/env') continue; // 系统可执行/临时目录不算越界
       if (!remote && process.platform !== 'win32' && !p.startsWith('/')) continue;
       return { level: 'orange', reason: `命令涉及工作目录之外的路径：${p}` };
@@ -632,11 +690,6 @@ function checkApproval(name, args, cwd, projectRoot = null, remote = false) {
 // 存储：settings 表 approval_mode，null/空 = default
 const APPROVAL_MODES = ['default', 'strict', 'exempt', 'fullsend'];
 
-// FULL-SEND 的实验室总闸：默认关，且**不进主页那排选择菜单**（要先去 设置→实验室功能 打开）。
-// 关闸时这个档位一律不算生效 —— 会话行里存着的 fullsend 自动降回 default（他 2026-10-10 的口径）。
-function fullSendLabOn() {
-  try { return db.prepare("SELECT value FROM settings WHERE key = 'fullsend_enabled'").get()?.value === '1'; } catch (e) { return false; }
-}
 function getApprovalMode() {
   return (db.prepare("SELECT value FROM settings WHERE key = 'approval_mode'").get()?.value || 'default');
 }
@@ -660,10 +713,8 @@ function setChatApprovalMode(chatId, mode) {
   return true;
 }
 function effectiveApprovalMode(chatId) {
-  const m = getChatApprovalMode(chatId) || getApprovalMode();
-  // 实验室总闸关着 → 存量 fullsend 一律降回 default（不留隐形越级，且界面显示的就是这个生效值）
-  if (m === 'fullsend' && !fullSendLabOn()) return 'default';
-  return m;
+  const mode = getChatApprovalMode(chatId) || getApprovalMode();
+  return APPROVAL_MODES.includes(mode) ? mode : 'default';
 }
 
 /** FULL-SEND 是否对这条会话生效（越级面的唯一开关，见 decideApproval2 与 guardTargetPath） */
@@ -671,7 +722,20 @@ function isFullSend(chatId) { return effectiveApprovalMode(chatId) === 'fullsend
 
 // ---------- 高权限操作识别（免除模式下仍需审批，且不弹 Windows 通知） ----------
 // 关机/重启/格式化磁盘/操作盘符/管理员权限提升 等
-const HIGH_PRIV_REC = /(shutdown|reboot|halt|poweroff|format|mkfs|fdisk|parted|diskpart|chkdsk|clean\s+all|label\s+[a-zA-Z]:|bootrec|bcdedit|sfc\s*\/|dism|reg\s+delete|sc\s+delete|takeown|icacls|fsutil|mountvol|wmic|powershell\s+-command.*(remove-item|stop-service|set-service)|del\s+\\?\\.\\)/i;
+/* 高权限命令：这些是「关机 / 格式化 / 动引导与分区 / 直接改注册表与服务」，
+ * 任何审批模式（含免除、FULL-SEND）都要用户当场点一下。
+ *
+ * 和 DANGEROUS_CMD 一样踩过 format 的坑：这里原来是裸词 `format`，
+ * 于是 `Get-Process ... | Format-Table` 被判成高权限 —— 而这条判定排在
+ * exempt / fullsend 之前，所以**免除模式下照样弹红框**（他实拍的那次就是它）。
+ * 同理：halt 会命中 asphalt、parted 会命中 departed，都补 \b；短词前面不能是 '-'。
+ */
+const HIGH_PRIV_REC = new RegExp([
+  String.raw`(?<!-)\b(?:shutdown|reboot|halt|poweroff|mkfs(?:\.\w+)?|fdisk|parted|diskpart|chkdsk|bootrec|bcdedit|takeown|icacls|fsutil|mountvol|wmic)\b`,
+  String.raw`\bformat(?=\s+[A-Za-z]:|\s+\/|\s+-?[a-z]*\s*$)`,
+  String.raw`\b(?:clean\s+all|label\s+[a-zA-Z]:|reg\s+delete|sc\s+delete|sfc\s*\/|dism)\b`,
+  String.raw`powershell\s+-command.*(?:remove-item|stop-service|set-service|format-volume|clear-disk)`,
+].join('|'), 'i');
 const HIGH_PRIV_PATH = /^[a-zA-Z]:[\\/](windows|program files( \(x86\))?|programdata|recovery|system volume information)([\\/]|$)/i;
 function isHighPrivilege(name, args) {
   // 全屏截取拍的是用户整块屏幕（KHarness 之外开着什么都在图里），属高权限：
@@ -714,22 +778,31 @@ function resolveThinkingVariant(row, norm, variants, variantKey, cache = thinkin
   return undefined;
 }
 
-// 记住某模型的工具体征（native/text），下次直接按可用方式发起，不再重复试错
+/* 自动学到的工具体征**只记在内存**（2026-12-10 用户要求）：
+ * 调用模型时不再顺手改它的配置 —— 以前这里会把 auto 探测的结果写进 ai_models.tool_style，
+ * 于是一次上游抽风就能把模型的设置从 native 改成 text，用户打开模型列表一看「它自己变了」。
+ * 现在：进程内生效（同一次运行里不再重复试错），重启即忘；
+ * 只有用户在「模型列表」里手动设置（PATCH /models/:id/tool-style）才写库。 */
+const autoToolStyle = new Map();   // modelRowId -> 'text'
 function persistToolStyle(row, style) {
   if (!row || !row.id) return;
   row.tool_style = style;
-  try { db.prepare('UPDATE ai_models SET tool_style = ? WHERE id = ?').run(style, row.id); } catch (e) { /* 旧库无列时忽略 */ }
+  autoToolStyle.set(Number(row.id), style);
+}
+
+/** 读取工具风格：内存里的自动学习优先（不落库），其次是用户自己配的。 */
+function effectiveToolStyle(row) {
+  if (!row || !row.id) return 'auto';
+  return autoToolStyle.get(Number(row.id)) || String(row.tool_style || 'auto');
 }
 
 // 原生模式下发现模型「用文本写调用」：累计 2 次才判定为文本协议模型（避免把举例当成调用而误改体征）
 function noteTextAttempt(row) {
   const n = (Number(row.tool_fail_count) || 0) + 1;
   row.tool_fail_count = n;
-  try { db.prepare('UPDATE ai_models SET tool_fail_count = ? WHERE id = ?').run(n, row.id); } catch (e) { /* ignore */ }
   if (n >= 2) {
     persistToolStyle(row, 'text');
     row.tool_fail_count = 0;
-    try { db.prepare('UPDATE ai_models SET tool_fail_count = 0 WHERE id = ?').run(row.id); } catch (e) { /* ignore */ }
     return true;
   }
   return false;
@@ -842,13 +915,16 @@ const compressAborters = new Map(); // chatId -> { ac, startedAt, manual }
  * 一次压缩的 signal 与登记/注销。
  * - 自己带一个 AbortController：取消压缩只中止摘要请求，不该把整回合的流一起掐掉；
  * - 同时挂到本回合的 signal 上：用户按「停止」时压缩也跟着停，不留孤儿请求；
- * - 120 秒硬超时：摘要器卡住时按钮不能永远转圈。
+ * - **没有自动超时**。这里原来有一条 120 秒硬超时，实测是错的：上下文长的时候摘要
+ *   本来就要一两分钟以上（用户连试三次，每次都在 118~119 秒被掐断），而 abort 又被
+ *   上层归类成「用户取消」，于是屏幕上写着「压缩失败：已取消压缩（历史保持原样）」
+ *   —— 自相矛盾、还把真实耗时的锅扣在了自己头上。压缩现在只会因为
+ *   「用户点取消」「用户点停止 / 关页面」而中断；想判断它是不是卡死，看压缩卡片里
+ *   实时流出来的摘要正文（t:'compress' 的 out 增量）。
  */
 function openCompressSignal(chatId, turnSignal, manual) {
   const key = Number(chatId) || 0;
   const ac = new AbortController();
-  const timer = setTimeout(() => { try { ac.abort(); } catch (e) { /* 已结束 */ } }, 120 * 1000);
-  if (timer.unref) timer.unref();
   const onTurnAbort = () => { try { ac.abort(); } catch (e) { /* 已结束 */ } };
   if (turnSignal) turnSignal.addEventListener('abort', onTurnAbort);
   const rec = { ac, startedAt: Date.now(), manual: !!manual };
@@ -859,7 +935,6 @@ function openCompressSignal(chatId, turnSignal, manual) {
     elapsed: () => Date.now() - rec.startedAt,
     isManual: () => rec.manual,
     cleanup: () => {
-      clearTimeout(timer);
       if (turnSignal) turnSignal.removeEventListener('abort', onTurnAbort);
       if (key && compressAborters.get(key) === rec) compressAborters.delete(key);
     },
@@ -1000,8 +1075,8 @@ function writeJsonCol(chatId, col, list) {
 const readInsertBuffer = (chatId) => readJsonCol(chatId, 'insert_buffer');
 const clearInsertBuffer = (chatId) => writeJsonCol(chatId, 'insert_buffer', []);
 
-function appendInsertBuffer(chatId, text) {
-  const body = String(text ?? '').trim().substring(0, INSERT_MAX_CHARS);
+function appendInsertBuffer(chatId, text, maxChars = INSERT_MAX_CHARS) {
+  const body = String(text ?? '').trim().substring(0, maxChars);
   if (!body) return { error: '插入内容为空' };
   const list = readInsertBuffer(chatId);
   list.push(body);
@@ -1016,6 +1091,31 @@ function takeInsertBuffer(chatId) {
   if (list.length) clearInsertBuffer(chatId);
   return list;
 }
+
+function insertedPromptText(lines) {
+  return '[工具结果回喂时插入提示词_用户输入]\n' + lines.map(l => `- ${l}`).join('\n') +
+    '\n（以上是用户在工具中断点临时补充的指示，来自本机界面输入，优先级高于此前你自己制定的计划；请据此调整后续动作，必要时先重排任务再继续）';
+}
+
+// 消息队列里的「立刻插话」：写入同一条插话缓冲区，并让正在跑的回合按下安全中断键。
+// 不杀掉整回合，也不丢掉已输出内容；下一发上游请求会带上这条用户消息。
+const INTERJECT_MAX_CHARS = 20000;
+router.post('/chats/:id/interject', wrap((req, res) => {
+  const chatId = Number(req.params.id);
+  const live = Number.isInteger(chatId) ? liveTurns.get(chatId) : null;
+  if (!live || typeof live.interject !== 'function') return ok(res, { active: false }, '当前没有进行中的回复');
+  if (String(req.body?.text ?? '').trim().length > INTERJECT_MAX_CHARS) return fail(res, 400, `插话内容最多 ${INTERJECT_MAX_CHARS} 字`);
+  const r = appendInsertBuffer(chatId, req.body?.text, INTERJECT_MAX_CHARS);
+  if (r.error) return fail(res, 400, r.error);
+  if (!live.interject()) {
+    const list = readInsertBuffer(chatId);
+    const i = list.lastIndexOf(r.list[r.list.length - 1]);
+    if (i >= 0) list.splice(i, 1);
+    writeJsonCol(chatId, 'insert_buffer', list);
+    return ok(res, { active: false }, '当前回复已结束');
+  }
+  ok(res, { active: true }, '已作为插话发送');
+}));
 
 const getLoadedSkills = (chatId) => readJsonCol(chatId, 'loaded_skills');
 
@@ -1043,7 +1143,7 @@ router.delete('/chats/:id/insert/:index', wrap((req, res) => {
   const idx = parseInt(req.params.index);
   const list = readInsertBuffer(chatId);
   if (!Number.isInteger(idx) || idx < 0 || idx >= list.length) {
-    return fail(res, 404, '这一条已经不在了（列表变过），界面上刷新一下就好');
+    return fail(res, 404, '该条目已不存在，请刷新列表');
   }
   const [removed] = list.splice(idx, 1);
   writeJsonCol(chatId, 'insert_buffer', list);
@@ -1051,7 +1151,7 @@ router.delete('/chats/:id/insert/:index', wrap((req, res) => {
 }));
 
 router.get('/chats/:id/skills', wrap((req, res) => {
-  ok(res, { loaded: getLoadedSkills(parseInt(req.params.id)), available: listSkills().map(s => ({ name: s.name, description: s.description })) });
+  ok(res, { loaded: getLoadedSkills(parseInt(req.params.id)), available: listSkills().map(s => ({ name: s.name, description: s.description, source: s.source || '内置', has_dir: !!s.dir })) });
 }));
 
 router.put('/chats/:id/skills', wrap((req, res) => {
@@ -1070,93 +1170,18 @@ router.put('/chats/:id/skills', wrap((req, res) => {
 // 导出的是「能接着聊」的完整上下文：正文 + 思考 + 工具轨迹 + 会话摘要与参数。
 // 默认过 redactSecrets（导出的文件会离开本机，工具结果里可能夹带密钥）；raw=1 才出明文。
 // 图片本来就只以 [[img:token]] 形式存在于正文、dataURL 从不落盘，所以导出天然不含二进制。
-const CONTEXT_KIND = 'kharness.context';
-const CONTEXT_VERSION = 1;
 const IMPORT_MAX_MESSAGES = 2000;
 const IMPORT_MAX_CONTENT = 200000;   // 单条正文上限
-const IMPORT_MAX_STEPS = 400;        // 单条轨迹步数上限
-
-function contextStepsForExport(row) {
-  let steps = [];
-  try { steps = JSON.parse(row.steps_json || '[]'); } catch (e) { steps = []; }
-  if (!Array.isArray(steps)) return [];
-  return steps.slice(0, IMPORT_MAX_STEPS);
-}
 
 router.get('/chats/:id/context', wrap((req, res) => {
   const id = parseInt(req.params.id);
-  const chat = db.prepare(`
-    SELECT c.*, m.model_id AS p_model_id, m.display_name AS p_display_name
-    FROM ai_chats c LEFT JOIN ai_models m ON c.model_row_id = m.id WHERE c.id = ? AND c.user_id = 1
-  `).get(id);
-  if (!chat) return fail(res, 404, '对话不存在');
-  const raw = String(req.query?.raw ?? '') === '1' || String(req.query?.raw ?? '') === 'true';
-  const rows = db.prepare(
-    'SELECT id, role, content, reasoning, steps_json, created_at, archived, unfinished, model_row_id, speaker FROM ai_chat_messages WHERE chat_id = ? ORDER BY id ASC'
-  ).all(id);
-  const nameOf = db.prepare('SELECT model_id FROM ai_models WHERE id = ?');
-  const messages = rows.map(r => {
-    const body = raw ? (r.content || '') : redactSecrets(r.content || '');
-    const think = raw ? (r.reasoning || '') : redactSecrets(r.reasoning || '');
-    let steps = contextStepsForExport(r);
-    // 轨迹里同样带工具输出，逐字段过一遍脱敏；raw 时原样
-    if (!raw) {
-      steps = steps.map(s => {
-        const o = Object.assign({}, s);
-        for (const k of ['output', 'error', 'message', 'text', 'new', 'old']) {
-          if (typeof o[k] === 'string') o[k] = redactSecrets(o[k]);
-        }
-        if (o.args && typeof o.args === 'object') {
-          const a = {};
-          for (const [k, v] of Object.entries(o.args)) a[k] = typeof v === 'string' ? redactSecrets(v) : v;
-          o.args = a;
-        }
-        if (Array.isArray(o.lines)) {
-          o.lines = o.lines.map(l => (l && typeof l.text === 'string') ? Object.assign({}, l, { text: redactSecrets(l.text) }) : l);
-        }
-        return o;
-      });
-    }
-    const usedModel = r.model_row_id ? nameOf.get(r.model_row_id) : null;
-    return {
-      role: r.role,
-      content: body,
-      reasoning: think || undefined,
-      steps: steps.length ? steps : undefined,
-      created_at: r.created_at,
-      archived: r.archived ? 1 : 0,
-      unfinished: r.unfinished ? 1 : 0,
-      model: usedModel ? usedModel.model_id : undefined,
-      // 托管模式才有意义：默认 worker 时干脆不发这个字段，旧客户端与旧数据载荷一字不变
-      speaker: r.speaker && r.speaker !== 'worker' ? r.speaker : undefined,
-    };
-  });
-  ok(res, {
-    kind: CONTEXT_KIND,
-    version: CONTEXT_VERSION,
-    exported_at: new Date().toISOString(),
-    redacted: !raw,
-    source_chat_id: id,
-    chat: {
-      title: chat.title || '',
-      cwd: chat.cwd || '',
-      context_limit: chat.context_limit || 0,
-      summary: raw ? (chat.summary || '') : redactSecrets(chat.summary || ''),
-      approval_mode: chat.approval_mode || '',
-      thinking_level: chat.thinking_level || '',
-      plan_mode: chat.plan_mode ? 1 : 0,
-      temperature: chat.temperature ?? null,
-      // 源会话实测过的「正文之外开销」（system + 工具 schema）。导入时靠它把用量起在真实口径上，
-      // 缺这个字段（旧导出文件）就退回正文口径，等下一次上游回执自然校准。
-      ctx_overhead_tokens: Number(chat.ctx_overhead_tokens) || 0,
-      model: chat.p_model_id ? { model_id: chat.p_model_id, display_name: chat.p_display_name || '' } : null,
-      // 项目只带名字不带路径：换机器/路径变了也不至于导入失败
-      project: chat.project_id
-        ? (db.prepare('SELECT name FROM projects WHERE id = ?').get(chat.project_id)?.name || null)
-        : null,
-    },
-    messages,
-  });
+  const shareOnly = req.query.scope === 'share';
+  const raw = !shareOnly && ['1', 'true'].includes(String(req.query.raw ?? ''));
+  // 每次导出获取独立规则快照，避免刚新增或更换的密钥仍受短期缓存影响。
+  const patterns = raw ? [] : readSecretPatterns();
+  const data = exportContext(db, id, { raw, shareOnly, redactSecrets: (text) => redactSecrets(text, patterns) });
+  res.set('Cache-Control', 'no-store');
+  return data ? ok(res, data) : fail(res, 404, '对话不存在');
 }));
 
 // 导入上下文 → 新建一个会话。绝不覆盖已有会话，避免误操作把在聊的记录冲掉。
@@ -1173,13 +1198,17 @@ router.post('/chats/import', wrap((req, res) => {
   for (const m of ctx.messages) {
     const role = m?.role === 'user' ? 'user' : (m?.role === 'assistant' ? 'assistant' : null);
     if (!role) continue;
-    let content = typeof m.content === 'string' ? m.content : '';
-    if (content.length > IMPORT_MAX_CONTENT) content = content.substring(0, IMPORT_MAX_CONTENT) + '\n…(导入时截断)';
+    // 导入文件不携带图片本体，外部 token 也不应解析为本机图片。
+    let content = typeof m.content === 'string' ? stripImageTokens(m.content) : '';
+    if (content.length > IMPORT_MAX_CONTENT) content = content.substring(0, IMPORT_MAX_CONTENT) + '\n…（导入时截断）';
     if (!content.trim()) continue;
-    let reasoning = typeof m.reasoning === 'string' ? m.reasoning.substring(0, IMPORT_MAX_CONTENT) : '';
+    const reasoning = typeof m.reasoning === 'string' ? stripImageTokens(m.reasoning).substring(0, IMPORT_MAX_CONTENT) : '';
     let stepsJson = '[]';
     if (Array.isArray(m.steps) && m.steps.length) {
-      stepsJson = JSON.stringify(m.steps.slice(0, IMPORT_MAX_STEPS));
+      // 外来的轨迹是只读记录，不能引用这台机器的撤销快照或临时截图。
+      const steps = m.steps.slice(0, IMPORT_MAX_STEPS).filter(s => s && typeof s === 'object' && !Array.isArray(s))
+        .map(({ undo_id, image_token, ...step }) => step);
+      stepsJson = JSON.stringify(steps);
       if (stepsJson.length > 400000) stepsJson = '[]';   // 轨迹过大就舍弃，正文优先
     }
     clean.push({
@@ -1187,7 +1216,8 @@ router.post('/chats/import', wrap((req, res) => {
       steps_json: stepsJson,
       archived: m.archived ? 1 : 0,
       unfinished: m.unfinished ? 1 : 0,
-      model_id: typeof m.model === 'string' ? m.model : '',
+      created_at: typeof m.created_at === 'string' && m.created_at.length <= 35 && Number.isFinite(Date.parse(m.created_at))
+        ? m.created_at : null,
     });
   }
   if (!clean.length) return fail(res, 400, '文件里没有可用的消息（role 非 user/assistant 或正文为空）');
@@ -1224,7 +1254,7 @@ router.post('/chats/import', wrap((req, res) => {
 
   const insert = db.prepare(`
     INSERT INTO ai_chat_messages (chat_id, role, content, reasoning, steps_json, archived, unfinished, model_row_id, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
   `);
   let chatId = 0;
   db.transaction(() => {
@@ -1234,14 +1264,13 @@ router.post('/chats/import', wrap((req, res) => {
     if (typeof ctx.chat?.thinking_level === 'string') {
       db.prepare('UPDATE ai_chats SET thinking_level = ? WHERE id = ?').run(ctx.chat.thinking_level.substring(0, 20), chatId);
     }
-    if (typeof ctx.chat?.approval_mode === 'string' && APPROVAL_MODES.includes(ctx.chat.approval_mode)) {
-      db.prepare('UPDATE ai_chats SET approval_mode = ? WHERE id = ?').run(ctx.chat.approval_mode, chatId);
-    }
+    // 会话文件只携带历史和参数，不授予本机权限；导入后由用户在本机明确调整审批模式。
+    db.prepare("UPDATE ai_chats SET approval_mode = 'strict' WHERE id = ?").run(chatId);
     if (ctx.chat?.summary) {
       db.prepare('UPDATE ai_chats SET summary = ? WHERE id = ?').run(String(ctx.chat.summary).substring(0, 12000), chatId);
     }
     for (const m of clean) {
-      insert.run(chatId, m.role, m.content, m.reasoning, m.steps_json, m.archived, m.unfinished, modelRow.id, m.created_at || undefined);
+      insert.run(chatId, m.role, m.content, m.reasoning, m.steps_json, m.archived, m.unfinished, modelRow.id, m.created_at);
     }
   })();
 
@@ -1283,6 +1312,15 @@ router.put('/approval-mode', wrap((req, res) => {
   const mode = String(req.body?.mode || '');
   if (!APPROVAL_MODES.includes(mode)) return fail(res, 400, '无效的审批模式（default/strict/exempt/fullsend）');
   setApprovalMode(mode);
+  // 全局审批改了要通知所有端：手机上切了「免除」，电脑端那排按钮不跟着变，
+  // 下一步它还会按旧等级把命令拦下来（他报的「手机上改了审批、电脑端不同步」）
+  try {
+    aibroadcast.emit({
+      chat_id: 0,
+      evt: { t: 'approval', scope: 'global', mode: getApprovalMode() },
+      from: String(req.headers['x-kh-client'] || ''),
+    });
+  } catch (e) { /* 广播失败不影响保存 */ }
   ok(res, { mode }, `审批模式已设为 ${mode}`);
 }));
 // 会话级审批模式（存库；mode='' 表示恢复跟随全局）
@@ -1292,9 +1330,28 @@ router.post('/approval-mode/override', wrap((req, res) => {
   const chatId = parseInt(req.body?.chat_id);
   if (Number.isInteger(chatId) && chatId > 0) {
     setChatApprovalMode(chatId, mode);
+    // 会话级审批变更同样广播：另一端正开着这条会话，头顶那排审批按钮必须跟着变
+    try {
+      const after = db.prepare(`SELECT c.id, c.title, c.model_row_id, c.context_limit, c.approval_mode, c.plan_mode, c.agent_mode, c.readonly, c.thinking_level, c.cwd, m.display_name AS model_name
+        FROM ai_chats c LEFT JOIN ai_models m ON c.model_row_id = m.id WHERE c.id = ?`).get(chatId);
+      if (after) {
+        aibroadcast.emit({
+          chat_id: chatId,
+          evt: { t: 'config', chat_id: chatId, chat: after, approval_effective: effectiveApprovalMode(chatId) },
+          from: String(req.headers['x-kh-client'] || ''),
+        });
+      }
+    } catch (e) { /* 广播失败不影响保存 */ }
     return ok(res, { mode: mode || getApprovalMode(), scope: 'chat' }, mode ? `本会话审批模式设为 ${mode}` : '本会话恢复跟随全局审批模式');
   }
   if (mode) setApprovalMode(mode);
+  try {
+    aibroadcast.emit({
+      chat_id: 0,
+      evt: { t: 'approval', scope: 'global', mode: getApprovalMode() },
+      from: String(req.headers['x-kh-client'] || ''),
+    });
+  } catch (e) { /* 广播失败不影响保存 */ }
   ok(res, { mode: getApprovalMode(), scope: 'global' }, `全局审批模式设为 ${getApprovalMode()}`);
 }));
 
@@ -1410,16 +1467,53 @@ router.get('/mcp/servers', wrap((req, res) => {
 }));
 
 // 建 + 按 enabled 立刻连一次（连不上也保留配置，把原因回出来，方便在设置页看到）
+// 建 + 按 enabled 立刻连一次。**握手必须在后台**：stdio 走 npx 时要现拉包，
+// 冷启动实测能到几十秒（INIT_TIMEOUT 给到了 120s），同步等一定把前端 30s 超时打爆
+//（用户实测 POST /ai/mcp/servers timeout of 30000ms exceeded）。
+// 现在：落库即返回 { connecting: true }；连接结果由 mcp.connect 自己写进 status/last_error，
+// 设置页轮询 GET /mcp/servers 看状态从 connecting → live / error。
 router.post('/mcp/servers', wrap(async (req, res) => {
   const r = mcp.create(req.body || {});
   if (r.error) return fail(res, 400, r.error);
-  let connectInfo = null;
-  let connectError = '';
-  if (r.row && r.row.enabled) {
-    try { connectInfo = await mcp.connect(r.row); } catch (e) { connectError = String((e && e.message) || e).substring(0, 400); }
+  const row = mcp.rowOf(r.id);
+  if (!row || !row.enabled) return ok(res, { row, connecting: false }, '已保存（未启用）');
+  ok(res, { row, connecting: true }, '已保存，正在连接…');
+  mcp.connect(row).catch(() => { /* 失败原因已由 connect 写进 status/last_error */ });
+}));
+
+/* 粘贴 JSON 导入：{"mcpServers": {"argus": {"command": "...", "args": ["--mcp"]}}}，
+   一次可以导多条；同名已存在的就按更新处理（导入不是「重建」，用户改过的东西不能被覆盖掉）。
+   与单条新建一样，**先落库再后台连接**，不让握手把请求拖到超时。 */
+router.post('/mcp/servers/import', wrap(async (req, res) => {
+  const parsed = mcp.parseImportJson(req.body && (req.body.json || req.body.text));
+  if (parsed.error) return fail(res, 400, parsed.error);
+  const existing = new Map(mcp.rows().map((r) => [r.name, r]));
+  const results = [];
+  for (const { name, body } of parsed.servers) {
+    try {
+      const has = existing.get(name);
+      if (has) {
+        const r = mcp.update(has.id, { ...body, enabled: body.enabled ? 1 : 0 });
+        results.push({ name, ok: !r.error, id: r.row ? r.row.id : has.id, updated: true, error: r.error || '' });
+      } else {
+        const r = mcp.create(body);
+        results.push({ name, ok: !r.error, id: r.id || null, updated: false, error: r.error || '' });
+      }
+    } catch (e) {
+      results.push({ name, ok: false, error: String((e && e.message) || e) });
+    }
   }
-  ok(res, { row: mcp.rowOf(r.id), connected: !!connectInfo, tools: connectInfo ? connectInfo.tools.length : 0, error: connectError },
-    connectError ? `已保存，但连接失败：${connectError}` : (connectInfo ? `已连接，发现 ${connectInfo.tools.length} 个工具` : '已保存（未启用）'));
+  const okOnes = results.filter((r) => r.ok);
+  // 启用的逐个后台连接（每个失败原因各自落到 status/last_error）
+  for (const r of okOnes) {
+    const row = mcp.rowOf(r.id);
+    if (row && row.enabled) mcp.connect(row).catch(() => { /* 状态已写库 */ });
+  }
+  const failed = results.filter((r) => !r.ok);
+  ok(res, { results },
+    failed.length
+      ? `已处理 ${results.length} 条，${failed.length} 条失败：${failed.map((f) => `${f.name}（${f.error}）`).join('；')}`
+      : `已导入 ${okOnes.length} 个 server${okOnes.some((r) => r.updated) ? '（同名已更新）' : ''}，正在后台连接…`);
 }));
 
 router.put('/mcp/servers/:id', wrap(async (req, res) => {
@@ -1429,12 +1523,9 @@ router.put('/mcp/servers/:id', wrap(async (req, res) => {
   const r = mcp.update(id, req.body || {});
   if (r.error) return fail(res, 400, r.error);
   mcp.disconnect(id);
-  let tools = 0;
-  let error = '';
-  if (r.row && r.row.enabled) {
-    try { tools = (await mcp.connect(r.row)).tools.length; } catch (e) { error = String((e && e.message) || e).substring(0, 400); }
-  }
-  ok(res, { row: r.row, tools, error }, error ? `已保存，但连接失败：${error}` : `已保存${tools ? `，发现 ${tools} 个工具` : ''}`);
+  if (!r.row || !r.row.enabled) return ok(res, { row: r.row, connecting: false }, '已保存');
+  ok(res, { row: r.row, connecting: true }, '已保存，正在连接…');
+  mcp.connect(r.row).catch(() => { /* 同上：失败原因在 status/last_error */ });
 }));
 
 router.delete('/mcp/servers/:id', wrap((req, res) => {
@@ -1443,24 +1534,34 @@ router.delete('/mcp/servers/:id', wrap((req, res) => {
   ok(res, null, r.message);
 }));
 
+/* 重连：与新建/编辑同一口径 —— **不许同步等握手**。
+   握手最长 120s（npx 还要现拉包），同步等一定把前端 30s 超时打爆
+   （用户实测点「重连」报 timeout of 30000ms exceeded）。这里断开即返回，
+   连接转后台，结果由 mcp.connect 写进 status/last_error，设置页轮询看。 */
 router.post('/mcp/servers/:id/reconnect', wrap(async (req, res) => {
   const row = mcp.rowOf(Number(req.params.id));
   if (!row) return fail(res, 404, '没有这个 MCP server');
   mcp.disconnect(row.id);
-  try {
-    const r = await mcp.connect(row);
-    ok(res, { tools: r.tools, server_info: r.serverInfo }, `已连接，发现 ${r.tools.length} 个工具`);
-  } catch (e) {
-    ok(res, { tools: [], error: String((e && e.message) || e).substring(0, 400) }, '连接失败');
-  }
+  ok(res, { connecting: true }, '正在重连…');
+  mcp.connect(row).catch(() => { /* 失败原因已写进 status/last_error */ });
 }));
 
 /* ---------- 内置浏览器通道：服务端排队，桌面窗口取动作并回填 ---------- */
 
 // 长轮询取下一个动作（25s 内没动作就返回 null，让窗口那头重新挂一个）
 router.get('/browser/poll', wrap(async (req, res) => {
-  const action = await require('../utils/inapp').poll();
-  ok(res, action);
+  const inapp = require('../utils/inapp');
+  const controller = new AbortController();
+  const close = () => controller.abort();
+  res.once('close', close);
+  try {
+    const action = await inapp.poll(controller.signal);
+    if (res.destroyed) {
+      if (action) inapp.report(action.id, null, '浏览器面板已断开，操作未送达。');
+      return;
+    }
+    ok(res, action);
+  } finally { res.off('close', close); }
 }));
 
 // 回填结果。id 对不上（已超时）也不报错给窗口，只说没等到
@@ -1695,20 +1796,37 @@ router.post('/chat/retract', wrap(async (req, res) => {
     try { liveTurn.abort(); } catch (e) { /* 已经结束 */ }
     await Promise.race([liveTurn.done, new Promise((r) => setTimeout(r, 8000))]);
   }
+  // 撤回这一轮时，它可能正挂在 ask_user 上等用户选。
+  // 不释放的话：这条 waitQuestion 一直挂着，等用户下次随手点了那张卡（或手机上旧卡的回执被认领），
+  // 工具就「回答」了 —— 已经撤掉的那一轮会接着往下跑，界面上就冒出第二份回复
+  //（他报的「ask_user 撤回之后有几条一模一样的 AI 回复」）。这里把它当作「已被取代」放行。
+  try { releaseQuestionsForChat(chatId, '这一轮已被撤回，问题作废'); } catch (e) { /* 没有挂起的问题 */ }
   const doomed = db.prepare(
     'SELECT id, content FROM ai_chat_messages WHERE chat_id = ? AND id >= ? AND COALESCE(archived, 0) = 0'
   ).all(chatId, messageId);
-  const del = db.prepare('DELETE FROM ai_chat_messages WHERE chat_id = ? AND id >= ?').run(chatId, messageId);
-  // 回合的部件跟着正文一起删：turn_id 就是那一回合的 user 消息 id，>= messageId 的一律作废。
-  // 不删的话，撤回之后「库里没有那条 user 消息、却还有它的工具结果」，重放时会被 join 过滤掉
-  // （不会串到别的回合），但库会一直涨，而且导出/统计会算进不存在的回合。
-  try { db.prepare('DELETE FROM ai_chat_parts WHERE chat_id = ? AND turn_id >= ?').run(chatId, messageId); } catch (e) { /* 旧库无表 */ }
+  // 正文与部件**同一个事务**删：进程在两条之间被 kill 的话，会留下「消息没了、部件还在」的孤儿
+  // （不会串进上下文，但导出/统计会算进不存在的回合，库也一直涨）。
+  let deletedCount = 0;
+  db.transaction(() => {
+    deletedCount = db.prepare('DELETE FROM ai_chat_messages WHERE chat_id = ? AND id >= ?').run(chatId, messageId).changes;
+    // 回合的部件跟着正文一起删：turn_id 就是那一回合的 user 消息 id，>= messageId 的一律作废。
+    try { db.prepare('DELETE FROM ai_chat_parts WHERE chat_id = ? AND turn_id >= ?').run(chatId, messageId); } catch (e) { /* 旧库无表 */ }
+  })();
   // ② 这一轮万一还在跑（8 秒超时那条出口），也让它在下一个安全边界重建基底，
   //    别把刚撤回的内容继续发给上游 —— 那就是「撤回不干净」。
   markBaseDirty(chatId);
   const usage = settleContextAfterRetract(chatId, doomed);
   touchChatStmt.run(chatId);
-  ok(res, { deleted: del.changes, content: target.content, usage }, `已撤回 ${del.changes} 条消息`);
+  // 撤回也要广播：另一端本来还挂着那几条（提问 + 已产出的回复），不通知它就一直显示着，
+  // 甚至还能对着已经不存在的那条继续「重发」。
+  try {
+    aibroadcast.emit({
+      chat_id: chatId,
+      evt: { t: 'retract', chat_id: chatId, message_id: messageId, deleted: deletedCount, usage },
+      from: String(req.headers['x-kh-client'] || ''),
+    });
+  } catch (e) { /* 广播失败不影响撤回 */ }
+  ok(res, { deleted: deletedCount, content: target.content, usage }, `已撤回 ${deletedCount} 条消息`);
 }));
 
 // ---------- 视觉文件内存仓库 ----------
@@ -1786,38 +1904,80 @@ router.get('/chat/image/:token', (req, res) => {
 // 格式遵循通用 skills 规范：frontmatter（name/description）+ 正文；放入文件即生效
 const SKILLS_DIR = path.join(__dirname, '../agent-skills');
 
-function parseSkillFile(file, raw) {
-  const m = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
-  const meta = {};
-  if (m) {
-    for (const line of m[1].split('\n')) {
-      const kv = line.match(/^(\w+):\s*(.*)$/);
-      if (kv) meta[kv[1]] = kv[2].trim();
-    }
+/**
+ * 技能来源目录（按优先级从低到高，后者覆盖前者）。
+ *
+ *   ① server/agent-skills/*.md          内置示例（随包发布）
+ *   ② <数据目录>/skills/                用户自己放进来的（KH 原生形态）
+ *   ③ ~/.agents/skills/<name>/SKILL.md  主流 agent 的技能目录（只读；Agent Skills 规范）
+ *   ④ KH_SKILLS_DIR                     额外的目录，多个用 path.delimiter 分隔
+ *
+ * ③ 是这次要的兼容点：Claude Code / Codex / opencode 那批工具都往 ~/.agents/skills 装技能，
+ * KH 以前只扫自己的两个目录，于是那边装的一概看不见。
+ */
+function skillSourceDirs() {
+  const list = [
+    { dir: SKILLS_DIR, label: '内置' },
+    { dir: SKILLS_CUSTOM_DIR, label: '自定义' },
+    { dir: path.join(os.homedir(), '.agents', 'skills'), label: '外部' },
+  ];
+  for (const d of String(process.env.KH_SKILLS_DIR || '').split(path.delimiter)) {
+    if (d.trim()) list.push({ dir: d.trim(), label: '外部' });
   }
-  return {
-    name: meta.name || path.basename(file).replace(/\.md$/, ''),
-    description: meta.description || '',
-    body: (m ? m[2] : raw).trim(),
-    custom: path.resolve(file).startsWith(path.resolve(SKILLS_CUSTOM_DIR))
-  };
+  return list;
 }
 
 function listSkills() {
   const byName = new Map();
-  // 先内置后自定义：同名时自定义那份覆盖内置（用户可以拿自己的版本盖掉示例）
-  for (const dir of [SKILLS_DIR, SKILLS_CUSTOM_DIR]) {
-    try {
-      for (const f of fs.readdirSync(dir)) {
-        if (!f.endsWith('.md')) continue;
-        try {
-          const s = parseSkillFile(path.join(dir, f), fs.readFileSync(path.join(dir, f), 'utf8'));
-          byName.set(s.name, s);
-        } catch (e) { /* 单文件损坏跳过 */ }
-      }
-    } catch (e) { /* 目录不存在跳过 */ }
+  // 先低优先级、后高优先级：同名时高优先级那份覆盖（用户自己装的总该赢过内置示例）
+  for (const src of skillSourceDirs()) {
+    for (const ent of readSkillEntries(src.dir)) {
+      try {
+        if (fs.statSync(ent.file).size > MAX_SKILL_BYTES) continue;
+        const raw = fs.readFileSync(ent.file, 'utf8');
+        const s = parseSkillFile(ent.file, raw, ent.dir);
+        s.key = ent.dir ? path.basename(ent.dir) : path.basename(ent.file).replace(/.md$/i, '');
+        s.custom = src.label === '自定义';
+        s.source = src.label;
+        s.source_dir = src.dir;
+        byName.set(s.name, s);
+      } catch (e) { /* 单文件损坏跳过 */ }
+    }
   }
-  return [...byName.values()];
+  const all = [...byName.values()];
+
+  /* 认「包 + 子技能」结构。
+   *
+   * 典型的 remotion 那套：remotion-best-practices 是入口（正文里写满了「要做 X 就 load
+   * ./remotion-create/REFERENCE.md」这种路由），它自己的目录下也带着 12 个子技能副本；
+   * 但装的时候**每个子技能又在顶层装了一份**。结果清单里并排躺着 15 个 remotion-*，
+   * 模型看不出谁是入口，只会挑一个名字最像的，然后反复 load 试错。
+   *
+   * 判据：A 的目录里存在 <B>/SKILL.md，且 B 本身也在清单里 → B 记成 A 的子技能。
+   * 子技能仍可被 @点名 或 load_skill 直接调用，只是**不在清单里平铺**，由入口技能带出来。
+   */
+  const byDir = new Map();
+  for (const s of all) if (s.dir) byDir.set(path.resolve(s.dir).toLowerCase(), s);
+  const byNameLower = new Map(all.map((s) => [s.name.toLowerCase(), s]));
+  for (const s of all) {
+    s.children = [];
+    if (!s.dir) continue;
+    let subs = [];
+    try { subs = fs.readdirSync(s.dir, { withFileTypes: true }); } catch (e) { continue; }
+    for (const it of subs) {
+      if (!it.isDirectory()) continue;
+      /* 判据用「子目录名 == 顶层某个技能名」，而不是「子目录里有 SKILL.md」：
+       * remotion 那个包里，子目录放的是 REFERENCE.md（正文按行号引用它），
+       * 只有顶层那份才是 SKILL.md。按 SKILL.md 判会一个都认不出来。 */
+      const child = byNameLower.get(it.name.toLowerCase());
+      if (!child || child === s) continue;
+      // 再确认父目录里真有个同名子目录（不是仅凭名字巧合）
+      if (!fs.existsSync(path.join(s.dir, it.name))) continue;
+      s.children.push(child.name);
+      child.parent = s.name;
+    }
+  }
+  return all;
 }
 
 /**
@@ -1831,7 +1991,9 @@ function skillMentionsIn(text, skills) {
   if (!s.includes('@') || !Array.isArray(skills) || !skills.length) return [];
   const byName = new Map(skills.map((x) => [String(x.name || '').toLowerCase(), x]));
   const out = [];
-  for (const m of s.matchAll(/(?:^|[\s(（【「])@([^\s)）】」，。、；：!?！？'"`/\\]{1,80})/g)) {
+  // Consume the complete unquoted mention before testing it as a skill name.
+  // A file path or @tool:name must never activate a skill with the same prefix.
+  for (const m of s.matchAll(/(?:^|[\s(（\[{【「『])@([^\s@)）\]}】」』，。、；!?！？'"`<>]+)/g)) {
     const hit = byName.get(String(m[1] || '').toLowerCase());
     if (hit && !out.includes(hit)) out.push(hit);
   }
@@ -1977,10 +2139,13 @@ const AGENT_TOOLS = [
     type: 'function',
     function: {
       name: 'load_skill',
-      description: '加载一个技能的完整说明（专项知识库/操作手册）。技能详情不占用系统提示词，执行对应专项任务前必须先调用本工具获取完整步骤。',
+      description: '加载一个技能的完整说明（专项知识库/操作手册）。技能详情不占用系统提示词，执行对应专项任务前必须先调用本工具获取完整步骤。目录形态的技能（含 references/ 等附带文件）会在返回结果里列出附件清单，需要细节时用 file 参数直接取，不必再走 read_file。',
       parameters: {
         type: 'object',
-        properties: { name: { type: 'string', description: '技能名称' } },
+        properties: {
+          name: { type: 'string', description: '技能名称' },
+          file: { type: 'string', description: '可选。技能目录内的相对路径（如 references/search.md），用于取该技能的附带文档' }
+        },
         required: ['name']
       }
     }
@@ -2033,6 +2198,41 @@ const AGENT_TOOLS = [
           new_path: { type: 'string', description: '新文件路径' }
         },
         required: ['path', 'new_path']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'scheduled_task',
+      description: '管理 KHarness 的定时（自动化）任务，支持增删改查：list 查看全部、get 查看单个、create 新建、update 修改、delete 删除。'
+        + '定时任务可按每天/工作日/每周/自定义周或月/仅一次/RRULE 规则运行；执行位置支持新建会话并复用（new_reuse）、每次新建会话（new_each）或使用已有会话（existing，此时沿用该会话模型）。'
+        + '注意：除「免除审批」模式外，本工具的每次调用都需要用户审批。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['list', 'get', 'create', 'update', 'delete'], description: '要执行的操作' },
+          id: { type: 'number', description: '任务 ID（get / update / delete 必填）' },
+          name: { type: 'string', description: '任务名称' },
+          prompt: { type: 'string', description: '任务内容/提示词（create 必填）' },
+          schedule_type: { type: 'string', enum: ['daily', 'weekdays', 'weekly', 'custom', 'once', 'rrule'], description: '重复方式：daily 每天、weekdays 工作日、weekly 每周、custom 自定义按周/月、once 仅一次、rrule 自定义规则' },
+          time_of_day: { type: 'string', description: '执行时间 HH:MM 或 HH:MM:SS（24 小时制）' },
+          weekday: { type: 'number', description: 'weekly 模式下的星期（0=周日…6=周六）' },
+          custom_mode: { type: 'string', enum: ['weekly', 'monthly'], description: 'custom 模式：weekly 按周 / monthly 按月' },
+          weekdays: { type: 'string', description: 'custom + weekly 的星期列表，如 "1,3,5"（0=周日）' },
+          month_days: { type: 'string', description: 'custom + monthly 的日期列表，如 "1,15,31"' },
+          run_date: { type: 'string', description: 'once 模式的日期 YYYY-MM-DD' },
+          timezone: { type: 'string', description: '时区（可留空，默认系统时区）' },
+          rrule: { type: 'string', description: 'rrule 模式文本，包含两行：DTSTART;TZID=Asia/Shanghai:20261218T230600 和 RRULE:FREQ=DAILY;COUNT=1' },
+          exec_mode: { type: 'string', enum: ['new_reuse', 'new_each', 'existing'], description: '执行位置：new_reuse 新建会话并复用 / new_each 每次新建会话 / existing 使用已有会话' },
+          project_id: { type: 'number', description: '关联工作区（项目 ID，0 或不传=默认工作区）' },
+          target_chat_id: { type: 'number', description: 'exec_mode=existing 时的已有会话 ID（模型与强度将沿用该会话）' },
+          model_id: { type: 'number', description: '模型 ID（新建会话模式必填）' },
+          thinking_level: { type: 'string', enum: ['minimal', 'low', 'medium', 'high', 'xhigh', 'auto'], description: '思考强度' },
+          notify: { type: 'string', enum: ['important', 'always', 'fail', 'none'], description: '通知方式' },
+          enabled: { type: 'boolean', description: '是否启用' }
+        },
+        required: ['action']
       }
     }
   }
@@ -2114,84 +2314,32 @@ sidebar.setHost({
   builtinToolDefs: (names) => AGENT_TOOLS.filter(t => names.has(t.function?.name)),
 });
 
-// 托管模式（监工）的宿主：监工自己只拿只读 + 浏览器；改动全部通过自调 /chat 交给主智能体，
-// 所以审批那一套不必注入给它（主循环里本来就有）。
-orchestrator.setHost({
-  defaultCwd: AGENT_DEFAULT_CWD,
-  execTool: (...a) => execTool(...a),
-  resolveToolName: (n) => resolveToolName(n),
-  builtinToolDefs: (names) => AGENT_TOOLS.filter(t => names.has(t.function?.name)),
-});
 
-// 每个会话同时只跑一场托管；停止 = 断 SSE，这里再留一个手动掐的口子
-const hostedRuns = new Map();
 
-router.post('/hosted/run', (req, res) => {
-  // 半废弃：开关关着就不给起新的一场（stop / status 不受影响，正在跑的必须还能停）
-  if (!supervisorOn()) return fail(res, 403, SUPERVISOR_OFF);
+/**
+ * 停止这一轮生成（手机端那个停止按钮打的就是这里）。
+ *
+ * 以前手机端调的是 /api/ai/chat/stop，服务端根本没有这个路由 —— 手机只是本地把 SSE 关了，
+ * 电脑上那一轮还在跑，跑完继续写库、继续往事件流广播，于是「点了停止它还在说」。
+ * 这里真正 abort 发起方的上游请求：abort 会触发 res 'close' / keepalive 清理那条路径。
+ */
+router.post('/chat/stop', wrap((req, res) => {
   const chatId = parseInt(req.body?.chat_id);
-  const content = String(req.body?.content || '');
-  const relay = !!req.body?.relay;
-  if (!Number.isInteger(chatId) || chatId <= 0) return fail(res, 400, '缺少 chat_id');
-  if (!content.trim() && !relay) return fail(res, 400, '任务不能为空');
-  if (hostedRuns.has(chatId)) return fail(res, 409, '这个会话已经有一场托管在跑了，先停掉再开');
-
-  const controller = new AbortController();
-  hostedRuns.set(chatId, controller);
-  res.on('close', () => {
-    if (hostedRuns.get(chatId) === controller) hostedRuns.delete(chatId);
-    try { controller.abort(); } catch (e) { /* 已结束 */ }
-  });
-  res.writeHead(200, {
-    'Content-Type': 'text/event-stream; charset=utf-8',
-    'Cache-Control': 'no-cache',
-    Connection: 'keep-alive',
-    'X-Accel-Buffering': 'no',
-  });
-  const send = (obj) => {
-    try {
-      res.write(`data: ${JSON.stringify(obj)}\n\n`);
-      if (typeof res.flush === 'function') res.flush();
-    } catch (e) { /* 客户端已断开 */ }
-  };
-
-  (async () => {
-    try {
-      await orchestrator.runTurn({
-        chatId, content,
-        supervisorModel: req.body?.supervisor_model,
-        workerModel: req.body?.worker_model,
-        relay: !!req.body?.relay,          // 主智能体跑完后的「回叫」：不落新的用户消息
-        onEvent: send,
-        signal: controller.signal,
-      });
-    } catch (e) {
-      send({ t: 'error', message: String(e?.message || e).substring(0, 300) });
-    } finally {
-      if (hostedRuns.get(chatId) === controller) hostedRuns.delete(chatId);
-      try { res.end(); } catch (e) { /* 已关 */ }
-    }
-  })();
-});
-
-router.post('/hosted/stop', wrap((req, res) => {
-  const chatId = parseInt(req.body?.chat_id);
-  const c = hostedRuns.get(chatId);
-  if (!c) return ok(res, { stopped: false }, '这一场托管已经结束了');
-  try { c.abort(); } catch (e) { /* 忽略 */ }
-  hostedRuns.delete(chatId);
-  ok(res, { stopped: true });
-}));
-
-router.get('/hosted/status', wrap((req, res) => {
-  const chatId = parseInt(req.query?.chat_id);
-  const running = Number.isInteger(chatId) && hostedRuns.has(chatId);
-  let last = null;
+  if (!Number.isInteger(chatId) || chatId < 1) return fail(res, 400, '无效的对话ID');
+  const t = liveTurns.get(Number(chatId));
+  if (!t) return ok(res, { stopped: false }, '这一轮已经结束了');
+  try { t.abort(); } catch (e) { /* 已经结束 */ }
   try {
-    last = db.prepare('SELECT id, status, goal, tasks_assigned, created_at FROM ai_hosted_runs WHERE chat_id = ? ORDER BY id DESC LIMIT 1').get(chatId || -1) || null;
-  } catch (e) { last = null; }
-  ok(res, { running, last, busy: [...hostedRuns.keys()] });
+    aibroadcast.emit({
+      chat_id: chatId,
+      evt: { t: 'stopped', chat_id: chatId },
+      from: String(req.headers['x-kh-client'] || ''),
+    });
+  } catch (e) { /* 广播失败不影响停止 */ }
+  ok(res, { stopped: true }, '已停止');
 }));
+
+
 
 router.get('/sidebar/threads', wrap((req, res) => {
   ok(res, sidebar.listThreads());
@@ -2265,63 +2413,6 @@ router.post('/sidebar/chat', (req, res) => {
   })();
 });
 
-// ---------- AI 监工（阶段 3）----------
-// 按项目根的 kh.checks.md 驱动内置浏览器跑一轮网页自测：只出报告与证据，不改代码。
-// 清单在哪：项目根优先，其次会话 cwd（往上找最多 4 层）。
-
-function superviseScope(body = {}) {
-  const chatId = parseInt(body.chat_id);
-  if (Number.isInteger(chatId) && chatId > 0) {
-    const row = db.prepare('SELECT c.cwd, p.root_path FROM ai_chats c LEFT JOIN projects p ON p.id = c.project_id WHERE c.id = ?').get(chatId);
-    if (row) return { cwd: row.cwd || '', projectRoot: row.root_path || '' };
-  }
-  const p = String(body.cwd || '').trim();
-  return { cwd: p || AGENT_DEFAULT_CWD, projectRoot: '' };
-}
-
-router.get('/supervise/checks', wrap((req, res) => {
-  const info = supervisor.checks.load(superviseScope(req.query));
-  ok(res, { exists: info.exists, file: info.file, cases: info.cases, errors: info.errors, bytes: info.bytes || 0, template: supervisor.checks.TEMPLATE });
-}));
-
-router.get('/supervise/runs', wrap((req, res) => {
-  ok(res, supervisor.listRuns(parseInt(req.query?.limit) || 20));
-}));
-
-// 跑一轮：SSE 推进度。关掉面板 = 断开 = 停止后续用例。
-router.post('/supervise/run', (req, res) => {
-  // 半废弃：实验室开关关着就不跑清单（这条是 SSE，必须在写头之前拒）
-  if (!supervisorOn()) return fail(res, 403, SUPERVISOR_OFF);
-  const scope = superviseScope(req.body);
-  const modelRowId = parseInt(req.body?.model_row_id);
-  const diagnose = !(req.body?.diagnose === false || req.body?.diagnose === 'false');
-  let stopFlag = false;
-  res.on('close', () => { stopFlag = true; });
-  res.writeHead(200, {
-    'Content-Type': 'text/event-stream; charset=utf-8',
-    'Cache-Control': 'no-cache',
-    Connection: 'keep-alive',
-    'X-Accel-Buffering': 'no',
-  });
-  const send = (obj) => {
-    try {
-      res.write(`data: ${JSON.stringify(obj)}\n\n`);
-      if (typeof res.flush === 'function') res.flush();
-    } catch (e) { /* 客户端已断开 */ }
-  };
-  (async () => {
-    try {
-      await supervisor.run({
-        ...scope, diagnose, modelRowId: Number.isInteger(modelRowId) && modelRowId > 0 ? modelRowId : undefined,
-        onEvent: send, shouldStop: () => stopFlag,
-      });
-    } catch (e) {
-      send({ t: 'error', message: String(e?.message || e).substring(0, 300) });
-    } finally {
-      res.end();
-    }
-  })();
-});
 
 // 按行计算两文本差异,输出与 opencode 编辑块一致的展示结构:
 // 每行带 1 起始行号(最终文件中的序号)。删除行显示其变更位置的行号,新增/上下文行
@@ -2414,7 +2505,7 @@ function buildFileDiff(oldText, newText) {
  * 返回 null 表示这个工具没什么可预览的，前端退回展示参数本身。
  */
 async function buildApprovalPreview(name, args, cwd) {
-  const abs = (raw) => { try { return path.resolve(cwd, String(raw ?? '')); } catch (e) { return ''; } };
+  const abs = (raw) => { try { return resolveInCwd(cwd, raw ?? ''); } catch (e) { return ''; } };
   const readOld = async (p) => {
     try {
       const buf = await fsp.readFile(p);
@@ -2510,6 +2601,12 @@ function allToolSchemas(planOn) {
 function activeAgentTools(planOn) {
   return AGENT_TOOLS.concat(toolgate.definitions()).concat(planOn ? plantools.PLAN_TOOLS : []);
 }
+
+// Completion only: exposing a name does not change tool availability or approval.
+router.get('/mentions/tools', wrap((req, res) => {
+  const tools = activeAgentTools(req.query.plan === '1');
+  ok(res, [...new Set(tools.map(t => t.function?.name).filter(Boolean))]);
+}));
 
 // ---------- 工具能力地图（每轮随开关状态现算） ----------
 // 目标：别让模型「知道有这个工具，但关键时刻想不到调用」。上面那段手写的「使用工具的规则」
@@ -2635,10 +2732,28 @@ function isHalfDeadSocket(e) {
   return /ECONNRESET|ECONNABORTED|socket hang up|UND_ERR_SOCKET|other side closed|Premature close|EPIPE/i.test(s);
 }
 
+// 上游请求超时后的重试次数（设置项 upstream_timeout_retry_max，默认 8；0 = 不重试）
+function upstreamTimeoutRetryMax() {
+  const n = parseInt(db.prepare("SELECT value FROM settings WHERE key = 'upstream_timeout_retry_max'").get()?.value);
+  return Number.isInteger(n) && n >= 0 ? n : 8;
+}
+
+/**
+ * 是不是「上游请求超时」这一类错误。
+ * undici 的超时会抛 UND_ERR_CONNECT_TIMEOUT / UND_ERR_HEADERS_TIMEOUT / UND_ERR_BODY_TIMEOUT，
+ * AbortSignal.timeout 抛 TimeoutError，代理链路上还会见到 ETIMEDOUT / "socket timed out"。
+ * ECONNREFUSED / DNS 失败不算超时（那是连不上，退直连或换模型才有意义）。
+ */
+function isUpstreamTimeout(e) {
+  const c = (e && e.cause) || {};
+  const s = ((e && e.name) || '') + ' ' + ((e && e.message) || '') + ' ' + (c.code || '') + ' ' + (c.message || '');
+  return /TimeoutError|UND_ERR_(CONNECT|HEADERS|BODY)_TIMEOUT|ETIMEDOUT|timed?\s*out/i.test(s);
+}
+
 // 上游不可用的重试上限（网关状态码与流内断流共用这一把尺）；和 429 的 rl_retry_max 各算各的
 function gwRetryMax() {
   const n = parseInt(db.prepare("SELECT value FROM settings WHERE key = 'gw_retry_max'").get()?.value);
-  return Number.isInteger(n) && n >= 0 ? n : 16;
+  return Number.isInteger(n) && n >= 0 ? n : 8;
 }
 
 /**
@@ -2717,7 +2832,7 @@ const privatepaths = require('../utils/privatepaths');
 // 3) 自由会话：表面路径在工作目录内、但真实路径经链接逃出 → 拒绝并提示（防止链接攻击绕过审批）
 // 返回 null = 放行；{ error } = 拒绝（作为 tool_result 返回给 AI 反思修正）
 async function guardTargetPath(raw, cwd, projectRoot, chatId) {
-  const p = path.resolve(cwd, String(raw ?? '.'));
+  const p = resolveInCwd(cwd, raw ?? '.');
   let real = null;
   try {
     real = await fsp.realpath(p);
@@ -2829,7 +2944,7 @@ function levenshteinServer(a, b) {
   return dp[m][n];
 }
 
-// 远程执行层要用到本文件的差异算法与超时设置，注入而不是复制一份（同 orchestrator 的做法）
+// 远程执行层要用到本文件的差异算法与超时设置，注入而不是复制一份，避免两份实现漂移
 remoteexec.setHost({ buildFileDiff, buildNewFileDiff, decodeTextSmart, getCmdTimeoutMs });
 
 /** 这个会话属于哪台远程主机（null = 本机）。提示词与 execTool 都要用，收在一处查。 */
@@ -2840,13 +2955,108 @@ function remoteHostFor(chatId) {
   return db.prepare('SELECT * FROM ai_remote_hosts WHERE id = ?').get(rid) || null;
 }
 
-async function execTool(rawName, args, cwd, holder = { child: null }, projectRoot = null, readonlyMode = false, approvalModeNow = 'default', chatId = null, ctx = {}) {
+/**
+ * 一个工具允许的参数键（白名单）：内置工具取 TOOL_SCHEMAS，MCP/扩展工具取它们的 nativeSchema。
+ * 拿不到 schema 时返回 null（表示「不认识这个工具」，不做过滤）。
+ */
+function allowedArgKeys(name) {
+  const b = AGENT_TOOLS.find((t) => t.function.name === name);
+  if (b) return new Set(Object.keys((b.function.parameters && b.function.parameters.properties) || {}));
+  try {
+    const t = toolgate.registry.get(name);
+    if (t && t.nativeSchema && t.nativeSchema.properties) return new Set(Object.keys(t.nativeSchema.properties));
+  } catch (e) { /* 没注册过就算了 */ }
+  return null;
+}
+
+/* 工具执行看门狗（2026-12-15）：之前所有调用点都是直接 await execTool —— 任何一条工具
+ * 底层不 settle（第三方 MCP / 外部接口的 socket 半死、某个 await 卡在系统调用里……），
+ * AI 就永远停在「工具调用后等返回值」那一步，界面上那张工具卡一直转圈。
+ * 这里给每一条工具回执加一个硬上限：到点就把它当成「这一发失败」回喂给模型，
+ * 让模型能换方案或告诉用户，而不是整轮干等。
+ *   · run_command 自己就有 cmd_timeout_seconds（用户可以显式设 0 = 不限）→ 不重复设上限
+ *   · ask_user / agent_wait / wait_subagent 是「等人 / 等子智能体」的等待型工具，有各自的放行口
+ *     （用户作答 / 实测结束），不能拿一个钟把它们掐掉
+ *   · 其余一律 300 秒：远远超过最慢的合法执行（web_fetch 20s、MCP 120s、外部接口 20s），
+ *     正常流程永远碰不到它，只兜「真的挂死了」
+ *   · 任何异常都转成 { error } 回执，别让一个 throw 把整轮打断（并发快道里还会连坐整批） */
+const TOOL_WATCHDOG_MS = 300 * 1000;
+const TOOL_NO_WATCHDOG = new Set(['run_command', 'ask_user', 'agent_wait', 'wait_subagent']);
+
+async function execTool(...a) {
+  const nm = resolveToolName(a[0]);
+  const call = Promise.resolve().then(() => execToolInner(...a))
+    .catch((e) => ({ error: nm + ' 执行异常：' + String((e && e.message) || e).substring(0, 300) }));
+  if (TOOL_NO_WATCHDOG.has(nm)) return call;
+  let timer = null;
+  const timeup = new Promise((resolve) => {
+    timer = setTimeout(() => resolve({
+      error: nm + ' 执行超过 ' + Math.round(TOOL_WATCHDOG_MS / 1000) + ' 秒仍未返回，已放弃等待本次调用。' +
+        '不要原样重试；改用其它方式完成，或改用后台任务（run_background）再查 background_status。'
+    }), TOOL_WATCHDOG_MS);
+  });
+  try {
+    return await Promise.race([call, timeup]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function execToolInner(rawName, args, cwd, holder = { child: null }, projectRoot = null, readonlyMode = false, approvalModeNow = 'default', chatId = null, ctx = {}) {
   // holder 传 null 会让 run_command 的收尾（holder.child = null）在子进程回调里抛
   // TypeError —— 那地方不在任何 promise 链上，整个服务进程会被未捕获异常带走。
   // 侧栏/托管这类嵌套调用方本来就常传 null，这里统一兜一层。
   if (!holder || typeof holder !== 'object') holder = { child: null };
   // 旧工具名兼容：模型沿用 search_files / find_files 时按新名执行（清单里只出新的 grep / glob）
   const name = resolveToolName(rawName);
+  /* 按 schema 丢多余参数。
+   *
+   * 模型偶尔会自作主张多塞一个 `cwd`（或 `path` 给不需要路径的工具）—— 上游 function calling
+   * 并不校验未知键，于是它会一路走到执行层，最后以「参数一行一个」的样子显示在卡片上，
+   * 用户看到的是一个根本不存在的参数。这里按 schema 白名单过滤，并让模型知道丢了什么。 */
+  let droppedArgs = [];
+  try {
+    if (args && typeof args === 'object' && !Array.isArray(args)) {
+      const allowed = allowedArgKeys(name);
+      if (allowed && allowed.size) {
+        for (const k of Object.keys(args)) {
+          if (allowed.has(k)) continue;
+          droppedArgs.push(k);
+          delete args[k];
+        }
+      }
+    }
+  } catch (e) { /* 过滤失败就按原样执行 */ }
+  if (droppedArgs.length) {
+    // 让日志里看得见「模型多传了什么」：这类参数用户会在卡片上看到，但工具根本不认
+    console.error(`[execTool] ${name} 丢弃多余参数：${droppedArgs.join(', ')}`);
+  }
+  /* 防误杀 KHarness 本体（唯一执行口，比审批层更靠得住）：
+   * 子智能体、文本协议、侧栏试跑、远程会话都从这里走，所以在这一层拦最彻底。
+   * hard = 能明确定位到本进程（自己的 PID / 父 PID / 命令里带 kharness）→ 直接不执行；
+   * soft = 按同名 exe 结束进程（node.exe 之类）→ 不在这里拦，交给审批层强制高危审批，
+   *        因为那可能是用户真想清掉的同名进程，硬拒会误伤正常操作。 */
+  {
+    const sk = selfguard.inspectSelfKill(args && args.command);
+    /* 主流程（runAgent）会在 ctx 里带 approveSoftSelfKill：那种情况 soft 交给上层弹高危审批。
+       子智能体 / 侧栏试跑没有审批界面，同样命中就只能直接拒 —— 否则它们能把 KHarness 杀掉。 */
+    if (sk && sk.level === 'soft' && !(ctx && ctx.approveSoftSelfKill)) {
+      return {
+        output: null,
+        error: '已拒绝：' + sk.why + '。这个执行入口（子智能体/试跑）没有人工审批界面，不能执行可能结束 KHarness 的命令；'
+          + '要清进程请用精确的 PID 或明确的进程名，并在主会话里执行（那里会弹审批让你确认）。',
+        denied: true,
+      };
+    }
+    if (sk && sk.level === 'hard') {
+      return {
+        output: null,
+        error: '已拒绝：' + sk.why + '。KHarness 正在为当前对话服务，杀掉它会让你和用户同时失去这个会话。\n'
+          + '要重启服务请让用户自己操作；要清理别的进程请用精确的 PID / 进程名（不要指向 KHarness 或 node/electron）。',
+        denied: true,
+      };
+    }
+  }
   // 只读模式：禁止一切修改/执行类工具，仅允许查看（read/list/grep/glob/web_fetch/load_skill 与只读扩展工具）
   // 内置浏览器同理：开页面/读结构算查看，点击/输入/按键算改动（可能提交表单），只读模式下拦掉
   const MUTATE_TOOLS = new Set(['run_command', 'run_background', 'write_file', 'edit_file', 'delete_file', 'delete_dir', 'create_dir', 'rename_file',
@@ -2862,6 +3072,10 @@ async function execTool(rawName, args, cwd, holder = { child: null }, projectRoo
     if (pol.mcp && !pol.readOnly) {
       return { error: `只读模式已开启：MCP 工具 ${name} 未声明 readOnlyHint，无法确认它只做查看，已拒绝执行。请让用户关闭只读模式，或到设置页把它加入白名单。` };
     }
+  }
+  if (FILE_TARGET_TOOLS.has(name) && [args?.path, args?.new_path].some(paste.isReference)) {
+    if (name !== 'read_file') return { error: '临时文档只允许 read_file。' };
+    return pasteDocs.read(args.path, chatId, args.offset, args.limit);
   }
   // 远程会话：命令与文件类工具改走 SSH/SFTP 执行层（utils/remoteexec.js），
   // 路径边界、审批、只读门这些前置判断都已经在上面跑过了，两边规则一致。
@@ -2887,13 +3101,20 @@ async function execTool(rawName, args, cwd, holder = { child: null }, projectRoo
     // 开关型扩展工具（外部 API 接口 + 后台任务/记忆/ask_user）：未启用时明确告知模型，避免它反复尝试
     if (toolgate.isGateTool(name)) return await toolgate.run(name, args, Object.assign({ chatId, cwd }, ctx));
     switch (name) {
+      case 'scheduled_task': {
+        const action = String(args?.action || '').toLowerCase();
+        if (readonlyMode && ['create', 'update', 'delete'].includes(action)) {
+          return { error: '只读模式已开启：当前不能新建、修改或删除定时任务。' };
+        }
+        return scheduledStore.execTool(args, { chatId });
+      }
       case 'run_command': {
         // 单次超时（设置项 cmd_timeout_seconds，0=不限）；到点杀进程树并回喂部分输出。
         // 用户也可点操作条上的「超时」按钮提前触发同一逻辑（holder.manualTimeout），会话不中断。
         return await runShellCommand(String(args.command || ''), cwd, holder, getCmdTimeoutMs());
       }
       case 'view_image': {
-        const p = path.resolve(cwd, String(args.path || ''));
+        const p = resolveInCwd(cwd, args.path || '');
         if (!/\.(png|jpe?g|webp|gif|bmp)$/i.test(p)) {
           return { error: `view_image 只吃图片文件（png/jpg/jpeg/webp/gif/bmp），你要看的是 ${path.basename(p)}。文本请用 read_file。` };
         }
@@ -2907,7 +3128,7 @@ async function execTool(rawName, args, cwd, holder = { child: null }, projectRoo
         return { output: `已把图片 ${p}（${Math.round(st.size / 1024)}KB）的画面交给你看`, path: p, image_file: p, image_trusted: true };
       }
       case 'read_file': {
-        const p = path.resolve(cwd, String(args.path || ''));
+        const p = resolveInCwd(cwd, args.path || '');
         const d = decodeTextSmart(await fsp.readFile(p));
         if (!d) return { output: '(空文件)' };
         /* 行号分页（第一百一十七轮）。
@@ -2931,7 +3152,7 @@ async function execTool(rawName, args, cwd, holder = { child: null }, projectRoo
         return { output: w.text, path: p };
       }
       case 'write_file': {
-        const p = path.resolve(cwd, String(args.path || ''));
+        const p = resolveInCwd(cwd, args.path || '');
         const content = String(args.content ?? '');
         let prev = null;
         try { prev = decodeTextSmart(await fsp.readFile(p)); } catch (e) {/* 不存在=新建 */}
@@ -2946,7 +3167,7 @@ async function execTool(rawName, args, cwd, holder = { child: null }, projectRoo
         };
       }
       case 'edit_file': {
-        const p = path.resolve(cwd, String(args.path || ''));
+        const p = resolveInCwd(cwd, args.path || '');
         const oldText = String(args.old_text ?? '');
         const newText = String(args.new_text ?? '');
         if (!oldText) return { error: 'edit_file:old_text 不能为空', path: p };
@@ -2982,7 +3203,7 @@ async function execTool(rawName, args, cwd, holder = { child: null }, projectRoo
         };
       }
       case 'delete_file': {
-        const p = path.resolve(cwd, String(args.path || ''));
+        const p = resolveInCwd(cwd, args.path || '');
         const snap = await snapshotOf(p);
         if (!snap.existed) return { error: `delete_file:目标文件不存在:${p}`, path: p };
         if (snap.isDir) return { error: `delete_file:目标是目录(${p})，本工具只删除文件`, path: p };
@@ -2999,7 +3220,7 @@ async function execTool(rawName, args, cwd, holder = { child: null }, projectRoo
         return { output: `已删除 ${p}（${how}）`, path: p, undo_id: opId, deleted: true };
       }
       case 'delete_dir': {
-        const p = path.resolve(cwd, String(args.path || ''));
+        const p = resolveInCwd(cwd, args.path || '');
         let st = null;
         try { st = await fsp.stat(p); } catch (e) { return { error: `delete_dir:目录不存在:${p}`, path: p }; }
         if (!st.isDirectory()) return { error: `delete_dir:目标不是目录:${p}（删除单个文件请用 delete_file）`, path: p };
@@ -3020,22 +3241,22 @@ async function execTool(rawName, args, cwd, holder = { child: null }, projectRoo
         return { output: `已删除目录 ${p}（${how}）`, path: p, undo_id: opId, deleted: true };
       }
       case 'create_dir': {
-        const p = path.resolve(cwd, String(args.path || ''));
+        const p = resolveInCwd(cwd, args.path || '');
         if (fs.existsSync(p)) return { error: `create_dir:目录已存在:${p}`, path: p };
         const opId = recordUndo(p, { type: 'dir', buf: null, existed: false }, chatId, `创建目录 ${path.basename(p)}`);
         fs.mkdirSync(p, { recursive: true });
         return { output: `已创建目录 ${p}`, path: p, undo_id: opId };
       }
       case 'rename_file': {
-        const p = path.resolve(cwd, String(args.path || ''));
-        const np = path.resolve(cwd, String(args.new_path || args.to || ''));
+        const p = resolveInCwd(cwd, args.path || '');
+        const np = resolveInCwd(cwd, args.new_path || args.to || '');
         if (!fs.existsSync(p)) return { error: `rename_file:原文件不存在:${p}`, path: p };
         const opId = recordUndo(np, { type: 'rename', buf: null, existed: true, oldPath: p }, chatId, `重命名 ${path.basename(p)}`);
         fs.renameSync(p, np);
         return { output: `已重命名 ${p} → ${np}`, path: np, new_file: false, undo_id: opId };
       }
       case 'list_dir': {
-        const p = path.resolve(cwd, String(args.path || '.'));
+        const p = resolveInCwd(cwd, args.path || '.');
         const list = await fsp.readdir(p, { withFileTypes: true });
         // 自己的数据不列出来：让模型连「这里有主库/截图」都不知道，才会去用正路（memory_* / 重新截图）
         const out = list
@@ -3044,7 +3265,7 @@ async function execTool(rawName, args, cwd, holder = { child: null }, projectRoo
         return { output: out || '(空目录)' };
       }
       case 'grep': {
-        const base = path.resolve(cwd, String(args.path || '.'));
+        const base = resolveInCwd(cwd, args.path || '.');
         const st = await fsp.stat(base).catch(() => null);
         if (!st || !st.isDirectory()) return { error: `grep:目录不存在:${base}`, path: base };
         let rx;
@@ -3081,7 +3302,7 @@ async function execTool(rawName, args, cwd, holder = { child: null }, projectRoo
         return { output: (lines.join('\n') || '(无匹配)') + (truncated ? `\n…（命中已达 ${MAX_HITS} 行上限被截断，请缩小 path 范围或加 include 过滤）` : '') };
       }
       case 'glob': {
-        const base = path.resolve(cwd, String(args.path || '.'));
+        const base = resolveInCwd(cwd, args.path || '.');
         const st = await fsp.stat(base).catch(() => null);
         if (!st || !st.isDirectory()) return { error: `glob:目录不存在:${base}`, path: base };
         const pat = String(args.pattern || '').trim();
@@ -3174,7 +3395,41 @@ async function execTool(rawName, args, cwd, holder = { child: null }, projectRoo
         if (!skill) {
           return { error: `技能不存在：${wanted}。可用技能：${listSkills().map(s => s.name).join(', ') || '(无)'}` };
         }
-        return { output: `【技能：${skill.name}】\n${skill.body}`.substring(0, 8000) };
+        /* 主流技能是「目录 + SKILL.md + references/*.md」：正文里大量细节被拆到 references 下，
+         * 按 SKILL.md 的指引按需读。所以这里支持 file 参数直接在技能目录内取文件 ——
+         * 让模型去 read_file 绝对路径会撞工作目录越界审批（外部技能在 ~/.agents 下），
+         * 一次「带路径的读」比一次审批体验好得多。 */
+        const rel = String(args.file || '').trim();
+        if (rel) {
+          if (!skill.dir) return { error: '此技能没有附带资源。' };
+          try {
+            const text = readSkillResource(skill.dir, rel, target => privatepaths.guardPrivatePath(target, { chatId }));
+            return { output: `【技能：${skill.name} · ${rel}】\n${text}`.substring(0, 60000) };
+          } catch (e) {
+            return { error: e.code ? '无法读取指定资源：' + e.code : e.message };
+          }
+        }
+        // 目录形态：把「还有哪些文件可按需取」告诉模型，否则它拿到正文也不知道 references 存在
+        let extra = '';
+        if (skill.dir) {
+          const files = [];
+          const walk = (d, prefix) => {
+            try {
+              for (const it of fs.readdirSync(d, { withFileTypes: true })) {
+                if (it.name === 'SKILL.md') continue;
+                const relPath = prefix ? `${prefix}/${it.name}` : it.name;
+                if (it.isDirectory()) walk(path.join(d, it.name), relPath);
+                else files.push(relPath);
+                if (files.length >= 40) return;
+              }
+            } catch (e) { /* 读不了的子目录跳过 */ }
+          };
+          walk(skill.dir, '');
+          if (files.length) {
+            extra = `\n\n【本技能还附带以下文件，需要细节时用 load_skill(name="${skill.name}", file="<路径>") 取】\n${files.join('\n')}`;
+          }
+        }
+        return { output: `【技能：${skill.name}】\n${skill.body}${extra}`.substring(0, 20000) };
       }
       default:
         return { error: `未知工具：${name}` };
@@ -3185,6 +3440,13 @@ async function execTool(rawName, args, cwd, holder = { child: null }, projectRoo
 }
 
 // agent 系统提示词：cwd / 平台与 Shell / AGENTS.md 长期记忆 / 技能惰性加载 / Plan 模式协议
+/**
+ * 技能正文注入上限（@技能 与 /skills-load 两条路共用）。
+ * 以前写死 8000 字符：remotion 那种长技能（路由表 + 21 条规则）会被截在半路上，
+ * 模型只读到半张表，剩下的子技能就永远找不到。与 load_skill 的 20000 对齐。
+ */
+const SKILL_INJECT_MAX = 20000;
+
 function agentSystemPrompt(cwd, opts = {}) {
   const { projectRoot, planMode, agentsFiles, readonlyMode, loadedSkills, onceSkills, remote } = opts;
   const cmdTimeoutSec = Math.round(getCmdTimeoutMs() / 1000);
@@ -3215,10 +3477,21 @@ function agentSystemPrompt(cwd, opts = {}) {
     '- 遇到「必须由用户拍板、选错方向代价大」的分叉时用 ask_user（会弹选项让用户点选或自己输入）；一般性偏好请自己合理决定并在回复里说明假设，不要动不动就问',
     '- 值得跨会话记住的用户偏好/环境事实/踩坑原因用 memory_write 沉淀下来；动手前若不确定既往约定，先 memory_list 再 memory_read（不要凭印象猜名字）',
     '- 工具调用参数必须严格按 schema 命名（例如路径参数是 path，不是 folder/dir/filepath）',
-    '- 用户消息里形如 @path/to/file 的记号是他用输入框点出来的文件：那是相对当前工作目录的路径（也可能是绝对路径），代表他要你看的文件。动手前先用 read_file / list_dir 读取确认内容，禁止只凭文件名猜。',
+    '- @path/to/file 或 @"path with spaces/file" 是用户引用的文件或目录，可为相对路径或绝对路径。读取时使用完整路径，不要截断空格和标点。@tool:工具名 引用的是工具，不是文件；仍遵循本轮工具清单和权限规则。',
     '- 需要执行命令、读写文件、列出目录等实际操作时，必须调用对应的工具函数完成，禁止只用文字描述操作过程或假装已执行',
     '- 用户消息里以 [工具结果回喂时插入提示词_用户输入] 开头的段落，是主人在工具返回结果后临时补充的指示，优先级高于你此前的计划，必须据此调整后续动作'
   ];
+  // 输出纪律（2026-12-01）：思考/正文碎片化复读与 sleep 硬等，都是实测踩到的循环形态。
+  // 写成明确的「禁止清单」而不是泛泛的「保持专注」—— 模型对具体反例的服从率明显更高。
+  lines.push('', [
+    '输出纪律（违反即被视为空转，系统会自动打断）：',
+    '- 思考与回复中**禁止出现由一两个字组成的独立碎行**（如「做。」「号。」单独成行），',
+    '  也禁止把一句话拆成多个重复短句刷屏；发现自己输出这种碎片，立即停止并直接给出结论或发起工具调用。',
+    '- 不要用碎片化的「执行日志体」来表现推进感：每一步用完整句子写清「做什么、为什么、预期结果」。',
+    '- 等待长任务（编译/安装/训练）**禁止用 sleep / Start-Sleep 轮询硬等**：用 run_background 启动，',
+    '  之后用 background_status 查进度；同一回合内同一等待命令最多出现 2 次，超过会被系统打断。',
+    '- 同一工具调用（同名同参数）不要原样重复发起；结果没变化就换方法或向用户汇报。',
+  ].join('\n'));
   // 工具能力地图：随本轮开关状态现算，压成按分组的紧凑一览（关掉走 settings.tool_capability_map=0）
   if (capabilityMapOn()) {
     const capMap = buildCapabilityMap(planMode);
@@ -3230,15 +3503,23 @@ function agentSystemPrompt(cwd, opts = {}) {
   if (readonlyMode) {
     lines.push('- 【只读模式已开启】用户禁止任何修改操作：write_file / edit_file / run_command / run_background 均不可用，调用会被直接拒绝。请仅使用 read_file / list_dir / grep / glob / web_fetch 等查看类工具；需要修改时，先向用户说明并获得许可。');
   }
-  // 技能惰性加载：system prompt 只给名字清单，详情由 load_skill 按需取回，避免撑爆上下文
-  lines.push(skills.length
-    ? `- 可用技能（${skills.length} 个）：${skills.map(s => s.name).join('、')}。技能详情不在此展开；执行对应专项任务（部署/重启/git/数据库等）前，先调用 load_skill(name) 获取完整说明再行动。用户消息中的 @技能名 表示用户要求你加载该技能。`
-    : '- 当前无可用技能');
+  // 技能惰性加载：system prompt 只给名字清单，详情由 load_skill 按需取回，避免撑爆上下文。
+  // 「包 + 子技能」结构（remotion 那套）只列入口，子技能折进括号里 —— 15 个名字平铺会让模型
+  // 随手挑一个名字最像的然后反复试错，而它真正该做的是先读入口技能里的路由表。
+  {
+    const tops = skills.filter((s) => !s.parent);
+    const parts = tops.map((s) => (Array.isArray(s.children) && s.children.length
+      ? `${s.name}（入口，含 ${s.children.length} 个子技能：${s.children.join('、')}；先 load 它，再按它里面的指引取子技能）`
+      : s.name));
+    lines.push(skills.length
+      ? `- 可用技能（${tops.length} 个入口 / 共 ${skills.length} 个）：${parts.join('；')}。技能详情不在此展开；执行对应专项任务（部署/重启/git/数据库等）前，先调用 load_skill(name) 获取完整说明再行动。用户消息中的 @技能名 表示用户要求你加载该技能。`
+      : '- 当前无可用技能');
+  }
   // /skills-load：用户在界面上为本会话勾选的技能，正文直接注入（无需模型再调 load_skill）
   if (Array.isArray(loadedSkills) && loadedSkills.length) {
     for (const s of loadedSkills.slice(0, 12)) {
       if (!s || !s.body) continue;
-      lines.push(`\n<<用户为本次会话加载的技能：${s.name}（必须遵循）>>\n${String(s.body).substring(0, 8000)}`);
+      lines.push(`\n<<用户为本次会话加载的技能：${s.name}（必须遵循）>>\n${String(s.body).substring(0, SKILL_INJECT_MAX)}`);
     }
     lines.push(`（以上 ${Math.min(loadedSkills.length, 12)} 个技能由主人通过 /skills-load 常驻本会话，不需要再调用 load_skill 重复获取）`);
   }
@@ -3247,7 +3528,7 @@ function agentSystemPrompt(cwd, opts = {}) {
   if (Array.isArray(onceSkills) && onceSkills.length) {
     for (const s of onceSkills.slice(0, 6)) {
       if (!s || !s.body) continue;
-      lines.push(`\n<<本轮由主人 @${s.name} 临时加载的技能（只在这一轮生效，必须遵循）>>\n${String(s.body).substring(0, 8000)}`);
+      lines.push(`\n<<本轮由主人 @${s.name} 临时加载的技能（只在这一轮生效，必须遵循）>>\n${String(s.body).substring(0, SKILL_INJECT_MAX)}`);
     }
   }
   // AGENTS.md 长期记忆（哈希校验热加载；全局兜底 + 项目/目录覆盖叠加）
@@ -3262,8 +3543,9 @@ function agentSystemPrompt(cwd, opts = {}) {
       '2. 每开始一项就 plan_update(seq, "doing")，做完置 "done"，做不下去置 "failed" 并在 error 里写清卡在哪（用户不看日志也能懂进度）。每完成一项同步一次，不要等全部结束才汇报。',
       '3. seq 取工具返回文本行首的编号，不要凭记忆猜；不确定就 plan_list 看一眼当前列表。',
       '4. plan_write 是整表重建：再调一次会把已有进度清回未开始。只有计划内容真的变了才重发，逐项推进用 plan_update。',
-      '5. 某步骤失败且无法自行修复（权限/资源不存在等）时，把该项标 failed 并继续其余任务，最后向用户总结。',
-      '6. 简单问答（无需多步执行）不必建计划，直接回答。'
+      '5. 计划里某条不再需要（用户改需求、或已并入别的条目）用 plan_delete(seq) 删掉；整份计划作废才用 plan_delete(all=true) 清空。删完编号会重排成 1..n，以返回里的为准。',
+      '6. 某步骤失败且无法自行修复（权限/资源不存在等）时，把该项标 failed 并继续其余任务，最后向用户总结。',
+      '7. 简单问答（无需多步执行）不必建计划，直接回答。'
     ].join('\n'));
   }
   // 外部 API 工具：仅在设置里启用后才告知模型（未启用的不要提，免得它凭空调用）
@@ -3446,8 +3728,27 @@ async function compressChat(chatId, modelRow, dispatcher, signal, send = null) {
   // 摘要请求：一次不够再来一次（opencode 的 nudge）。模型偶尔会无视模板、回一段散文，
   // 这时追加一句提醒重发；两次都不成也只接受内容（格式不完美不该让整轮对话压不了）。
   const summaryFilled = (t) => SUMMARY_HEADINGS.filter((h) => String(t || '').includes(h)).length >= 2;
-  const callSummary = async (messages) => {
-    const req = protocols.buildChatRequest(modelRow, { model: modelRow.model_id, messages, stream: false });
+  /* 摘要现在是**流式**的，理由不是为了快，是为了「看得见」：
+   * 长上下文的一次摘要可能跑好几分钟，以前界面上只有一张写着「正在压缩…」的静态卡，
+   * 用户分不清它是在慢慢生成、还是卡死了（他这轮的原话：「压缩过程的内容也向用户展示，
+   * 可以点击展开查看压缩输出，方便用户判断是卡死还是超时」）。
+   * 现在每来一段增量就往前端推一帧 t:'compress' + out（增量）+ chars（累计字数），
+   * 前端那张卡展开就是实时的摘要正文。
+   * 节流 300ms：一帧一条 SSE，逐字推会把流刷爆；首帧不节流，点了就能看到有东西在动。 */
+  let lastPush = 0;
+  let pendingOut = '';   // 节流期间攒下的增量：必须攒起来一起发，只发「当前这一小段」会让正文中间缺字
+  const flushOut = (full, force) => {
+    if (!send || !pendingOut) return;
+    const nowMs = Date.now();
+    if (!force && nowMs - lastPush < 300) return;
+    lastPush = nowMs;
+    const payload = pendingOut;
+    pendingOut = '';
+    try { send({ t: 'compress', phase: 'running', out: payload, chars: full.length, streaming: true }); } catch (e) { /* 客户端断了就算了 */ }
+  };
+  const pushOut = (piece, full) => { pendingOut += piece; flushOut(full, false); };
+  const callSummary = async (messages, attempt) => {
+    const req = protocols.buildChatRequest(modelRow, { model: modelRow.model_id, messages, stream: true }, { sessionId: opencodeSessionFor(chatId) });
     const resp = await fetch(req.url, {
       method: req.method,
       headers: req.headers,
@@ -3459,25 +3760,81 @@ async function compressChat(chatId, modelRow, dispatcher, signal, send = null) {
       const detail = (await resp.text().catch(() => '')).substring(0, 200);
       throw new Error(`压缩请求失败 HTTP ${resp.status}: ${detail}`);
     }
-    const data = await resp.json();
-    return stripThinking(protocols.normalizeReply(modelRow, data).choices?.[0]?.message?.content || '');
+    // 有的上游无视 stream 参数、直接回一整个 JSON：那条路照旧整体解析，别在这儿硬啃 SSE
+    const ctype = String(resp.headers.get('content-type') || '');
+    if (!resp.body || !ctype.includes('event-stream')) {
+      const data = await resp.json();
+      const text = stripThinking(protocols.normalizeReply(modelRow, data).choices?.[0]?.message?.content || '');
+      if (text) { pushOut(text, text); flushOut(text, true); }
+      return text;
+    }
+    const normalize = protocols.createChunkNormalizer(modelRow);
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let acc = '';
+    for (;;) {
+      let done, value;
+      try {
+        ({ done, value } = await reader.read());
+      } catch (e) {
+        /* 取消 / 停止：**必须抛出去**，不能把半截摘要当结果返回。
+         * 这里踩过一次（2026-11-30 当天）：为了「取消时也留点东西」，曾经 `return stripThinking(acc)`，
+         * 结果上层看到的是「摘要非空、成功」，于是把**写了一半的摘要写进 ai_chats.summary 并把历史归档** ——
+         * 用户点了取消，历史却被一段断句的摘要顶掉了，下一轮模型拿着半句话接着编。
+         * 取消的语义只有一个：什么都没变。 */
+        throw e;
+      }
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        const payload = trimmed.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+        let json = null;
+        try { json = normalize(JSON.parse(payload), payload); } catch (e) { continue; }
+        if (!json) continue;
+        if (json.error) throw new Error(`上游错误：${json.error.message || JSON.stringify(json.error).substring(0, 200)}`);
+        const delta = json.choices?.[0]?.delta;
+        const piece = delta && typeof delta.content === 'string' ? delta.content : '';
+        if (!piece) continue;
+        acc += piece;
+        pushOut(piece, acc);
+      }
+    }
+    flushOut(acc, true);   // 收尾把最后攒着的那一截也发出去，别让卡片尾部缺一段
+    return stripThinking(acc);
   };
-  let summary = (await callSummary([{ role: 'user', content: prompt }])).substring(0, SUMMARY_MAX_CHARS);
+  // attempt 只是为了让卡片上说得出「这是第 2 次重写」，不影响逻辑
+  let summary = (await callSummary([{ role: 'user', content: prompt }], 1)).substring(0, SUMMARY_MAX_CHARS);
   if (!summaryFilled(summary)) {
+    pendingOut = '';   // 第一次那半截不能拼到第二次的输出里
+    if (send) { try { send({ t: 'compress', phase: 'running', retry: true, note: '上一次没按标题输出，正在重写' }); } catch (e) { /* 忽略 */ } }
     const nudged = await callSummary([
       { role: 'user', content: prompt },
       { role: 'assistant', content: summary || '（无输出）' },
       { role: 'user', content: '你上一次没有按要求的 Markdown 标题输出。不要调用工具，直接用上面列出的那些标题重写一份摘要。' },
-    ]);
+    ], 2);
     if (nudged.trim()) summary = nudged.substring(0, SUMMARY_MAX_CHARS);
   }
   if (!summary.trim()) throw new Error('压缩结果为空');
 
   // 压缩前先取一次用量对象，让「生成期那份旧估算」跟着退场（见 reanchorAfterCompress）。
   // 不再需要 fixedOverhead：用量按库算，压缩后库自己就小了，system/工具 schema 本来就不在库里。
-  db.prepare('UPDATE ai_chats SET summary = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(summary, chatId);
-  const archive = db.prepare('UPDATE ai_chat_messages SET archived = 1 WHERE id = ?');
-  db.transaction(ids => { for (const id of ids) archive.run(id); })(toCompress.map(r => r.id));
+  /* 摘要与归档必须**同一个事务**落库。
+   *
+   * 以前是两条独立语句：进程在两条之间被 kill（断电 / 强杀 / 崩溃）的话，库里就是
+   * 「摘要已写、消息没归档」—— 下一轮装配时，摘要描述的那段对话**又原样重放一遍**，
+   * 上下文里同一件事出现两次，模型接着复读（这正是「上下文污染」的一种来路）。
+   * SQLite 事务是原子的：要么都落，要么都不落，崩溃恢复后自动回滚到压缩前。 */
+  db.transaction(() => {
+    db.prepare('UPDATE ai_chats SET summary = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(summary, chatId);
+    const archive = db.prepare('UPDATE ai_chat_messages SET archived = 1 WHERE id = ?');
+    for (const id of toCompress.map(r => r.id)) archive.run(id);
+  })();
   // 库变了：用量本来就按库算，所以它自己就对了；这里只需让生成期那份旧估算退场、把高水位落到新值。
   reanchorAfterCompress(chatId);
   return { skipped: false, length: summary.length, summary, archived: toCompress.length };
@@ -3851,7 +4208,16 @@ function settleContextAfterShrink(chatId) {
 function settleContextAfterRetract(chatId, deleted) {
   if (!chatId) return null;
   clearLivePackage(chatId);
-  clearContextAnchor(chatId);
+  /* 锚点**不清**。
+   *
+   * used = 锚点真实值 + (现在整包 − 记锚点那一刻的整包)，撤回只是让「现在整包」变小，
+   * 差值天然就是删掉那一段的量 —— 这正是用户要看到的「减少幅度」。
+   * 以前这里连锚点一起清（clearContextAnchor），撤回后 used 退回**纯本地估算**
+   * （本机尺子比真实高约 20%），屏幕上就出现「撤了一条 1k tok 的消息，百分比反而涨了」。
+   *
+   * 唯一需要清锚点的时机是压缩之后（reanchorAfterCompress）：那时候上游看到的包
+   * 已经不是原样重放了，锚点对应的整包真的不存在了。撤回不改变这一点。
+   */
   return chatContextUsage(chatId);
 }
 
@@ -4170,12 +4536,16 @@ function replayTurnParts(parts, push) {
   let text = '';
   let reasoning = '';
   let calls = [];
+  // 记最近推出去的那条：判断「这条工具结果是不是要给带 tool_calls 的 assistant 配对」
+  let last = null;
+  // origin 只给「用量分项统计」用：assistant 正文 / tool 往返 / subagent 返回
+  const out = (m, origin) => { push(m, origin); last = m; };
   const flush = () => {
     if (!text && !calls.length) return;
     if (calls.length) {
-      push(protocols.assistantToolCallMessage(text, calls, reasoning));
+      out(protocols.assistantToolCallMessage(text, calls, reasoning), 'tool');
     } else {
-      push({ role: 'assistant', content: text });
+      out({ role: 'assistant', content: text }, 'assistant');
     }
     text = '';
     reasoning = '';
@@ -4190,11 +4560,18 @@ function replayTurnParts(parts, push) {
       if (p.meta && p.meta.reasoning) reasoning = p.meta.reasoning;
     } else if (p.kind === 'tool_result') {
       flush();
-      if (p.meta && p.meta.text) {
+      /* 这条结果原本是按**文本协议**存下的（meta.text），但紧邻的上一条是带 tool_calls 的
+       * assistant —— 说明这一轮中途从 native 切到了 text（上游 400 后自动降级）或反过来。
+       * 这时还按「用户消息壳」推，就会留下 assistant(tool_calls) 后面没有 tool 消息的历史，
+       * 上游从下一轮起每发必 400（insufficient tool messages following tool_calls message）。
+       * 有配对需求时优先保证配对：推标准的 tool 消息，内容仍用原来的 payload，一个字不丢。 */
+      const needsPair = last && last.role === 'assistant' && Array.isArray(last.tool_calls)
+        && last.tool_calls.some((c) => c && c.id === p.call_id);
+      if (p.meta && p.meta.text && !needsPair) {
         // 文本协议：没有 tool 通道，结果是用户消息形态的壳
-        push({ role: 'user', content: buildUpstreamContent('user', texttool.textToolResultMessage(p.name, { output: p.payload })).content });
+        out({ role: 'user', content: buildUpstreamContent('user', texttool.textToolResultMessage(p.name, { output: p.payload })).content }, /^agent_/i.test(String(p.name || '')) ? 'subagent' : 'tool');
       } else {
-        push({ role: 'tool', tool_call_id: p.call_id, content: buildUpstreamContent('tool', p.payload).content });
+        out({ role: 'tool', tool_call_id: p.call_id, content: buildUpstreamContent('tool', p.payload).content }, /^agent_/i.test(String(p.name || '')) ? 'subagent' : 'tool');
       }
     }
   }
@@ -4213,6 +4590,12 @@ function replayTurnParts(parts, push) {
  *   tok 与 packageTokens 同口径，供用量显示直接读。
  *   prunedParts 恒为 0（118 轮起装配不再做任何清理，字段留着是为了不改调用方与旧日志的形状）。
  */
+/* opts.skipPartsTurnId：装配时**跳过这一回合的部件重放**（用户消息照常进）。
+ *
+ * 给「回合中途重建基底」用的：本轮的工具往返已经以 live 形式追加在 upstreamMsgs 尾部
+ * （feedResult 边跑边 push），同时它们也已入库（appendToolResultPart 立即写库）。
+ * 重建基底如果照常重放部件，同一批工具往返就会出现两份 —— 这正是「上下文污染」。
+ * 重建时传 userMsgId，库里那份跳过，尾部这份保留，两边互补不重不漏。 */
 function assembleHistoryBase(chatId, opts = {}) {
   const meta = db.prepare('SELECT summary FROM ai_chats WHERE id = ?').get(chatId) || {};
   let rows = [];
@@ -4241,25 +4624,33 @@ function assembleHistoryBase(chatId, opts = {}) {
   const msgs = [];
   let tok = 0;
   const img = { n: 0 };
+  // 分项统计（「上下文用量」弹窗用）：与总量同一把尺、同一次装配，
+  // 所以各项加起来只会等于 or 小于总量 —— 不会再出现「单项 506%」那种账。
+  // 必须定义在摘要之前：摘要那两条也要走 pushMsg 才会计进 by。
+  const by = { user: 0, assistant: 0, tool: 0, subagent: 0, summary: 0 };
+  const pushMsg = (m, cacheId, origin) => {
+    msgs.push(m);
+    const t = assembledMsgTokens(m, cacheId, img);
+    tok += t;
+    if (origin && Object.prototype.hasOwnProperty.call(by, origin)) by[origin] += t;
+  };
   if (meta.summary) {
     // 摘要按「一对消息」的形状发出去：只发一段 user 会让模型以为用户亲口说了那段话
     const head = { role: 'user', content: '[此前对话的摘要，供你参考]\n' + meta.summary };
     const ack = { role: 'assistant', content: '明白，我已了解之前的对话内容，请继续。' };
-    msgs.push(head, ack);
-    tok += assembledMsgTokens(head, 0) + assembledMsgTokens(ack, 0);
+    pushMsg(head, 0, 'summary');
+    pushMsg(ack, 0, 'summary');
   }
   let activeTurn = 0;
-  const pushMsg = (m, cacheId) => {
-    msgs.push(m);
-    tok += assembledMsgTokens(m, cacheId, img);
-  };
   for (const r of rows) {
     if (r.role === 'user') {
       activeTurn = r.id;
-      pushMsg(buildUpstreamContent(r.role, stripLegacyToolLog(r.content)), r.id);
+      pushMsg(buildUpstreamContent(r.role, stripLegacyToolLog(r.content)), r.id, 'user');
       const parts = partsByTurn.get(r.id);
-      if (parts && parts.length) {
-        replayTurnParts(parts, (m) => pushMsg(m, 0));
+      // 回合中途重建基底时（opts.skipPartsTurnId = 本轮 user 消息 id），这一轮的工具往返
+      // **不在这里重放** —— 它们已经以 live 形式追加在 upstreamMsgs 尾部，两边互补不重复。
+      if (parts && parts.length && r.id !== opts.skipPartsTurnId) {
+        replayTurnParts(parts, (m, origin) => pushMsg(m, 0, origin));
       }
       continue;
     }
@@ -4267,24 +4658,37 @@ function assembleHistoryBase(chatId, opts = {}) {
     // 这里只需补上**最终回复**。最终回复的正文存在消息行里（界面要显示完整气泡），
     // 而它 = 各中间轮正文 + 最后一轮正文的累加；中间那些已经从部件发过一次，
     // 所以先把前缀剥掉再去重，避免同一句话在上下文里出现两遍。
-    if (partsByTurn.has(activeTurn) && partsByTurn.get(activeTurn).length) {
+    if (activeTurn !== opts.skipPartsTurnId && partsByTurn.has(activeTurn) && partsByTurn.get(activeTurn).length) {
+      /* 去重要**逐段扣除**，不能只剥前缀（2026-12-01 实测到的污染）。
+       *
+       * 原来是一句一句 startsWith 往下剥，一旦第一段对不上就 break，然后把整段 content 又发一遍 ——
+       * 部件里已经发过的中间正文于是出现第二次。实测造的两条回合：
+       *   · content = 中间正文 + 最终正文        → 前缀能剥，正常；
+       *   · content = "[本轮被手动停止] " + …    → 前缀对不上，整段重复（模型看到自己说过两遍）。
+       * 回合被中断（rescued 拼了 [思考过程…]/[本轮被手动停止]）、或正文被 trim 过，都会走到后者。
+       *
+       * 现在的规则：把每个 text 部件的 payload 从 content 里**按第一次出现的位置**扣掉，
+       * 剩下的就是还没进过上下文的净增量；扣完为空就不推，别让同一句话在上下文里躺着两份。
+       */
       let rest = stripLegacyToolLog(r.content);
       for (const p of partsByTurn.get(activeTurn)) {
         if (p.kind !== 'text') continue;
         if (!p.payload) continue;
-        if (rest.startsWith(p.payload)) rest = rest.slice(p.payload.length).replace(/^\s+/, '');
-        else break;
+        const at = rest.indexOf(p.payload);
+        if (at < 0) continue;                          // 这段没出现在正文里（可能被裁剪），跳过
+        rest = rest.slice(0, at) + rest.slice(at + p.payload.length);
       }
-      if (rest.trim()) pushMsg(buildUpstreamContent('assistant', rest), r.id);
+      rest = rest.replace(/[ \t]+\n/g, '\n').trim();
+      if (rest) pushMsg(buildUpstreamContent('assistant', rest), r.id, 'assistant');
       continue;
     }
-    pushMsg(buildUpstreamContent(r.role, stripLegacyToolLog(r.content)), r.id);
+    pushMsg(buildUpstreamContent(r.role, stripLegacyToolLog(r.content)), r.id, r.role === 'user' ? 'user' : 'assistant');
   }
   // 图片只算「真会发出去的那几张」：buildChatRequest 只保留最近 MAX_IMAGES_PER_REQUEST 张，
   // 更早的不会出现在这一发里。每张权重相同，所以把超出预算的那几张一次性减掉即可。
   const maxImg = protocols.MAX_IMAGES_PER_REQUEST || 1;
   if (img.n > maxImg) tok -= (img.n - maxImg) * IMAGE_TOKEN_ESTIMATE;
-  return { msgs, tok, count: rows.length, images: img.n, parts: partsByTurn.size, prunedParts: 0 };
+  return { msgs, tok, count: rows.length, images: img.n, parts: partsByTurn.size, prunedParts: 0, by };
 }
 
 /**
@@ -4351,11 +4755,40 @@ function measureHistory(chatId) {
  * 锚点记录与显示必须用同一个函数：以前锚点那边自己拼了一遍（漏了 globalOverhead 兜底），
  * 算出来的 aLocal 比 local 少一截，于是「增量」每发都凭空多出那次开销。
  */
+/**
+ * 本轮已注入、但**只活在内存 upstreamMsgs 里**的 /insert 内容（`takeInsertBuffer` 取出即清库）。
+ *
+ * 不记这一笔，用量面板就会漏算：发出去的包里有这段提示词、库里查不到，
+ * 于是「插了 2000 字进去，百分比一点没动」。它跟着这一轮走 —— 轮结束就清掉，
+ * 因为下一轮重建 base 时这段已经不存在了（注入本来就是一次性的）。
+ */
+const insertedTokByChat = new Map(); // chatId -> { tokens, at }
+
+function noteInsertedTokens(chatId, text) {
+  const t = estimateTokens(String(text || ''));
+  if (!chatId || t <= 0) return;
+  const prev = insertedTokByChat.get(Number(chatId));
+  // 同一轮里可能注入多次（多个安全边界），累加而不是覆盖
+  const sum = (prev && Date.now() - prev.at < 30 * 60 * 1000 ? prev.tokens : 0) + t;
+  insertedTokByChat.set(Number(chatId), { tokens: sum, at: Date.now() });
+}
+
+function clearInsertedTokens(chatId) { insertedTokByChat.delete(Number(chatId)); }
+
+function insertedTokens(chatId) {
+  const rec = insertedTokByChat.get(Number(chatId));
+  if (!rec) return 0;
+  if (Date.now() - rec.at > 30 * 60 * 1000) { insertedTokByChat.delete(Number(chatId)); return 0; }
+  return rec.tokens;
+}
+
 function localPackageEstimate(chatId, opts = {}) {
   const hist = opts.history || measureHistory(chatId);
   const oh = Math.max(0, Number(opts.overhead) || 0) || overheadEstTokens(chatId) || globalOverhead() || 0;
   const outTok = opts.noLive ? 0 : liveOutTokens(chatId);
-  return { hist, body: hist.tok, oh, outTok, total: oh + hist.tok + outTok };
+  // /insert 注入的那段不在库里（取出即清空），但它确实在发出去的包里 —— 单独加回来
+  const injected = opts.noLive ? 0 : insertedTokens(chatId);
+  return { hist, body: hist.tok, oh, outTok, injected, total: oh + hist.tok + outTok + injected };
 }
 
 function chatContextUsage(chatId, opts = {}) {
@@ -4508,11 +4941,16 @@ router.post('/chat/press', wrap(async (req, res) => {
   if (liveTurnChats.has(chatId)) return fail(res, 409, '这条会话还在生成，先停止或等这一轮跑完再压缩');
   if (pressingChats.has(chatId)) return fail(res, 409, '这条会话已经有一次压缩在跑了');
   pressingChats.add(chatId);
+  // 这一轮的编号：广播帧带上它，发起方据此把「自己这轮的回声」丢掉。
+  // 只靠 x-kh-client 头不够 —— 经过任何一层会吞自定义头的代理，发起方就会把自己的轮次
+  // 再渲染一遍（界面里叠出好几份相同回复就是这么来的）。
+  const runId = require('crypto').randomUUID();
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache',
     Connection: 'keep-alive',
-    'X-Accel-Buffering': 'no'
+    'X-Accel-Buffering': 'no',
+    'X-KH-Run-Id': runId
   });
   const send = (obj) => {
     try {
@@ -4539,7 +4977,7 @@ router.post('/chat/press', wrap(async (req, res) => {
     beat = setInterval(() => send({ t: 'compress', phase: 'running', elapsed_ms: sig.elapsed(), manual: true }), 2000);
     if (beat.unref) beat.unref();
     try {
-      const r = await compressChat(chatId, { ...modelRow, base_url: modelRow.base_url }, dispatcher, sig.signal);
+      const r = await compressChat(chatId, { ...modelRow, base_url: modelRow.base_url }, dispatcher, sig.signal, send);
       if (r.skipped) {
         send({ t: 'compress', phase: 'skipped', used: usage.used, limit, percent: pct, message: r.message || '最近交互保留中，没有可压缩的内容' });
       } else {
@@ -4614,30 +5052,123 @@ router.post('/chat/context', wrap(async (req, res) => {
   }
 
   const modelRow = modelRowForCompress(chatId, req.body?.model_row_id);
-  let compressed = null;
-  if (modelRow) {
-    const dispatcher = proxylayer.proxyFor(modelRow);
-    pressingChats.add(chatId);
-    const sig = openCompressSignal(chatId, null, false);
-    try {
-      compressed = await compressChat(chatId, modelRow, dispatcher, sig.signal);
-    } catch (e) {
-      const aborted = e && (e.name === 'AbortError' || e.code === 'ABORT_ERR' || /abort/i.test(String(e.message || '')));
-      compressed = { error: aborted ? '已取消压缩（历史保持原样，摘要未改写）' : e.message };
-    } finally {
-      sig.cleanup();
-      pressingChats.delete(chatId);
-    }
+  if (!modelRow) {
+    // 没模型 = 压根没压（不能报「历史已压缩」，那是假话）
+    return ok(res, { ...usageNow, compressed: { skipped: true, message: '本机没有可用模型，未压缩' } },
+      `上下文窗口已设为 ${limit} token（本机没有可用模型，未压缩；历史保持原样）`);
   }
-  const usage = chatContextUsage(chatId);
-  if (compressed && !compressed.error && !compressed.skipped) markBaseDirty(chatId);   // 同 /press：窗口改了、基底也得跟着换
-  const doneMsg = compressed && compressed.error
-    ? `窗口已设为 ${limit}，但压缩失败：${compressed.error}`
-    : (!compressed
-      // 没模型 = 压根没压（不能报「历史已压缩」，那是假话：他这轮点的「不要无条件压缩」也包含不许骗人）
-      ? `上下文窗口已设为 ${limit} token（本机没有可用模型，未压缩；历史保持原样）`
-      : `上下文窗口已设为 ${limit} token，历史已压缩`);
-  ok(res, { ...usage, compressed }, doneMsg);
+  /* 这里**不再压缩**，只把窗口落地并让前端接着调 /chat/press。
+   *
+   * 为什么：压缩要跑一两分钟以上，而这条路由只能回一个 JSON —— 等待期间界面上
+   * 一句进度都没有，用户分不清卡死还是慢（他这轮的原话）。而 /chat/press 本来就是
+   * SSE：有压缩卡片、有实时摘要正文、还有「取消压缩」按钮。改窗口顺带压缩这件事
+   * 原样保留，只是执行的那条腿换成了看得见的那条。
+   * 客户端（client/src/features/chat/chatStore.js 的 setContext）看到 compress_pending
+   * 就自己去开 /chat/press；不认这个字段的老客户端仍然是「窗口改了、历史没动」，
+   * 不会误以为已经压过。 */
+  return ok(res, { ...usageNow, compress_pending: true },
+    `上下文窗口已设为 ${limit} token（当前 ${nowPct}%，已达压缩线），正在压缩历史…`);
+}));
+
+/* ---------- 上下文体检 / 修复（用户手动触发，不做任何自动修复） ----------
+ *
+ * 针对的是历史上几个 bug 留下的**库内损伤**（2026-11-30 ~ 12-01 那批）：
+ *   ① 取消压缩曾把半截摘要写进 summary 并把消息归档 → 模型拿着断句摘要接着编（复读）；
+ *   ② 压缩「写摘要」与「归档」曾拆在两条语句，进程被 kill 会留下半套状态
+ *      （摘要已写消息没归档 = 同一件事两份；或归档了却没摘要 = 那段历史模型看不到了）；
+ *   ③ 工具调用缺回执（协议中途切换 / 中断）→ 发请求时出口会自动兜底，但库里仍是坏的。
+ * 装配期的重复（剥前缀失败、中途压缩两份）只影响**发出去的那一包**，库里是好的，升级即愈。
+ *
+ * 原则：体检只读；修复必须用户点按钮，而且每个动作都说明它做什么、丢什么。
+ */
+router.get('/chat/context/health', wrap(async (req, res) => {
+  const chatId = parseInt(req.query?.chat_id);
+  if (!Number.isInteger(chatId) || chatId < 1) return fail(res, 400, '无效的对话ID');
+  const chat = db.prepare('SELECT summary FROM ai_chats WHERE id = ? AND user_id = ?').get(chatId, 1);
+  if (!chat) return fail(res, 404, '对话不存在');
+  const summary = String(chat.summary || '');
+  const total = db.prepare('SELECT COUNT(*) AS n FROM ai_chat_messages WHERE chat_id = ?').get(chatId).n;
+  const archived = db.prepare('SELECT COUNT(*) AS n FROM ai_chat_messages WHERE chat_id = ? AND COALESCE(archived, 0) = 1').get(chatId).n;
+  const unarchived = total - archived;
+
+  const findings = [];
+  if (summary.trim() && unarchived > 0) {
+    findings.push({
+      type: 'summary-overlap',
+      message: `存在摘要（${summary.length} 字），同时还有 ${unarchived} 条未归档消息。若这段摘要被写坏过（半截、或与历史重叠），上下文里同一件事会出现两份 —— 典型表现就是复读。`,
+    });
+  }
+  if (archived > 0 && !summary.trim()) {
+    findings.push({
+      type: 'archived-no-summary',
+      message: `有 ${archived} 条消息被归档，却没有摘要。那段历史模型已经看不到了（半套状态的另一面）。`,
+    });
+  }
+  const calls = db.prepare(
+    "SELECT turn_id, call_id FROM ai_chat_parts WHERE chat_id = ? AND kind = 'tool_call' AND COALESCE(call_id, '') != ''"
+  ).all(chatId);
+  const have = new Set(db.prepare(
+    "SELECT turn_id || '|' || call_id AS k FROM ai_chat_parts WHERE chat_id = ? AND kind = 'tool_result'"
+  ).all(chatId).map((r) => r.k));
+  const dangling = calls.filter((c) => !have.has(c.turn_id + '|' + c.call_id));
+  if (dangling.length) {
+    findings.push({
+      type: 'dangling-tool-calls',
+      message: `有 ${dangling.length} 个工具调用没有回执。发请求时会自动补占位（不 400），但库里仍是坏的。`,
+    });
+  }
+  if (!findings.length) {
+    findings.push({ type: 'ok', message: '未发现疑似污染：摘要 / 归档状态与工具配对都正常。' });
+  }
+  ok(res, {
+    chat_id: chatId,
+    summary_len: summary.length,
+    total, archived, unarchived,
+    dangling_tool_calls: dangling.length,
+    findings,
+  });
+}));
+
+router.post('/chat/context/repair', wrap(async (req, res) => {
+  const chatId = parseInt(req.body?.chat_id);
+  const mode = String(req.body?.mode || '');
+  if (!Number.isInteger(chatId) || chatId < 1) return fail(res, 400, '无效的对话ID');
+  if (!['restore', 'fill-tool-results'].includes(mode)) {
+    return fail(res, 400, 'mode 只能是 restore（恢复全部历史并清空摘要）/ fill-tool-results（补齐缺失的工具回执）');
+  }
+  const chat = db.prepare('SELECT id FROM ai_chats WHERE id = ? AND user_id = ?').get(chatId, 1);
+  if (!chat) return fail(res, 404, '对话不存在');
+
+  if (mode === 'restore') {
+    let unarchived = 0;
+    db.transaction(() => {
+      unarchived = db.prepare('UPDATE ai_chat_messages SET archived = 0 WHERE chat_id = ? AND COALESCE(archived, 0) = 1').run(chatId).changes;
+      db.prepare("UPDATE ai_chats SET summary = '', updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(chatId);
+    })();
+    markBaseDirty(chatId);
+    logbus.push({ tag: 'op', text: `会话 ${chatId} 已手动恢复全部历史：取消归档 ${unarchived} 条、清空摘要（上下文修复）` });
+    return ok(res, { mode, unarchived }, `已恢复全部历史：取消归档 ${unarchived} 条、清空摘要。上下文变长了，建议接着点「压缩上下文」用修复后的逻辑重新压一次。`);
+  }
+
+  // fill-tool-results：给缺回执的 tool_call 补一条占位 tool_result 部件（库里从此配对完整）
+  const calls = db.prepare(
+    "SELECT turn_id, call_id, name FROM ai_chat_parts WHERE chat_id = ? AND kind = 'tool_call' AND COALESCE(call_id, '') != ''"
+  ).all(chatId);
+  const have = new Set(db.prepare(
+    "SELECT turn_id || '|' || call_id AS k FROM ai_chat_parts WHERE chat_id = ? AND kind = 'tool_result'"
+  ).all(chatId).map((r) => r.k));
+  const dangling = calls.filter((c) => !have.has(c.turn_id + '|' + c.call_id));
+  if (!dangling.length) return ok(res, { mode, filled: 0 }, '没有缺失回执的工具调用，无需补齐。');
+  const ins = db.prepare(
+    "INSERT INTO ai_chat_parts (chat_id, turn_id, kind, call_id, name, payload, meta) VALUES (?, ?, 'tool_result', ?, ?, ?, ?)"
+  );
+  const text = '（这次工具调用没有留下结果：可能被中断、中途切换了工具协议，或这条结果已被归档/撤回 —— 由「上下文修复」补齐）';
+  db.transaction(() => {
+    for (const c of dangling) ins.run(chatId, c.turn_id, c.call_id, c.name || '', text, '{}');
+  })();
+  markBaseDirty(chatId);
+  logbus.push({ tag: 'op', text: `会话 ${chatId} 已手动补齐 ${dangling.length} 条缺失的工具回执（上下文修复）` });
+  return ok(res, { mode, filled: dangling.length }, `已补齐 ${dangling.length} 条缺失的工具回执。`);
 }));
 
 // Agent 信息（默认目录 + 技能列表）
@@ -4652,6 +5183,39 @@ router.get('/agent/info', wrap((req, res) => {
 function insideRoot(dir, root) {
   const rel = path.relative(root, dir);
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+/**
+ * Git Bash / MSYS 把 C:\x 写成 /c/x，WSL 写成 /mnt/c/x。
+ *
+ * 这两种形式在 Windows 上必踩一个坑：`path.isAbsolute('/d/test')` 是 true，
+ * 但 `path.normalize('/d/test')` 得到 `\d\test` —— **没有盘符**，
+ * 于是 insideRoot 拿它和 `D:\test` 比必然判成「不在工作目录内」，
+ * 工作目录就在 D:\test 时访问 `/d/test` 也照样弹越界审批。
+ * 所以在任何 resolve / 比较之前先还原成盘符路径。
+ *
+ * 只认「/ + 单个字母 + 斜杠或结尾」：/d/test、/c/Users、/mnt/d/test。
+ * /dev/null、/tmp/x、/home/user 的第二个字符都不是斜杠，不会被误当盘符。
+ */
+function msysToWinPath(p) {
+  if (process.platform !== 'win32') return p;
+  const s = String(p || '');
+  let m = /^\/mnt\/([a-zA-Z])(?=\/|$)/.exec(s);
+  if (m) return m[1].toUpperCase() + ':' + (s.slice(m[0].length) || '\\');
+  m = /^\/([a-zA-Z])(?=\/|$)/.exec(s);
+  if (m) return m[1].toUpperCase() + ':' + (s.slice(m[0].length) || '\\');
+  return s;
+}
+
+/**
+ * 工具路径的唯一入口：先还原 Git Bash / WSL 写法，再按 cwd 解析。
+ *
+ * 全仓 16 处工具都要走这里 —— `path.resolve(cwd, '/d/test')` 在 Windows 上给出的是
+ * `D:\d\test`（'/' 被当成当前盘符的根，盘符字母成了目录名），于是「工作目录就是 D:\test、
+ * 访问 /d/test」被判越界，read_file 直接 ENOENT 到 D:\d\...
+ */
+function resolveInCwd(cwd, raw) {
+  return path.resolve(cwd || process.cwd(), msysToWinPath(String(raw ?? '.')));
 }
 
 // 浏览器传来的路径是否为绝对路径（POSIX 根 / Windows 盘符 / UNC）
@@ -4705,7 +5269,9 @@ router.post('/chat/cwd', wrap(async (req, res) => {
     return ok(res, { cwd: resolved, project_name: projectName, remote_id: chatRow.remote_id });
   }
 
-  const resolved = path.resolve(isAbsPath(p) ? p : path.resolve(base, p));
+  // /d/test 这种 Git Bash 写法要先还原成 D:\test：path.resolve('/d/test') 会给出 D:\d\test
+  const fixedP = msysToWinPath(p);
+  const resolved = path.resolve(isAbsPath(fixedP) ? fixedP : path.resolve(base, fixedP));
   let st;
   try { st = fs.statSync(resolved); } catch (e) {
     return fail(res, 400, `目录不存在或不可访问：${resolved}`);
@@ -5667,7 +6233,8 @@ router.get('/status', wrap((req, res) => {
     ORDER BY m.id ASC
   `).all();
   const testedAt = db.prepare('SELECT MAX(tested_at) AS t FROM ai_model_results').get().t;
-  ok(res, { is_admin: admin, last_tested_at: testedAt, list: models });
+  // default_cwd：手机端建项目时要知道「不填目录的话会落到哪儿」，别让它在手机上硬编码路径
+  ok(res, { is_admin: admin, last_tested_at: testedAt, list: models, default_cwd: AGENT_DEFAULT_CWD });
 }));
 
 // ---------- 管理端：Playground 快速聊天（流式转发 + 对话持久化） ----------
@@ -5676,6 +6243,7 @@ router.get('/status', wrap((req, res) => {
 // 含图消息转为 vision content 数组，token 失效则用占位文本，保证上下文始终可用
 function buildUpstreamContent(role, content) {
   if (role === 'assistant') return { role, content };
+  if (role === 'user' && content.includes('[[paste:')) content = content.replace(paste.MARKER, (_marker, id, index) => pasteDocs.describe(id, index));
   const matches = [...content.matchAll(/\[\[img:([a-f0-9]+)\]\]/g)];
   if (matches.length === 0) return { role, content };
   const parts = [];
@@ -5699,16 +6267,6 @@ function stripImageTokens(content) {
   return String(content || '').replace(/\[\[img:[a-f0-9]+\]\]/g, '[图片]');
 }
 
-// 旧版 Agent 把工具调用日志以 "[工具调用记录]\n▶ ..." 拼进 assistant 文本尾巴。
-// 现在工具已改为独立的 steps(折叠 diff 块),此尾巴属残留垃圾,统一剥离
-// (同时应用于消息入库前、载入显示、以及上游上下文,避免污染)。
-function stripLegacyToolLog(content) {
-  if (typeof content !== 'string') return content;
-  const i = content.indexOf('[工具调用记录]');
-  if (i === -1) return content;
-  return content.slice(0, i).trimEnd();
-}
-
 // body: { model_row_id, chat_id?: number|null, content: string, agent?: bool, cwd?: string }
 // SSE 返回：{t:'chat',chat_id,title} / {t:'delta',text} / {t:'tool',name,args} /
 //          {t:'tool_result',name,output,error} / {t:'note',message} / {t:'done',latency_ms} / {t:'error',message}
@@ -5720,14 +6278,19 @@ router.post('/chat', (req, res) => {
   const rawContent = typeof req.body?.content === 'string' ? req.body.content : '';
   // 继续生成模式：不落新用户消息，把完整上文（含未完成回复）+ 继续指令交给模型，从中断处接着写
   const continueMode = !!(req.body?.continue && req.body?.chat_id);
-  if (!continueMode && (!rawContent.trim() || rawContent.length > 8000)) {
-    return fail(res, 400, '消息内容不能为空且不超过 8000 字符');
-  }
-  // 用户消息进入 AI 上下文前同样脱敏（敏感数据表中命中的部分替换为 ***REDACTED***）
-  const content = redactSecrets(rawContent);
-  // 只有监工下发的命令会带这个；普通用户消息保持空，走原来的插入路径
+  const MAX_USER_CHARS = 200000;
+  // /prompt-bypass（/pb）：本轮不发送任何系统提示词，也不进 Agent 工具循环（避免工具提示词夹带系统指令）
+  const promptBypass = !continueMode && req.body?.prompt_bypass === true;
+  const agent = !promptBypass && !!req.body?.agent;
+  const autoDocument = !continueMode && rawContent.length > MAX_USER_CHARS;
+  let docs = req.body?.paste_documents ?? [];
+  if (!paste.validateDocuments(docs)) return fail(res, 400, '临时文档每轮最多 5 个，合计最多 2 MiB。');
+  if (autoDocument) docs = [rawContent, ...docs];
+  if (!paste.validateDocuments(docs)) return fail(res, 400, '消息或附件太长，请拆分发送。');
+  if (docs.length && (!agent || continueMode)) return fail(res, 400, '粘贴文档需在 Agent 模式下作为新消息发送。');
+  if (!continueMode && !rawContent.trim() && !docs.length) return fail(res, 400, '消息内容不能为空');
+  let content = autoDocument ? '' : redactSecrets(rawContent);
   const userSpeaker = req.body?.speaker === 'supervisor' ? 'supervisor' : '';
-  const agent = !!req.body?.agent;
   const bypass = !!req.body?.bypass;
   // 前端传入本次会话的审批模式（严格/默认/免除）：落到会话行持久化，供审批判定与前端一致
   const requestedApprovalMode = APPROVAL_MODES.includes(req.body?.approval_mode) ? req.body.approval_mode : '';
@@ -5742,14 +6305,13 @@ router.post('/chat', (req, res) => {
     gitPreview: !!(req.body?.labs && req.body.labs.gitPreview),
   };
 
-  // 模型池：auto 模式客户端按优先级传入，逐个尝试；否则使用单一模型
-  let poolIds = [];
-  if (Array.isArray(req.body?.pool)) {
-    poolIds = req.body.pool.map(x => parseInt(x)).filter(x => Number.isInteger(x) && x > 0);
-  }
-  const singleId = parseInt(req.body?.model_row_id);
-  if (!poolIds.length && Number.isInteger(singleId) && singleId > 0) poolIds = [singleId];
-  if (!poolIds.length) return fail(res, 400, '未指定模型');
+  // 只用一个模型（多模型池「先点优先」已于 2026-11-30 整条删掉：失败就报错，不再偷偷换下一个）。
+  // pool 字段仍然读一下但只取第一个，避免老客户端/手机端带上来时直接 400。
+  const singleId = parseInt(req.body?.model_row_id)
+    || (Array.isArray(req.body?.pool) ? req.body.pool.map((x) => parseInt(x)).find((x) => Number.isInteger(x) && x > 0) : 0)
+    || 0;
+  if (!singleId) return fail(res, 400, '未指定模型');
+  const poolIds = [singleId];
 
   const poolRows = poolIds.map(id => db.prepare(`
     SELECT m.id, m.model_id, m.display_name, m.max_context, m.supports_search, m.supports_thinking, m.thinking_levels,
@@ -5768,7 +6330,8 @@ router.post('/chat', (req, res) => {
   let planMode = false;
   if (Number.isInteger(chatId) && chatId > 0) {
     chatRow = db.prepare(`
-      SELECT c.id, c.cwd, c.project_id, c.remote_id, c.plan_mode, c.temperature, c.frequency_penalty, c.presence_penalty, c.search_enabled, c.search_strategy, c.thinking_level, c.censored_words, c.context_limit, p.root_path AS project_root
+      SELECT c.id, c.cwd, c.project_id, c.remote_id, c.plan_mode, c.temperature, c.frequency_penalty, c.presence_penalty, c.search_enabled, c.search_strategy, c.thinking_level, c.censored_words, c.context_limit,
+        p.root_path AS project_root, p.remote_id AS project_remote_id
       FROM ai_chats c LEFT JOIN projects p ON p.id = c.project_id
       WHERE c.id = ? AND c.user_id = ?
     `).get(chatId, 1);
@@ -5801,9 +6364,9 @@ router.post('/chat', (req, res) => {
   let cwd = null;
   const bodyCwd = typeof req.body?.cwd === 'string' ? req.body.cwd.trim() : '';
   // 远程会话的 cwd 是「远端路径」，上面那套本机 fs.statSync / path.resolve 校验一条都不能用：
-  // Windows 上 '/home/ker' 会被看成 'D:\home\ker' → 判不存在 → 掉回本机默认目录（装机版里就是
+  // Windows 上 '/home/user' 会被看成 'D:\home\user' → 判不存在 → 掉回本机默认目录（装机版里就是
   // resources/server），于是每条远端命令前置的 cd 都失败，整轮工具调用全废（真机踩过）。
-  const turnRemoteId = chatRow?.remote_id || project?.remote_id || null;
+  const turnRemoteId = chatRow?.remote_id || chatRow?.project_remote_id || project?.remote_id || null;
   if (turnRemoteId) {
     const turnHost = db.prepare('SELECT * FROM ai_remote_hosts WHERE id = ?').get(turnRemoteId);
     if (!turnHost) return fail(res, 400, `这个会话属于远程连接（id=${turnRemoteId}），但连接已被删除。请先删掉这条会话，或重新建连接。`);
@@ -5898,7 +6461,7 @@ router.post('/chat', (req, res) => {
     const beat = setInterval(() => send({ t: 'compress', phase: 'running', elapsed_ms: sig.elapsed() }), 2000);
     if (beat.unref) beat.unref();
     try {
-      const r = await compressChat(chatId, modelRow, makeDispatcher(modelRow), sig.signal);
+      const r = await compressChat(chatId, modelRow, makeDispatcher(modelRow), sig.signal, send);
       if (r.skipped) {
         const m = r.message || '最近交互保留中，没有可压缩的内容';
         Object.assign(card, { phase: 'skipped', message: m });
@@ -5931,6 +6494,9 @@ router.post('/chat', (req, res) => {
   };
 
   const controller = new AbortController();
+  // 软中断只停当前这次上游流，不结束整回合；用于消息队列的「立刻插话」。
+  let interjectPending = false;
+  let softFetch = null;
   // 注意：不能监听 req 'close'（请求体读完即触发会误杀上游请求）；
   // res 'close' 且响应未正常结束时 = 客户端断开 → 终止上游与正在运行的命令，并拒绝待审批
   const onAbort = () => {
@@ -5954,21 +6520,62 @@ router.post('/chat', (req, res) => {
   controller.signal.addEventListener('abort', () => {
     if (toolHolder.child) { procguard.killTree(toolHolder.child.pid).catch(() => {}); }
   });
+  const interjectTurn = () => {
+    if (controller.signal.aborted) return false;
+    interjectPending = true;
+    try { softFetch?.abort(); } catch (e) { /* 当前没有上游流 */ }
+    // 正卡在长命令上时先停命令，工具结果回喂后立即注入；不杀整回合。
+    if (toolHolder.child) procguard.killTree(toolHolder.child.pid).catch(() => {});
+    return true;
+  };
+
+  // 这一轮的编号：广播帧带上它，发起方据此把「自己这轮的回声」丢掉。
+  // 只靠 x-kh-client 头不够 —— 经过任何一层会吞自定义头的代理，发起方就会把自己这轮
+  // 再渲染一遍（界面里叠出好几份相同回复就是这么来的）。
+  const runId = require('crypto').randomUUID();
 
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache',
     Connection: 'keep-alive',
-    'X-Accel-Buffering': 'no'
+    'X-Accel-Buffering': 'no',
+    'X-KH-Run-Id': runId
   });
+  // 手机端在别处（电脑上）跑会话时，也要能实时看到流。
+  // 做法：这一轮的每一帧同时推一份给手机（lanbridge 的 event 通道），手机上就能同步显示。
+  // 手机自己发起的请求不再镜像 —— 它已经通过这条 SSE 收到同一份了，再推一遍会重复。
+  const clientTag = String(req.headers['x-kh-client'] || '');
+  const mirrored = new Set();
+  const mirrorToPhone = (obj) => {
+    try {
+      if (clientTag === 'phone') return;
+      if (!lanbridge || typeof lanbridge.enabled !== 'function' || !lanbridge.enabled()) return;
+      const cid = Number(obj.chat_id || req.body?.chat_id || 0);
+      if (!cid) return;
+      // 每个会话只记第一帧，否则 delta 会把日志刷满
+      if (!mirrored.has(cid)) { mirrored.add(cid); console.log('[lanbridge] 镜像开始推送 chat=' + cid + ' 首帧=' + obj.t); }
+      lanbridge.push({ kind: 'stream', chat_id: cid, evt: obj });
+    } catch (e) { /* 手机不在也不影响电脑端 */ }
+  };
   const send = (obj) => {
     try {
-      res.write(`data: ${JSON.stringify(obj)}\n\n`);
+      res.write(`data: ${JSON.stringify(obj)}
+
+`);
       if (typeof res.flush === 'function') res.flush();
     } catch (e) { /* 客户端已断开 */ }
+    mirrorToPhone(obj);
+    // 广播给订阅了 /api/ai/events 的其它端：电脑端靠它看到手机发起的那一轮
+    try {
+      // delta / tool / note 这些帧本身不带 chat_id，得退回这条请求自己的 chatId（闭包变量，
+      // 新建会话时它会在 chid 确定后被赋值）—— 只用 obj.chat_id 的话，除了第一帧全被丢掉。
+      const bcId = Number(obj.chat_id || chatId || req.body?.chat_id || 0);
+      if (bcId) aibroadcast.emit({ chat_id: bcId, evt: obj, from: clientTag, run_id: runId });
+    } catch (e) { /* 广播失败不影响本轮 */ }
   };
 
   const insertMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, role, content) VALUES (?, ?, ?)');
+  const insertBypassMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, role, content, prompt_bypass) VALUES (?, ?, ?, 1)');
   // usage_json：这一回合的 token 明细（上游回执汇总），落库后右栏那四格刷新还看得到
 const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, role, content, model_row_id, reasoning, steps_json, unfinished, usage_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
 
@@ -5978,6 +6585,7 @@ const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, ro
     let fullReasoning = '';
     let errSent = false;
     let userMsgId = null;
+    const documentIds = [];
     let turnThinkingLevel = ''; // 本轮生效的思考档位（会话行建好后算出，fetchUpstream 用它而非再读库）
     let continueSynthetic = null; // 继续生成模式：合成继续指令（assistant 半截 + user 继续要求）
     // 真实对话也要回写模型可用性与首字延迟（他点名要的那条）：
@@ -6001,14 +6609,17 @@ const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, ro
     let turnUnfinished = false; // 中断/停止的本轮 → 入库标记未完成（前端显示「继续生成」按钮）
     try {
       if (!chatId) {
-        chatTitle = stripImageTokens(content).trim().substring(0, 30) || '新对话';
+        // 超长粘贴时 content 只是「路径 + 读法」的说明，用它当标题就成了一段机器话；
+        // 改用原文首行前 30 字，标题才读得出来这轮在讲什么。
+        const titleSource = content || (docs.length ? '粘贴文档' : '');
+        chatTitle = stripImageTokens(titleSource).trim().substring(0, 30) || '新对话';
         // 新会话默认上下文窗口（设置页 default_context_limit，0=不限）
         // 新会话的 context_limit 存 0（= 跟随全局默认），**不再把默认值抄进会话行**。
         // 抄进去的后果：resolveContextWindow 永远走「会话自己设的」那条分支，
         // 「按实测峰值给手填的假窗口封顶」永远走不到 —— 于是窗口永远是 100 万，
         // 压缩线落在 60 万，真实整包一路涨到上游拒收才停（他这轮报的「上下文自己变小 / 忘记工具」）。
-        const r = db.prepare('INSERT INTO ai_chats (user_id, model_row_id, title, project_id, cwd, plan_mode, context_limit) VALUES (?, ?, ?, ?, ?, ?, ?)')
-          .run(1, poolRows[0].id, chatTitle, project ? project.id : null, cwd, planMode ? 1 : 0, 0);
+        const r = db.prepare('INSERT INTO ai_chats (user_id, model_row_id, title, project_id, cwd, plan_mode, context_limit, remote_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+          .run(1, poolRows[0].id, chatTitle, project ? project.id : null, cwd, planMode ? 1 : 0, 0, turnRemoteId || null);
         chatId = Number(r.lastInsertRowid);
       } else {
         // 已有会话：只跟随本次发送的模型。
@@ -6018,6 +6629,10 @@ const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, ro
         // 会话行是工作目录的唯一事实源，只有 /chat/cwd（/dir 与左栏右键）能改它。
         db.prepare('UPDATE ai_chats SET model_row_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
           .run(poolRows[0].id, chatId);
+        // 老的远程项目会话可能漏了 remote_id（早期自动新建会话没写这一列）：本轮既然已判定为远程，顺手补上
+        if (chatRow && !chatRow.remote_id && turnRemoteId) {
+          try { db.prepare('UPDATE ai_chats SET remote_id = ? WHERE id = ? AND remote_id IS NULL').run(turnRemoteId, chatId); } catch (e) { /* 外键/锁失败不影响本轮 */ }
+        }
       }
       liveTurnChats.add(Number(chatId));   // 这一回合占住这条会话（与「压缩」互斥，见 liveTurnChats 注释）
       // 同时登记「怎么中止它、什么时候算真结束」：撤回消息要靠这份句柄先停下这一轮再删，
@@ -6025,7 +6640,7 @@ const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, ro
       {
         let finish;
         const done = new Promise((r) => { finish = r; });
-        liveTurns.set(Number(chatId), { abort: onAbort, done, finish });
+        liveTurns.set(Number(chatId), { abort: onAbort, done, finish, interject: interjectTurn });
       }
       touchChatStmt.run(chatId);
       if (requestedApprovalMode) setChatApprovalMode(chatId, requestedApprovalMode);
@@ -6064,20 +6679,31 @@ const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, ro
       } else {
         // 托管：监工替用户下发的命令也是一条 user 消息，打上 speaker 让界面标出「监工」，
         // 用户一眼能分清哪句是自己说的、哪句是监工替自己说的
+        const marks = [];
+        for (const [index, text] of docs.entries()) {
+          const document = pasteDocs.add(chatId, redactSecrets(text), index + 1);
+          documentIds.push(document.id);
+          marks.push(document.marker);
+        }
+        if (marks.length) content = [content, ...marks].filter(Boolean).join('\n');
         const userInsert = userSpeaker
           ? db.prepare('INSERT INTO ai_chat_messages (chat_id, role, content, speaker) VALUES (?, ?, ?, ?)').run(chatId, 'user', content, userSpeaker)
-          : insertMsg.run(chatId, 'user', content);
+          : promptBypass
+            ? insertBypassMsg.run(chatId, 'user', content)
+            : insertMsg.run(chatId, 'user', content);
         userMsgId = Number(userInsert.lastInsertRowid);
         // approval_effective 带回去：新建会话时前端只在内存里选了模式，落库后要以库里算出的生效值为准
-        send({ t: 'chat', chat_id: chatId, title: chatTitle, user_message_id: Number(userInsert.lastInsertRowid), user_speaker: userSpeaker || undefined, approval_effective: effectiveApprovalMode(chatId) });
+        // user_content 一起带上：手机端在看「电脑上跑的那一轮」时，光有 user_message_id 是不够的 ——
+        // 它拿不到这句话的正文，界面上就只出现 AI 的回答、没有提问。这里顺手把正文也推过去。
+        send({ t: 'chat', chat_id: chatId, title: chatTitle, user_message_id: Number(userInsert.lastInsertRowid), user_content: String(content || ''), user_speaker: userSpeaker || undefined, user_prompt_bypass: promptBypass ? 1 : 0, approval_effective: effectiveApprovalMode(chatId) });
       }
 
       // 从库里重建「上游正文基底」。**必须走 assembleHistoryBase** —— 那是全仓唯一一份
       // 「什么进上下文」的定义（摘要对 + 未归档历史），用量显示量的也是它。
       // 单独抽出来是因为回合中间自动压缩后要用它换掉 upstreamMsgs 里那段旧基底，
       // 否则摘要虽然生成了、发出去的却还是原始全文，压缩等于白做。
-      const buildBaseMsgs = () => {
-        const out = assembleHistoryBase(chatId).msgs;
+      const buildBaseMsgs = (skipTurnId) => {
+        const out = assembleHistoryBase(chatId, { skipPartsTurnId: skipTurnId }).msgs;
         // 继续生成模式：未完成回复之后追加合成指令（history 已包含到未完成回复为止的全部上文）
         if (continueSynthetic) out.push(...continueSynthetic);
         /* 子智能体的交回在这里进上文 —— 形状是一条 assistant 文本（模型读作「我上一轮拿到的返回」），
@@ -6108,7 +6734,7 @@ const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, ro
         return null;
       };
       // 用户消息预检
-      const userHit = hitCensored(content);
+      const userHit = hitCensored(content) || docs.map(hitCensored).find(Boolean);
       if (userHit) {
         send({ t: 'error', message: `本轮对话因包含审查词汇“${userHit}”已自动终止` });
         errSent = true;
@@ -6119,6 +6745,8 @@ const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, ro
       }
       const fetchUpstream = async (row, body) => {
         let resp = null;
+        const soft = new AbortController();
+        softFetch = soft;
         const payload = { ...body, stream: true };
         if (includeUsage) payload.stream_options = { include_usage: true };
         // 模型配置透传（不传任何联网搜索相关参数：统一不允许）
@@ -6167,16 +6795,18 @@ const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, ro
         };
         let rlRetry = 0;   // 429 限流重试计数（独立于变体切换，互不挤占）
         let gwRetry = 0;   // 上游不可用（500/502/503/504/524）重试计数（同参数重试，不切变体）
+        let timeoutRetry = 0;   // 上游请求超时重试计数（设置在 常规 → 上游请求超时最大重试次数，默认 8）
+        const timeoutMax = upstreamTimeoutRetryMax();
         let samplingStripped = false; // 已剥离 penalty/temperature（部分模型要求 presence_penalty 恒为 0）
         let directOnly = false;       // 代理连不上后本轮改走直连（见下面的 catch）
-        // 429 最大重试次数可在设置页自定义（rl_retry_max，默认 16）
-        const rlMax = (() => { const n = parseInt(db.prepare("SELECT value FROM settings WHERE key = 'rl_retry_max'").get()?.value); return Number.isInteger(n) && n >= 0 ? n : 16; })();
-        // 网关/服务不可用的重试次数同样可调（gw_retry_max，默认 16）：和 429 各算各的，互不挤占
+        // 429 最大重试次数可在设置页自定义（rl_retry_max，默认 8）
+        const rlMax = (() => { const n = parseInt(db.prepare("SELECT value FROM settings WHERE key = 'rl_retry_max'").get()?.value); return Number.isInteger(n) && n >= 0 ? n : 8; })();
+        // 网关/服务不可用的重试次数同样可调（gw_retry_max，默认 8）：和 429 各算各的，互不挤占
         const gwMax = gwRetryMax();
         for (let attempt = 0; attempt < rlMax + gwMax + 8; attempt++) {
           // 按提供商协议构造真实请求（openai 直通；anthropic/custom 由 protocols 翻译）
           noteLivePackage(chatId, payload.messages, payload.tools);
-          const req = protocols.buildChatRequest(row, payload);
+          const req = protocols.buildChatRequest(row, payload, { sessionId: opencodeSessionFor(chatId) });
           const dispatcher = directOnly ? undefined : makeDispatcher(row);
           const tAttempt = Date.now();
           try {
@@ -6185,11 +6815,25 @@ const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, ro
               headers: req.headers,
               body: JSON.stringify(req.body),
               dispatcher,
-              signal: controller.signal
+              signal: AbortSignal.any([controller.signal, soft.signal])
             });
             // 每一趟都记，重试的那些也记：他要看的是「429 试了几次、每次都几点」
             logbus.upstream({ model: row.display_name, url: req.url, status: resp.status, ms: Date.now() - tAttempt });
           } catch (e) {
+            if (soft.signal.aborted && interjectPending && !controller.signal.aborted) {
+              const handoff = new Error('用户插话');
+              handoff.__khInterject = true;
+              throw handoff;
+            }
+            /* 上游请求超时：对面一直不回。按设置重试（默认 8 次），每次退避递增。
+               用户点停止（controller.signal.aborted）绝不算超时、也不重试 —— 那是他自己的意图。 */
+            if (!controller.signal.aborted && isUpstreamTimeout(e) && timeoutRetry < timeoutMax) {
+              timeoutRetry += 1;
+              const waitMs = Math.min(timeoutRetry * 1500, 8000);
+              send({ t: 'note', message: `[${row.display_name}] 上游请求超时，${(waitMs / 1000).toFixed(1)} 秒后重试（${timeoutRetry}/${timeoutMax}）…` });
+              await sleep(waitMs);
+              continue;
+            }
             // 代理软件没开 / 端口不对：退回直连再发一次，并在本次请求内保持直连
             // （否则后面每次工具往返都先撞一遍代理，白等）。只认连接级错误 ——
             // 用户点「停止」（AbortError）、超时、目标站 DNS 失败，退直连也救不了。
@@ -6256,11 +6900,10 @@ const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, ro
                 Object.assign(payload, thinkingVariants[variantIdx].fields(eff));
               } else {
                 thinkingStyleCache.set(variantKey, -1);
-                // 持久化「全都不支持」：内存 cache 重启就没了，不落库的话下次启动又是七连试。
-                if (row.thinking_style !== 'unsupported') {
-                  row.thinking_style = 'unsupported';
-                  try { db.prepare('UPDATE ai_models SET thinking_style = ? WHERE id = ?').run('unsupported', row.id); } catch (e) { /* 旧库无列时忽略 */ }
-                }
+                /* 只记内存，**不落库**（2026-12-10 用户要求：调用模型时不要改它的状态）。
+                   落库的代价是：一次上游抽风就把模型配置钉成「不支持思考」，
+                   等上游修好也不会自己回到可用样式，用户只能在模型页手动重置。
+                   内存 cache 重启即忘，最多下次启动多试几种样式 —— 相比擅自改配置可以接受。 */
                 send({ t: 'note', message: norm.mode === 'off'
                   ? `[${row.display_name}] 关闭思考的参数均不受支持，若模型仍输出思考将把思考内容作为正文处理（以后不再逐个尝试）…`
                   : `[${row.display_name}] 该模型不支持任何思考参数样式，已按默认模式继续（以后不再逐个尝试）…` });
@@ -6273,12 +6916,8 @@ const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, ro
         }
         // 记住本模型可用的思考样式（下次直接命中，不再逐个试错）
         if (resp.ok && variantIdx >= 0 && variantIdx !== remembered) {
+          // 同样只记内存：命中样式是本进程的观察结果，不该写回用户的模型配置
           thinkingStyleCache.set(variantKey, variantIdx);
-          const label = norm.mode + ':' + (thinkingVariants[variantIdx] ? thinkingVariants[variantIdx].label : 'none');
-          if (row.thinking_style !== label) {
-            row.thinking_style = label;
-            try { db.prepare('UPDATE ai_models SET thinking_style = ? WHERE id = ?').run(label, row.id); } catch (e) { /* 旧库无列时忽略 */ }
-          }
         }
         // 重试打光了才把响应交回调用方：调用方要在报错里说清「不是没试，是试完了」，
         // 前端也据此决定留「重试」按钮（他点名的口径：像 429 一样先重试，耗尽再中断）。
@@ -6309,6 +6948,12 @@ const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, ro
         // 同类项目写了 reset() 却没人调用，第二轮之后检测直接被节流跳过，这个结构性能避开的坑别留。
         let stall = stallGuardOn() ? new stallwatch.StallWatch({ minRun: stallMinChars() }) : null;
         let stallStop = false;
+        /* 思考也有卡带检测（2026-12-01）：思考模型在 reasoning 里原地复读时原来没有任何闸 ——
+         * 用户实测会一路空转到手动停止（截图里「号。/做。」一行行重复就是它）。
+         * 给思考单独一只 watcher：触发即截掉重复尾巴、停止接收后续思考增量；
+         * 正文与工具调用照常接收，模型若接着给结论不受影响。 */
+        let rstall = stallGuardOn() ? new stallwatch.StallWatch({ minRun: stallMinChars() }) : null;
+        let reasonStallStop = false;
         const stallCheck = (text) => {
           if (!stall) return;
           let hit = null;
@@ -6353,8 +6998,21 @@ const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, ro
               cErr.__khCensored = true;
               throw cErr;
             }
+            if (reasonStallStop) return;   // 思考已判定复读：后续增量直接丢弃，不再刷屏
             roundReasoning += text;
             fullReasoning += text;
+            if (rstall) {
+              let hit = null;
+              try { hit = rstall.feed(text); } catch (e) { rstall = null; }   // 检测出错就停用，别拖累正常思考
+              if (hit) {
+                reasonStallStop = true;
+                roundReasoning = roundReasoning.slice(0, Math.max(0, roundReasoning.length - hit.repeatLen));
+                fullReasoning = fullReasoning.slice(0, Math.max(0, fullReasoning.length - hit.repeatLen));
+                // text 与 message 都带：前端历史上一度只读 message（#2200），别再让这条提示变成空卡
+                send({ t: 'note', text: '思考在原地复读（同一句反复出现），已掐断重复部分并停止接收思考；请基于已有思考直接给结论或发起工具调用。', message: '思考在原地复读（同一句反复出现），已掐断重复部分并停止接收思考；请基于已有思考直接给结论或发起工具调用。' });
+                return;
+              }
+            }
             send({ t: 'reason', text });
             return;
           }
@@ -6387,7 +7045,8 @@ const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, ro
             ({ done, value } = await reader.read());
           } catch (e) {
             // 用户手动停止（客户端断开）：把已生成的部分内容带回，由上层入库（保留在完整上下文中）
-            if (e && (e.name === 'AbortError' || e.code === 'ABORT_ERR')) return { content, tcAcc, usage, reasoning: roundReasoning, aborted: true };
+            // 插话软中断走同一形状，但标记 interjected 让上层继续这一回合。
+            if (e && (e.name === 'AbortError' || e.code === 'ABORT_ERR')) return { content, tcAcc, usage, reasoning: roundReasoning, aborted: true, interjected: interjectPending && !controller.signal.aborted };
             throw attachPartial(e);
           }
           if (done) break;
@@ -6481,6 +7140,8 @@ const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, ro
 
       // 续接指令：向上游模型解释清楚（长度上限截断 + 已附思考/正文 + 从中断处继续）
       const continuePrompt = '你上一次回复因达到单次输出长度上限被中断。上方附上了你已完成的思考过程与已输出的正文。请直接从中断处继续完成回复：不要重新从头思考，不要重复已输出的内容，接着写完剩余部分即可。';
+      // 断流续接：连接中途被掐断（ECONNRESET / terminated）后的续写，措辞和长度上限那条分开写
+      const continuePromptDrop = '你上一次回复因网络连接中断而被截断。上方附上了你已完成的思考过程与已输出的正文。请直接从中断处继续完成回复：不要重新从头思考，不要重复已输出的内容，接着写完剩余部分即可。';
 
       // 普通流式（单模型，支持池内 failover）
       // 任何中断（手动停止/输出长度上限/网络断开/上游错误 chunk）都带上已生成内容返回，
@@ -6492,6 +7153,7 @@ const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, ro
        * 在关 Agent 时直接消失，看起来就像「这文件没生效」。
        */
       const plainAgentsBlock = async () => {
+        if (promptBypass) return '';
         const rh = remoteHostFor(chatId);
         const files = rh
           ? await collectAgentsMdRemote(rh, project ? project.root_path : null, cwd)
@@ -6508,7 +7170,17 @@ const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, ro
         let plainSheds = 0;  // 超长自救次数（见下面 !resp.ok 分支）
         let plainStreamRetries = 0;  // 流断/流内临时错误的整发重发次数（见 consumeStream 的 catch）
         const block = await plainAgentsBlock().catch(() => '');
-        const outMsgs = block ? [{ role: 'system', content: block }, ...msgs] : msgs;
+        const outMsgs = block ? [{ role: 'system', content: block }, ...msgs] : [...msgs];
+        const injectPlain = () => {
+          interjectPending = false;
+          if (!chatId) return;
+          const lines = takeInsertBuffer(chatId);
+          if (!lines.length) return;
+          const injectedText = insertedPromptText(lines);
+          outMsgs.push({ role: 'user', content: injectedText });
+          noteInsertedTokens(chatId, injectedText);
+          send({ t: 'insert_injected', count: lines.length, items: lines });
+        };
         try {
           for (let mi = 0; mi < rows.length; mi++) {
             const row = rows[mi];
@@ -6516,7 +7188,13 @@ const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, ro
             if (mi > 0) send({ t: 'model', id: row.id, name: row.display_name });
             noteLivePackage(chatId, outMsgs, null);
             lastReqSentAt = Date.now();
-            const resp = await fetchUpstream(row, { model: row.model_id, messages: outMsgs });
+            let resp;
+            try {
+              resp = await fetchUpstream(row, { model: row.model_id, messages: outMsgs });
+            } catch (e) {
+              if (e && e.__khInterject) { injectPlain(); mi--; continue; }
+              throw e;
+            }
             if (!resp.ok) {
               const detail = (resp._errBody || await resp.text().catch(() => '')).substring(0, ERROR_MAX_LEN);
               // 上游判输入超长（各家免费层的单请求 prompt 上限也算，比如 orcarouter 那句
@@ -6569,7 +7247,8 @@ const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, ro
                     usage: rN.usage || r0.usage,
                     genMs: (r0.genMs || 0) + (rN.genMs || 0),
                     reasoning: ((r0.reasoning || '') + '\n' + (rN.reasoning || '')) || null,
-                    aborted: rN.aborted || false
+                    aborted: rN.aborted || false,
+                    interjected: rN.interjected || false
                   };
                 }
               }
@@ -6602,6 +7281,19 @@ const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, ro
                 if (!resp2.ok) throw e;
                 r0 = await consumeStream(resp2, row);
                 r0.content = (e.partial.content || '') + (r0.content || '');
+              } else if (e && e.partial && isStreamDropError(e)) {
+                // 已吐字后的中途断流（ECONNRESET / terminated）：一个字都没出时走上面的整发重发；
+                // 吐过字的不能整发重发（会重复刷屏），改走续写 —— 和「单次输出长度上限」同一套手法。
+                send({ t: 'note', message: `[${row.display_name}] 连接中断（${oneLine(e.message, 90)}），携带已输出内容自动续写…` });
+                const carry2 = [];
+                if (e.partial.reasoning) carry2.push({ role: 'assistant', content: `[上轮思考过程（被连接中断截断，未完成）]\n${e.partial.reasoning}` });
+                if (e.partial.content) carry2.push({ role: 'assistant', content: `[上轮已输出正文（被截断）]\n${e.partial.content}` });
+                const contMsgs2 = [...msgs, ...carry2, { role: 'user', content: continuePromptDrop }];
+                lastReqSentAt = Date.now();
+                const resp3 = await fetchUpstream(row, { model: row.model_id, messages: contMsgs2 });
+                if (!resp3.ok) throw e;
+                r0 = await consumeStream(resp3, row);
+                r0.content = (e.partial.content || '') + (r0.content || '');
               } else {
                 throw e;
               }
@@ -6617,13 +7309,24 @@ const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, ro
               } catch (e) { /* 记锚点失败不能拖垮回合 */ }
             }
             genMsSum += r0.genMs || 0;
+            if ((r0.aborted && r0.interjected && !controller.signal.aborted)
+              || (interjectPending && !controller.signal.aborted)) {
+              // 插话：保留已经输出的正文，把用户插话追加进本轮上下文，继续同一回合。
+              if (r0.content) {
+                lastText += r0.content;
+                outMsgs.push({ role: 'assistant', content: r0.content });
+              }
+              injectPlain();
+              mi--;
+              continue;
+            }
             if (r0.aborted) {
               // 手动停止：已生成正文入库；正文为空时把已思考内容并入正文（思考保留进上下文）
-              let stopped = r0.content || lastText;
+              let stopped = lastText + (r0.content || '');
               if (!stopped.trim() && r0.reasoning) stopped = `[思考过程（本轮回复被手动停止，以下为已完成的思考）]\n${r0.reasoning}`;
               return { text: stopped, used: row, usage: lastUsage, genMs: genMsSum, aborted: true };
             }
-            if (r0.tcAcc.size === 0) return { text: r0.content, used: row, usage: lastUsage, genMs: genMsSum };
+            if (r0.tcAcc.size === 0) return { text: lastText + (r0.content || ''), used: row, usage: lastUsage, genMs: genMsSum };
             // 罕见：普通模式收到工具调用，追加提示后按文本处理
             lastText = r0.content;
           }
@@ -6650,6 +7353,10 @@ const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, ro
       // Agent 工具循环（模型池 failover + 审批门 + 参数校验 + 脱敏 + 任务联动 + 全文本累积）
 const runAgent = async (msgs, rows) => {
         const steps = [];
+        /* 新回合开始：把上一回合里「已经交回且已经终止」的子智能体记录清掉。
+           不这么做它们会一直堆在库和右栏里（用户点名的「没用的历史」）。
+           还在跑、或结论还没送回会话的，purgeFinished 不会碰。 */
+        try { subagent.purgeFinished(); } catch (e) { /* 清理失败不影响本轮 */ }
         // 让外层 catch 也看得见这份数组（同一个引用，不是复制）：异常从 runAgent 里抛出来时，
         // 已经执行过的那几步工具正是「中断回合轨迹清单」唯一的数据来源（#267）。
         agentSteps = steps;
@@ -6709,23 +7416,36 @@ const runAgent = async (msgs, rows) => {
         // 无进展保护：同一 (工具+参数) 连续重复次数，达到阈值即打断循环。
         // 阈值在 设置 → 常规 调（repeat_break_threshold，默认 3）；一轮开始时应一次，
         // 免得每个工具调用都查一次库、也防止中途改值让这一轮的计数口径前后不一。
+        // 无进展保护 v2：同一 (工具+参数) 在**本回合内**的累计次数（原来只数"连续"，
+        // 模型把重复调用和别的调用交替着发就能永远洗掉计数 —— 用户实测的 sleep 循环正是这种）。
+        const callCounts = new Map();
         let lastCallKey = '';
         let repeatStreak = 0;
         const repeatBreak = numSetting('repeat_break_threshold', 3, 2, 20);
+        // 开关（设置 → 常规）：默认关，关掉时不打断（模型可能在合法地反复探测同一操作）。
+        const repeatBreakOn = (() => {
+          try {
+            const v = db.prepare("SELECT value FROM settings WHERE key = 'repeat_break_enabled'").get()?.value;
+            return v === '1';
+          } catch (e) { return false; }
+        })();
         const sysIdx = 0; // upstreamMsgs[0] 恒为 system
         // 用户 /insert 预埋的提示词：取出即清空，一条只注入一次。
         // 主注入点是一批工具结果回喂完之后（feedResultsDone），这里的调用留作兜底：
         // 下一次请求模型前再查一次，覆盖「上一批被中断/没有回喂机会」的情况。
         const injectAtBoundary = () => {
+          interjectPending = false;
           if (!chatId) return 0;
           let n = 0;
           const lines = takeInsertBuffer(chatId);
           if (lines.length) {
+            const injectedText = insertedPromptText(lines);
             upstreamMsgs.push({
               role: 'user',
-              content: '[工具结果回喂时插入提示词_用户输入]\n' + lines.map(l => `- ${l}`).join('\n') +
-                '\n（以上是用户在工具中断点临时补充的指示，来自本机界面输入，优先级高于此前你自己制定的计划；请据此调整后续动作，必要时先重排任务再继续）'
+              content: injectedText
             });
+            // 这段只在内存里，库里查不到 —— 记一笔，否则用量面板会漏算它
+            noteInsertedTokens(chatId, injectedText);
             send({ t: 'insert_injected', count: lines.length, items: lines });
             step({ type: 'insert', items: lines });
             n = lines.length;
@@ -6756,7 +7476,7 @@ const runAgent = async (msgs, rows) => {
         const remindUncommitted = async () => {
           if (!labs.uncommittedTip || uncommittedChecked) return;
           uncommittedChecked = true;
-          // 远程会话要去那台机器上问 git（本机对 /home/ker 跑 git 只会静默失败，等于这个开关对远程无效）
+          // 远程会话要去那台机器上问 git（本机对 /home/user 跑 git 只会静默失败，等于这个开关对远程无效）
           const tipHost = remoteHostFor(chatId);
           const st = tipHost ? await gitRunRemote(tipHost, cwd, ['status', '--porcelain']) : await gitRun(cwd || process.cwd(), ['status', '--porcelain']);
           if (!st.ok) return;   // 不是仓库或 git 不可用：不打扰
@@ -6823,7 +7543,7 @@ const runAgent = async (msgs, rows) => {
           usedModel = row;
           // 工具调用风格：native 仅原生 function calling；text 强制文本 JSON 协议；
           // auto 先原生，上游拒绝 tools 参数时自动降级为文本协议（多数便宜/新模型走这条路）
-          let textMode = String(row.tool_style || 'auto') === 'text';
+          let textMode = effectiveToolStyle(row) === 'text';
           withTextProtocol(textMode);
           let failed = false;
           for (let iter = 0; !failed; iter++) {
@@ -6833,16 +7553,16 @@ const runAgent = async (msgs, rows) => {
               // 用户在这轮跑到一半按了 /press / 改了窗口：库里已经压好，但这个循环手里还攥着压缩前
               // 那份整包。不换基底就是「界面显示 3%、发出去的还是全文」——他报的那条正是这个。
               if (consumeBaseDirty(chatId)) {
-                const rebuilt = buildBaseMsgs();
-                upstreamMsgs.splice(1, baseLen, ...rebuilt);
+                const rebuilt = buildBaseMsgs(userMsgId);
+                upstreamMsgs.splice(1, baseLen, ...rebuilt);   // 重建基底跳过本轮部件（尾部 live 那份就是它们）
                 baseLen = rebuilt.length;
                 send({ t: 'note', message: `手动压缩已生效：本轮上文按新摘要重建（基底 ${rebuilt.length} 条，压缩前那份整包不再发出去）` });
                 step({ type: 'note', message: `手动压缩生效：重建上游基底（${rebuilt.length} 条）` });
               }
               // 一轮里连开几十个工具时，上下文是在回合中间爆掉的，这里补一道
               if (await maybeAutoCompress(row)) {
-                const rebuilt = buildBaseMsgs();
-                upstreamMsgs.splice(1, baseLen, ...rebuilt);
+                const rebuilt = buildBaseMsgs(userMsgId);
+                upstreamMsgs.splice(1, baseLen, ...rebuilt);   // 重建基底跳过本轮部件（尾部 live 那份就是它们）
                 baseLen = rebuilt.length;
                 step({ type: 'note', message: `已按新摘要重建上游上下文（基底 ${rebuilt.length} 条）` });
               }
@@ -6852,7 +7572,13 @@ const runAgent = async (msgs, rows) => {
             // 每次真的发请求前记一次整包（含这一轮新读进来的工具结果），右侧用量与 80% 判定才跟得上
             noteLivePackage(chatId, body.messages, body.tools);
             lastReqSentAt = Date.now();
-            const resp = await fetchUpstream(row, body);
+            let resp;
+            try {
+              resp = await fetchUpstream(row, body);
+            } catch (e) {
+              if (e && e.__khInterject) continue;   // 下一轮顶部 injectAtBoundary 会注入插话
+              throw e;
+            }
             if (!resp.ok) {
               const errBody = resp._errBody || await resp.text().catch(() => '');
               // 上游判「输入太长」：先按他定的口径自救 —— 裁掉本次请求尾巴里的肥内容（第一次 20%），
@@ -6868,8 +7594,8 @@ const runAgent = async (msgs, rows) => {
                 let s = shedTailForOverflow(upstreamMsgs, textMode ? null : activeAgentTools(planMode), ratio);
                 if (await maybeAutoCompress(row, { force: true })) {
                   // 重建基底会把基底里裁掉的占位换回原文（基底来自库），所以重建后再裁一次尾巴
-                  const rebuilt = buildBaseMsgs();
-                  upstreamMsgs.splice(1, baseLen, ...rebuilt);
+                  const rebuilt = buildBaseMsgs(userMsgId);
+                  upstreamMsgs.splice(1, baseLen, ...rebuilt);   // 重建基底跳过本轮部件（尾部 live 那份就是它们）
                   baseLen = rebuilt.length;
                   s = shedTailForOverflow(upstreamMsgs, textMode ? null : activeAgentTools(planMode), ratio);
                   step({ type: 'note', message: `超长自救：已压缩并按新摘要重建基底（${rebuilt.length} 条）` });
@@ -6905,7 +7631,7 @@ const runAgent = async (msgs, rows) => {
                 }
               }
               // 上游拒绝 tools 参数 → 降级为文本工具协议，同一模型重试（不换模型、不报错）
-              if (!textMode && String(row.tool_style || 'auto') !== 'native' && resp.status === 400 && /tool/i.test(errBody)) {
+              if (!textMode && effectiveToolStyle(row) !== 'native' && resp.status === 400 && /tool/i.test(errBody)) {
                 textMode = true;
                 withTextProtocol(true);
                 persistToolStyle(row, 'text');
@@ -6967,6 +7693,19 @@ const runAgent = async (msgs, rows) => {
                 upstreamMsgs.push({ role: 'user', content: continuePrompt });
                 continue;
               }
+              // 已吐字后的中途断流（ECONNRESET / terminated）：吐过字不能再整发重发，改走续写
+              if (e && e.partial && isStreamDropError(e) && !continuedOnce) {
+                continuedOnce = true;
+                send({ t: 'note', message: `[${row.display_name}] 连接中断（${oneLine(e.message, 90)}），携带已输出内容自动续写…` });
+                step({ type: 'note', message: `${row.display_name} 连接中断，已自动续写` });
+                if (e.partial.reasoning) upstreamMsgs.push({ role: 'assistant', content: `[上轮思考过程（被连接中断截断，未完成）]\n${e.partial.reasoning}` });
+                if (e.partial.content) {
+                  allText += (allText ? '\n' : '') + e.partial.content;
+                  upstreamMsgs.push({ role: 'assistant', content: `[上轮已输出正文（被截断）]\n${e.partial.content}` });
+                }
+                upstreamMsgs.push({ role: 'user', content: continuePromptDrop });
+                continue;
+              }
               throw e;
             }
             logUsage(row, r0.usage);
@@ -6992,6 +7731,15 @@ const runAgent = async (msgs, rows) => {
               } catch (e) { /* 报用量失败不能拖垮回合 */ }
             }
             genMsSum += r0.genMs || 0;
+            if (r0.aborted && r0.interjected && !controller.signal.aborted) {
+              // 插话：保留已经吐出的半段正文作为 assistant 上文，下一轮顶部会注入用户插话。
+              if (r0.content) {
+                allText += (allText ? '\n\n' : '') + r0.content;
+                step({ type: 'text', text: r0.content });
+                upstreamMsgs.push({ role: 'assistant', content: r0.content });
+              }
+              continue;
+            }
             if (r0.aborted) {
               // 用户手动停止：把本轮已生成的部分内容累积后返回，由上层入库（保留在完整上下文中）
               // 正文为空时把已思考内容并入正文（思考保留进上下文）
@@ -7028,8 +7776,10 @@ const runAgent = async (msgs, rows) => {
             if (r0.reasoning && String(r0.reasoning).trim()) {
               step({ type: 'reason', text: String(r0.reasoning).substring(0, 20000) });
             }
+            let assistantForUpstream = '';
             if (r0.content) {
               const { text: cleaned, changed } = parseTaskTags(r0.content, chatId);
+              assistantForUpstream = cleaned;
               // 段间空一行：单换行会被 marked 当成同一段的续行，重进会话整段一起渲染时才会粘连。
               // （流式时每一段是独立渲染的 —— timeline 里一条 text 条目一次 marked，所以以前看不出问题。）
               allText += (allText ? '\n\n' : '') + cleaned;
@@ -7049,6 +7799,12 @@ const runAgent = async (msgs, rows) => {
             }));
             const fromText = textCalls.length > 0 && calls.length === 0;
             if (fromText) calls = textCalls.map((c, i) => ({ id: `text_${iter}_${i}`, name: c.name, rawArgs: JSON.stringify(c.args || {}) }));
+
+            // 插话到达时宁可丢掉尚未执行的工具调用，也不让用户再等一轮工具。
+            if (interjectPending && !controller.signal.aborted) {
+              if (assistantForUpstream) upstreamMsgs.push({ role: 'assistant', content: assistantForUpstream });
+              continue;
+            }
 
             if (calls.length === 0) {
               // 只有思考、没有正文也没有工具调用（部分思考模型的行为）：
@@ -7085,8 +7841,8 @@ const runAgent = async (msgs, rows) => {
             // 放在这里还有一个硬好处：此刻 upstreamMsgs 尾巴上还没有「带 tool_calls 的 assistant 消息」
             // （下一条语句才 push），压缩换基底不会把待配对的工具调用切掉 —— 那会被上游 400 拒包。
             if (await maybeAutoCompress(row)) {
-              const rebuilt = buildBaseMsgs();
-              upstreamMsgs.splice(1, baseLen, ...rebuilt);
+              const rebuilt = buildBaseMsgs(userMsgId);
+              upstreamMsgs.splice(1, baseLen, ...rebuilt);   // 重建基底跳过本轮部件（尾部 live 那份就是它们）
               baseLen = rebuilt.length;
               // 现场要当场看得见：只 step() 的话要等回合结束入库重载才知道压过（#157 定的「先压缩要可见」）
               send({ t: 'note', message: '上下文已过线：先压缩一轮，再执行这批工具调用' });
@@ -7173,7 +7929,7 @@ const runAgent = async (msgs, rows) => {
                 for (const p of pre) { send({ t: 'tool', name: p.nm, args: p.ar }); step({ type: 'tool', name: p.nm, args: p.ar }); }
                 send({ t: 'note', message: `${pre.length} 个只读调用并发执行中…` });
                 const results = await Promise.all(pre.map(p => execTool(p.nm, p.ar, cwd, toolHolder,
-                  project ? project.root_path : null, readonlyMode, effectiveApprovalMode(chatId), chatId, askCtx)));
+                  project ? project.root_path : null, readonlyMode, effectiveApprovalMode(chatId), chatId, { ...askCtx, approveSoftSelfKill: true })));
                 for (let i = 0; i < pre.length; i++) {
                   const result = results[i] && typeof results[i] === 'object' ? results[i] : { error: '并发执行未返回结果' };
                   if (result.output) result.output = redactSecrets(result.output);
@@ -7217,8 +7973,10 @@ const runAgent = async (msgs, rows) => {
               const callKey = name + '|' + JSON.stringify(args);
               repeatStreak = callKey === lastCallKey ? repeatStreak + 1 : 1;
               lastCallKey = callKey;
-              if (repeatStreak >= repeatBreak) {
-                const msgText = `检测到重复调用同一操作（${name}）已连续 ${repeatStreak} 次，系统已打断本次任务以避免无意义循环。`;
+              const callTotal = (callCounts.get(callKey) || 0) + 1;
+              callCounts.set(callKey, callTotal);
+              if (repeatBreakOn && (callTotal >= repeatBreak || repeatStreak >= repeatBreak)) {
+                const msgText = `检测到重复调用同一操作（${name}）本回合已 ${callTotal} 次（连续 ${repeatStreak} 次），系统已打断本次任务以避免无意义循环。`;
                 send({ t: 'tool', name, args });
                 send({ t: 'tool_result', name, output: null, error: msgText, open: true });
                 step({ type: 'tool', name, args });
@@ -7232,7 +7990,7 @@ const runAgent = async (msgs, rows) => {
               // 审批门:越界/敏感/危险操作需要用户裁决(bypass 自动放行；「始终允许」过的目标直接放行)
               const approvalTarget = (() => {
                 if (name === 'run_command') return { kind: 'cmd', value: String(args.command || '') };
-                if (args && typeof args.path === 'string') return { kind: 'path', value: path.resolve(cwd, args.path) };
+                if (args && typeof args.path === 'string') return { kind: 'path', value: resolveInCwd(cwd, args.path) };
                 return null;
               })();
               const alwaysOk = approvalTarget && isAlwaysAllowed(chatId, approvalTarget.kind === 'path' ? 'path' : 'cmd', approvalTarget.value);
@@ -7240,7 +7998,18 @@ const runAgent = async (msgs, rows) => {
               // 把结论传给同步的 decideApproval2。黑名单仍在它之前生效。
               const cuPre = cuse.isCuTool(name) ? await cuse.resolveGate(chatId, name, args) : null;
               // 权限规则与审批模式判定：黑名单永远优先于「始终允许」（否则被禁的命令一旦点过始终允许就永久放行）
-              const dec = decideApproval2(chatId, name, args, cwd, project ? project.root_path : null, bypass || alwaysOk, cuPre);
+              let dec = decideApproval2(chatId, name, args, cwd, project ? project.root_path : null, bypass || alwaysOk, cuPre);
+              /* 高危：命令按同名可执行文件杀进程（node.exe 之类），而 KHarness 自己就是它。
+                 这一类**不接受 bypass**：FULL / 自动放行也必须让用户看一眼再点。
+                 （能明确指向自己的那些更早就在 execTool 里直接拒了，到不了这里。） */
+              if (!dec.denied) {
+                const sk = selfguard.inspectSelfKill(args && args.command);
+                if (sk && sk.level === 'soft') {
+                  dec = { need: true, level: 'red', isHigh: true, reason: '高危：' + sk.why };
+                } else if (sk && sk.level === 'hard') {
+                  dec = { denied: '已拒绝：' + sk.why + '。KHarness 正在为当前对话服务。' };
+                }
+              }
               // 黑名单命中：不执行、不审批，直接把拒绝原因回给 AI 换方案
               if (dec.denied) {
                 send({ t: 'tool_result', name, output: null, error: dec.denied, open: true, path: null, new_file: false });
@@ -7288,7 +8057,7 @@ const runAgent = async (msgs, rows) => {
                 const decision = await decisionPromise;
                 if (!decision.allow) {
                   const msgText = decision.timeout ? '审批超时,用户未响应,操作被拒绝' : '用户拒绝执行该操作。请尊重用户决定,不要重复尝试。';
-                  const deniedPath = (name === 'write_file' || name === 'edit_file') ? path.resolve(cwd, String(args.path || '')) : null;
+                  const deniedPath = (name === 'write_file' || name === 'edit_file') ? resolveInCwd(cwd, args.path || '') : null;
                   send({ t: 'tool_result', name, output: null, error: msgText, open: true, diff: null, path: deniedPath, new_file: false });
                   step({ type: 'result', name, output: null, error: msgText, open: true, diff: null, path: deniedPath, new_file: false });
                   feedResult(call, msgText);
@@ -7302,7 +8071,7 @@ const runAgent = async (msgs, rows) => {
               }
               // 前台命令开始执行：通知前端点亮「判定超时」按钮（结束时置 null）
               if (name === 'run_command') send({ t: 'cmd_running', command: String(args.command || '').substring(0, 200) });
-              result = await execTool(name, args, cwd, toolHolder, project ? project.root_path : null, readonlyMode, effectiveApprovalMode(chatId), chatId, askCtx);
+              result = await execTool(name, args, cwd, toolHolder, project ? project.root_path : null, readonlyMode, effectiveApprovalMode(chatId), chatId, { ...askCtx, approveSoftSelfKill: true });
               if (name === 'run_command') send({ t: 'cmd_running', command: null });
               // 计划工具改完表立刻推给右侧「计划」面板（正文标签那条老兜底路径同样这么推）
               if (plantools.PLAN_NAMES.has(name) && !result.error) send({ t: 'tasks', tasks: getTasks(chatId) });
@@ -7370,8 +8139,8 @@ const runAgent = async (msgs, rows) => {
           if (failed) continue;
           return { reply: allText, steps, used: row };
         }
-        // 全部模型失败
-        noteTurnError(`模型池中所有模型均请求失败${poolFail ? '（最后一个：' + poolFail + '）' : ''}`.substring(0, ERROR_MAX_LEN + 100));
+        // 这个模型这一轮最终失败（不再有「换下一个模型」）
+        noteTurnError(`模型请求失败${poolFail ? '：' + poolFail : ''}`.substring(0, ERROR_MAX_LEN + 100));
         errSent = true;
         return { reply: allText, steps, used: null, usage: usageAcc.rounds ? usageAcc : null, genMs: genMsSum, errorSent: true };
         } catch (e) {
@@ -7463,22 +8232,12 @@ const runAgent = async (msgs, rows) => {
       // 锚点在每一发真实回执处就已经落好了（见请求循环里那段），这里只把「还没入库的输出」
       // 和「生成期整包」清掉 —— 此刻回复已经落库，两者都不该再算。
       if (chatId) clearLivePackage(chatId);
-      // 真实对话也要回写模型表（他点名要的那三条）：
-      //   出了字 → 标可用，latency_ms 用**首字延迟**（请求发出到第一个 SSE 数据块），不再拿整回合时长凑；
-      //   一个字没出就失败/断流 → 标异常（原先标过「可用」的照样改判，未测的也落一条异常）；
-      //   用户自己按停止 ≠ 模型的错，状态一动不动。
-      const upsertModelResult = db.prepare(`
-        INSERT INTO ai_model_results (model_row_id, status, reply, error, latency_ms, tested_at)
-        VALUES (?, ?, NULL, ?, ?, CURRENT_TIMESTAMP)
-        ON CONFLICT(model_row_id) DO UPDATE SET
-          status = excluded.status, reply = NULL, error = excluded.error,
-          latency_ms = excluded.latency_ms, tested_at = CURRENT_TIMESTAMP
-      `);
-      if (!errSent && !turnUnfinished && fullReply.trim() && usedModelRow) {
-        upsertModelResult.run(usedModelRow, 'ok', null, turnTtftMs || turnGenMs || (Date.now() - started));
-      } else if (usedModelRow && !turnAbortedByUser && !fullReply.trim() && (errSent || turnUnfinished)) {
-        upsertModelResult.run(usedModelRow, 'error', turnErrText || '真实对话中未产出任何内容即失败', null);
-      }
+      /* 真实对话**不再**回写模型可用状态（2026-11-30 按用户要求去掉）。
+       * 以前这里会：出了字 → 标可用；一个字没出就失败/断流 → 标异常（连原来「可用」的也改判）。
+       * 结果很烦：上游抽风一次、网络抖一下，模型列表里就多一条「失效」，而它其实好好的；
+       * 反过来一次侥幸成功又会把真测出问题的模型洗白。
+       * 现在**只有手动测速**（POST /ai/test）会写 ai_model_results。
+       */
       if (!errSent) {
         const usage = chatContextUsage(chatId);
         // usage 为上游返回的真实 token 数（agent 多轮已汇总：completion 累加、prompt/cached 取最大轮）
@@ -7487,7 +8246,7 @@ const runAgent = async (msgs, rows) => {
         // 同一轮里只记第一次，后续工具回喂的续答不会冲掉它。
         // 界面上那格「首字」现在以客户端为准（按下发送 → 第一个包，第七十七轮他重新拍的口径，比这里多一段本机开销），
         // 这个值只在前端没锚点时兜底 + 给模型表「首字延迟」那一列用。
-        send({ t: 'done', latency_ms: Date.now() - started, context_used: usage.used, context_limit: usage.limit, tasks: getTasks(chatId), usage: turnUsage, gen_ms: turnGenMs, ttft_ms: turnTtftMs });
+        send({ t: 'done', cancelled: turnAbortedByUser, latency_ms: Date.now() - started, context_used: usage.used, context_limit: usage.limit, tasks: getTasks(chatId), usage: turnUsage, gen_ms: turnGenMs, ttft_ms: turnTtftMs });
         // 「显示的这个数到底怎么来的」要能当场查：调试板块（LogOutput）里这行就是全部底账。
         // 口径与 opencode / DSH 一致：锚点（真实整发）+ 整包增量，不乘任何缩放系数。
         const sum = usage.anchored
@@ -7537,8 +8296,12 @@ const runAgent = async (msgs, rows) => {
       }
       send({ t: 'error', message: String(msg).substring(0, ERROR_MAX_LEN) });
     } finally {
+      for (const id of documentIds) pasteDocs.drop(id);
       clearInterval(heartbeatTimer);
       if (chatId) clearLiveOut(chatId);   // 兜住 aborted / 提前 return 的路径：实时输出计数不该活出这一回合
+      // /insert 注入的那段提示词也只活在这一回合：下一轮重建 base 时它已经不在了，
+      // 留着会让用量凭空多出一截（而且永远不消失）。
+      if (chatId) clearInsertedTokens(chatId);
       if (chatId) liveTurnChats.delete(Number(chatId));
       // 放行等在这一轮结束上的调用方（撤回）：必须先 finish 再删记录，
       // 否则竞态里后来者拿不到句柄、也就等不到 signal。
@@ -7689,6 +8452,20 @@ router.patch('/chats/:id/settings', wrap((req, res) => {
   // context_window 才是拿来算百分比的分母。以前只回一个「生效值」，而那个值在撞过墙之后
   // 已经被实测天花板封顶 —— 你敲 100 万、输入框回头显示 478,320，等于把你的设置改小了。
   const w = resolveContextWindow(id);
+  // 配置变更也要广播：手机端 / 另一台电脑改了模型、审批、上下文之后，
+  // 这一端不该等「重进会话」才看到（主人报的「改完不实时」就是这条缺的）。
+  try {
+    const after = db.prepare(`SELECT c.id, c.title, c.model_row_id, c.context_limit, c.approval_mode, c.plan_mode, c.agent_mode, c.readonly, c.thinking_level, c.cwd, m.display_name AS model_name
+      FROM ai_chats c LEFT JOIN ai_models m ON c.model_row_id = m.id WHERE c.id = ?`).get(id);
+    if (after) {
+      aibroadcast.emit({
+        chat_id: id,
+        evt: { t: 'config', chat_id: id, chat: after, approval_effective: effectiveApprovalMode(id) },
+        from: String(req.headers['x-kh-client'] || ''),
+      });
+      console.log('[config-bc] 已广播 chat=' + id + ' from=' + String(req.headers['x-kh-client'] || ''));
+    }
+  } catch (e) { console.warn('[config-bc] 失败', e && e.message); }
   ok(res, { context_effective: w.configured, context_window: w.limit, context_source: w.source }, '会话配置已保存');
 }));
 
@@ -7780,8 +8557,17 @@ router.post('/chats', wrap(async (req, res) => {
       cwd = path.resolve(project.root_path); // 项目会话初始 cwd = 项目根
     }
   }
-  const modelRowId = parseInt(req.body?.model_row_id);
-  if (!(Number.isInteger(modelRowId) && modelRowId > 0)) return fail(res, 400, '未指定模型');
+  let modelRowId = parseInt(req.body?.model_row_id);
+  // 手机端在项目下/自由新建会话时拿不到「当前模型」（列表页没有会话上下文），原来这里硬要一个
+  // model_row_id 就直接 400 —— 表现就是「手机上新建会话点了没反应 / 弹个未指定模型」。
+  // 兜底顺序：最近一条会话用的模型 → 库里第一个模型。电脑端照旧传自己的选择，行为不变。
+  if (!(Number.isInteger(modelRowId) && modelRowId > 0)) {
+    const recent = db.prepare('SELECT model_row_id FROM ai_chats WHERE model_row_id IS NOT NULL AND model_row_id > 0 ORDER BY updated_at DESC LIMIT 1').get();
+    modelRowId = Number(recent?.model_row_id)
+      || Number(db.prepare('SELECT id FROM ai_models ORDER BY id ASC LIMIT 1').get()?.id)
+      || 0;
+  }
+  if (!(Number.isInteger(modelRowId) && modelRowId > 0)) return fail(res, 400, '未指定模型（库里还没有任何可用模型）');
   if (!db.prepare('SELECT id FROM ai_models WHERE id = ?').get(modelRowId)) return fail(res, 404, '模型不存在');
   // 不挂项目的「远端自由会话」：直接指定 remote_id，cwd 用那台机器的起始目录（没填就用家目录）
   if (!remoteId && Number.isInteger(parseInt(req.body?.remote_id)) && parseInt(req.body.remote_id) > 0) {
@@ -7796,6 +8582,14 @@ router.post('/chats', wrap(async (req, res) => {
   const r = db.prepare('INSERT INTO ai_chats (user_id, model_row_id, title, project_id, cwd, plan_mode, context_limit, remote_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
     .run(1, modelRowId, title, projectId, cwd, initPlan, 0, remoteId);
   const chat = db.prepare('SELECT id, title, project_id, model_row_id, remote_id FROM ai_chats WHERE id = ?').get(Number(r.lastInsertRowid));
+  // 新建会话也要广播：另一端（手机/另一台电脑）的列表应该立刻多出一条
+  try {
+    aibroadcast.emit({
+      chat_id: chat.id,
+      evt: { t: 'chat_created', chat_id: chat.id, chat },
+      from: String(req.headers['x-kh-client'] || ''),
+    });
+  } catch (e) { /* 广播失败不影响创建 */ }
   ok(res, chat);
 }));
 
@@ -7823,6 +8617,62 @@ router.get('/chats/:id/settings', wrap((req, res) => {
 }));
 
 // 载入对话（含全部消息；用户消息中的图片标记由前端渲染）
+// 界面点「加载轨迹」时取单条消息的步骤：折叠掉的老消息靠它补回来（出口同样过瘦身）
+// 界面那颗「上下文用量环」点开后的明细：各部分占多少、各占百分之几。
+// 口径与用量环一致（下一发真正发出去的那一包），只是这里按来源拆开给用户看。
+// 没有数据的那一项返回 null，界面显示「--%」，不写 0%（0 和「不知道」是两回事）。
+// 界面那颗「上下文用量环」点开后的明细。
+//
+// 口径（2026-12-10 修）：**必须与用量环同源**。
+// 之前的实现对库里所有 messages/parts 各算一遍 token —— 那里面包含已经压缩归档的回合、
+// 也包含 pruner 之前的原始大输出，跟「下一发真正发出去的那一包」根本不是一件事，
+// 于是出现了「工具调用 1,603,270 tok / 506%」这种单项比总量还大的账。
+//
+// 现在：直接取 assembleHistoryBase 的装配结果（它和用量环用的是同一份），
+// 装配时按来源累加；再按「used / 估算总和」等比缩放一次，
+// 保证分项加起来正好等于环上那个数字，单项百分比永远 ≤ 100%。
+router.get('/chat/context/breakdown', wrap((req, res) => {
+  const chatId = parseInt(req.query.chat_id);
+  if (!Number.isInteger(chatId) || chatId < 1) return fail(res, 400, '无效的对话ID');
+  const usage = chatContextUsage(chatId);
+
+  let by = {};
+  try { by = (assembleHistoryBase(chatId) || {}).by || {}; } catch (e) { by = {}; }
+  const oh = Math.max(0, Number(usage.overhead) || 0);
+  const bodySum = Object.keys(by).reduce((n, k) => n + (Number(by[k]) || 0), 0);
+  const est = bodySum + oh;
+  const total = Number(usage.used) || 0;
+  // 等比缩放到环上那个数字；两边都是估算/实测混合，比例只是让分项自洽
+  const scale = est > 0 && total > 0 ? total / est : 1;
+  const pick = (v) => (Number(v) > 0 ? Math.round(Number(v) * scale) : null);
+
+  ok(res, {
+    total,
+    limit: usage.limit,
+    basis: usage.basis,
+    history_count: usage.history_count,
+    parts: {
+      user: pick(by.user),
+      assistant: pick(by.assistant),
+      tools: pick(by.tool),
+      subagents: pick(by.subagent),
+      summary: pick(by.summary),
+      system: pick(oh),
+    },
+  });
+}));
+
+router.get('/chats/:id/messages/:mid/steps', wrap((req, res) => {
+  const chatId = parseInt(req.params.id);
+  const mid = parseInt(req.params.mid);
+  if (!Number.isInteger(chatId) || chatId < 1 || !Number.isInteger(mid) || mid < 1) return fail(res, 400, '无效的 ID');
+  const row = db.prepare('SELECT steps_json FROM ai_chat_messages WHERE id = ? AND chat_id = ?').get(mid, chatId);
+  if (!row) return fail(res, 404, '消息不存在');
+  let steps = [];
+  try { steps = JSON.parse(row.steps_json || '[]'); } catch (e) { steps = []; }
+  ok(res, { steps: Array.isArray(steps) ? steps : [] });
+}));
+
 router.get('/chats/:id', wrap((req, res) => {
   const id = parseInt(req.params.id);
   if (!Number.isInteger(id) || id < 1) return fail(res, 400, '无效的对话ID');
@@ -7842,28 +8692,18 @@ router.get('/chats/:id', wrap((req, res) => {
   // 之前这条 SELECT 压根没带 approval_mode，前端只能退回 localStorage → 「显示一个值、按另一个值判」就是这么来的。
   chat.approval_mode = String(chat.approval_mode || '');
   chat.approval_effective = effectiveApprovalMode(id);
-  const messages = db.prepare(`
-    SELECT msg.id, msg.role, msg.content, msg.reasoning, msg.steps_json, msg.unfinished, msg.created_at, msg.speaker, msg.usage_json, am.display_name AS model_name
-    FROM ai_chat_messages msg LEFT JOIN ai_models am ON msg.model_row_id = am.id
-    WHERE msg.chat_id = ? ORDER BY msg.id ASC
-  `).all(id);
-  // 旧版消息 content 尾巴烧着 "[工具调用记录]\n▶ ...",剥离后仅保留 AI 正文,
-  // 工具调用均以 steps 呈现(新版)或不再展示(旧版)
-  for (const m of messages) {
-    if (m.role === 'assistant') m.content = stripLegacyToolLog(m.content);
-    if (typeof m.steps_json === 'string' && m.steps_json) {
-      try { m.steps = JSON.parse(m.steps_json); } catch (e) { m.steps = null; }
-    }
-    delete m.steps_json;
-    // 本轮 token 明细：右栏那四格与消息上那颗「入 · 出」都读它（以前只活在内存里，刷新就没）
-    if (typeof m.usage_json === 'string' && m.usage_json) {
-      try { m.usage = JSON.parse(m.usage_json); } catch (e) { m.usage = null; }
-    } else {
-      m.usage = null;
-    }
-    delete m.usage_json;
-  }
-  ok(res, { chat, messages, usage: chatContextUsage(id), tasks: getTasks(id) });
+  // 分页：长会话一次全量返回会让手机端解析到转圈（几百条消息 + steps_json 解出来更重）。
+  //   ?limit=N        只要最近 N 条（仍按时间正序返回，界面不用自己反转）
+  //   ?before=<msgId> 往前翻，取比它更早的 N 条
+  // 不带 limit 时保持原样全量返回，电脑端那些调用方一行都不用改。
+  const limitRaw = parseInt(req.query.limit);
+  const limit = Number.isInteger(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 500) : 0;
+  const before = parseInt(req.query.before) || 0;
+  const historyOnly = before > 0 && limit > 0 && req.query.history_only === '1';
+  const { messages, hasMore } = readHistoryPage(db, id, { limit, before });
+  // 显式的历史分页请求只需要消息与游标，不同步重算整条会话的上下文。
+  if (historyOnly) return ok(res, { messages, has_more: hasMore });
+  ok(res, { chat, messages, has_more: hasMore, usage: chatContextUsage(id), tasks: getTasks(id) });
 }));
 
 // 删除对话（连同消息与任务先快照进回收站，再真删 —— 这样「恢复」才有东西可恢复）
@@ -7872,6 +8712,14 @@ router.delete('/chats/:id', wrap((req, res) => {
   if (!Number.isInteger(id) || id < 1) return fail(res, 400, '无效的对话ID');
   const trashId = db.transaction(() => trashStore.trashChat(id))();
   if (!trashId) return fail(res, 404, '对话不存在');
+  // 删除要广播：另一端正开着这条会话时，不通知它就还能继续往里发（然后 404）
+  try {
+    aibroadcast.emit({
+      chat_id: id,
+      evt: { t: 'chat_deleted', chat_id: id, trash_id: trashId },
+      from: String(req.headers['x-kh-client'] || ''),
+    });
+  } catch (e) { /* 广播失败不影响删除 */ }
   ok(res, { trash_id: trashId }, '删除成功，可在回收站恢复');
 }));
 
@@ -8075,35 +8923,56 @@ router.get('/usage/summary', wrap((req, res) => {
 
 // ---------- 技能管理（自定义技能导入/删除） ----------
 router.get('/skills', wrap((req, res) => {
-  ok(res, listSkills().map(s => ({ name: s.name, description: s.description, custom: !!s.custom, body_len: s.body.length, body: s.body })));
+  ok(res, listSkills().map(s => ({
+    name: s.name,
+    description: s.description,
+    custom: !!s.custom,
+    // 来源：内置 / 自定义（<数据目录>/skills）/ 外部（~/.agents/skills 等主流目录）
+    source: s.source || '内置',
+    source_dir: s.source_dir || '',
+    // 目录形态（SKILL.md + references/*.md）才有；前端据此显示「附件数」并可展开
+    has_dir: !!s.dir,
+    // 「包 + 子技能」结构：parent 是入口技能名，children 是它带的子技能
+    parent: s.parent || '',
+    children: s.children || [],
+    key: s.key,
+    standard: s.standard,
+    diagnostics: s.diagnostics,
+    body_len: s.body.length,
+    body: s.body,
+  })));
 }));
 
 router.post('/skills', wrap((req, res) => {
-  const raw = String(req.body?.content || '');
-  if (!raw.trim()) return fail(res, 400, '技能内容不能为空');
-  if (raw.length > 200 * 1024) return fail(res, 400, '技能文件过大（上限 200KB）');
-  // 名字由用户在导入弹窗里定（默认给去掉 .md 后缀的文件名），这里只负责把它夹成安全文件名
-  const wanted = String(req.body?.name || req.body?.filename || '').trim().replace(/\.md$/i, '');
-  const safe = wanted.replace(/[^\w\u4e00-\u9fff.-]/g, '_').replace(/^[._]+/, '').substring(0, 60);
-  if (!safe) return fail(res, 400, '技能名要用字母、数字或中文，别以 . _ 开头');
-  const file = path.join(SKILLS_CUSTOM_DIR, `${safe}.md`);
-  if (!path.resolve(file).startsWith(path.resolve(SKILLS_CUSTOM_DIR))) return fail(res, 400, '非法文件名');
-  const exists = fs.existsSync(file);
-  if (exists && req.body?.overwrite !== true) {
-    return res.status(409).json({ code: 409, message: `已有一个叫「${safe}」的自定义技能，换个名字或确认覆盖`, data: { exists: true } });
-  }
+  const skill = prepareSkillImport(req.body || {});
+  if (skill.error) return fail(res, 400, skill.error);
+  const dir = path.join(SKILLS_CUSTOM_DIR, skill.name);
+  const file = path.join(dir, 'SKILL.md');
   fs.mkdirSync(SKILLS_CUSTOM_DIR, { recursive: true });
-  fs.writeFileSync(file, raw, 'utf8');
-  const parsed = parseSkillFile(file, raw);
-  ok(res, { name: parsed.name, file, overwrote: exists }, exists ? `技能「${parsed.name}」已覆盖导入` : `技能「${parsed.name}」已导入`);
+  try { fs.mkdirSync(dir); } catch (e) { if (e.code !== 'EEXIST') throw e; }
+  if (!fs.lstatSync(dir).isDirectory()) return fail(res, 409, '技能目录不可用。');
+  const existing = fs.lstatSync(file, { throwIfNoEntry: false });
+  const legacy = fs.lstatSync(path.join(SKILLS_CUSTOM_DIR, `${skill.name}.md`), { throwIfNoEntry: false });
+  if ((existing && !existing.isFile()) || ((existing || legacy?.isFile()) && req.body?.overwrite !== true)) {
+    return res.status(409).json({ code: 409, message: '同名技能已存在。', data: { exists: existing ? existing.isFile() : true } });
+  }
+  // 原子替换入口，不清理原有 references、assets 或 scripts。
+  const tmp = path.join(dir, '.skill-' + crypto.randomUUID() + '.tmp');
+  try {
+    fs.writeFileSync(tmp, skill.text, { flag: 'wx', encoding: 'utf8' });
+    if (existing) fs.renameSync(tmp, file);
+    else fs.linkSync(tmp, file);
+  } finally { fs.rmSync(tmp, { force: true }); }
+  ok(res, { name: skill.name, file, overwrote: !!existing }, '技能已保存为标准 SKILL.md。');
 }));
 
 router.delete('/skills/:name', wrap((req, res) => {
-  const name = String(req.params.name || '').replace(/[^\w\u4e00-\u9fff.-]/g, '_');
-  const file = path.join(SKILLS_CUSTOM_DIR, `${name}.md`);
-  if (!file.startsWith(SKILLS_CUSTOM_DIR) || !fs.existsSync(file)) return fail(res, 404, '自定义技能不存在（内置技能不可删除）');
-  fs.unlinkSync(file);
-  ok(res, null, '已删除');
+  const name = String(req.params.name || '');
+  const matches = readSkillEntries(SKILLS_CUSTOM_DIR).filter(({ file, dir }) => dir ? path.basename(dir) === name : path.basename(file, path.extname(file)) === name);
+  const found = matches.find(e => e.dir) || matches[0];
+  if (!found) return fail(res, 404, '未找到可删除的自定义技能。');
+  fs.unlinkSync(found.file);
+  ok(res, null, '技能入口已移除。');
 }));
 
 // ---------- 轨迹检索（Tracing 搜索） ----------
@@ -8465,6 +9334,7 @@ module.exports._internal = {
   appendChatPart, appendToolResultPart, loadChatParts, pruneToolParts, replayTurnParts,
   readFileWindow, READ_FILE_MAX_LINES, execTool,
   COMPRESS_KEEP_FLOOR, COMPRESS_KEEP_TOKENS, compressKeepCount, compressChat, IMAGE_TOKEN_ESTIMATE,
+  upstreamTimeoutRetryMax, isUpstreamTimeout,
   resolveThinkingVariant,
   HISTORY_MAX_MESSAGES, SUMMARY_TRANSCRIPT_CHARS, SUMMARY_PER_MSG_CHARS, SUMMARY_HEADINGS,
 };
