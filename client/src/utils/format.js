@@ -19,7 +19,7 @@ const math = {
     const parens = src.startsWith('\\(');
     const dollar = src.startsWith('$') && !block;
     if (!block && !parens && !dollar) return;
-    if (dollar && /^\$[\s\d$]/.test(src)) return;
+    if (dollar && /^\$[\s$]/.test(src)) return;
     const start = dollar ? 1 : 2;
     const closer = dollar ? '$' : parens ? '\\)' : src[0] === '$' ? '$$' : '\\]';
     // Bound scanning and KaTeX work on incomplete/massive stream fragments.
@@ -28,6 +28,8 @@ const math = {
       if (src.startsWith(closer, i)) {
         const tex = src.slice(start, i);
         if (!tex.trim() || (dollar && (/\s$/.test(tex) || /[\d$]/.test(src[i + 1] || '')))) return;
+        // Preserve currency in prose, without dropping numeric expressions such as $2x+1$.
+        if (dollar && /^\d/.test(tex) && !/^[\d.,]+(?:[A-Za-z][\w]*|\s*[+*/^_=<>-]|\[A-Za-z])/.test(tex)) return;
         return { type: 'khMath', raw: src.slice(0, i + closer.length), tex, block };
       }
       if (src[i] === '\\') i++;
@@ -45,6 +47,9 @@ function renderCode(code, lang) {
   // 这里只留一个带源码的容器，渲染失败就永远是那段源码，不会出现空白块。
   // 判的是**原始 infostring**：normalizeLang 不认识的都归成 ''（→ 显示成 text），
   // 拿归一化后的值去比 mermaid 永远不成立（第一版就是这么错的，测试才抓出来）。
+  if (raw === 'math') {
+    return math.renderer({ raw: code, tex: code.trim(), block: true });
+  }
   if (raw === 'mermaid') {
     // 源码只放在容器内的 <pre> 里，不走 data-* —— DOMPurify 会把自定义属性剥掉，
     // 到那时图永远画不出来、还表现为「mermaid 没装好」，很难查（第一版就栽在这）。

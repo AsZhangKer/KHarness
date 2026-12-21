@@ -1,0 +1,84 @@
+.manage-workspace { display:grid; min-width:0; gap:16px; color:var(--text); font-size:13px; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+.manage-workspace h3,.manage-workspace p { margin:0; }
+.manage-workspace h3 { font-size:16px; }
+.manage-workspace header p,.manage-workspace small,.manage-workspace .manage-choices p,.manage-workspace dd { color:var(--text-2); }
+.manage-workspace p { line-height:1.65; }
+.manage-workspace small { font-size:12px; }
+.manage-line { display:flex; flex-wrap:wrap; align-items:center; gap:8px; min-width:0; }
+.manage-line .stretch,.manage-line header > div { flex:1 1 140px; min-width:0; }
+.manage-workspace header { justify-content:space-between; gap:16px; }
+.manage-workspace header p { margin-top:4px; }
+.manage-workspace .filters input[type=search] { flex:1 1 184px; min-width:0; }
+.manage-record { padding:12px 0; }
+.manage-title { display:grid; text-align:left; gap:4px; border:0; background:none; color:inherit; padding:0; cursor:pointer; }
+.manage-title:hover b { text-decoration:underline; text-underline-offset:3px; }
+.manage-workspace summary { cursor:pointer; }
+.manage-workspace summary small { margin-left:8px; }
+.manage-detail { min-width:0; background:var(--bg-elev); padding:16px; margin-top:8px; border-radius:var(--radius-sm); display:grid; gap:8px; justify-items:start; }
+.manage-detail .manage-line,.manage-detail pre,.manage-detail .manage-form { width:100%; }
+.manage-form { display:grid; min-width:0; justify-items:start; gap:12px; }
+.manage-form label { display:grid; gap:8px; width:100%; }
+.manage-form .manage-line label { width:auto; }
+.manage-form textarea { height:auto; resize:vertical; width:100%; }
+.manage-workspace .bad { color:var(--danger); }
+.manage-workspace pre { max-width:100%; margin:0; white-space:pre-wrap; user-select:text; max-height:240px; overflow:auto; }
+.manage-workspace dd { margin:0 0 8px; }
+.manage-workspace code { user-select:text; }
+.manage-empty { text-align:center; padding:32px 8px; color:var(--text-2); }
+.manage-workspace button:disabled { opacity:.55; cursor:not-allowed; }
+
+/* 同一层级的卡片共用一个表面。配色只从主题/界面风格的令牌读取。 */
+:root:where(:not([data-theme='endfield'])) {
+  --manage-surface: var(--codex-panel, var(--bg-elev));
+  --manage-control: color-mix(in srgb, var(--manage-surface) 90%, var(--text));
+  --manage-control-line: color-mix(in srgb, var(--text) 24%,transparent);
+}
+:root[data-ui-style='quiet']:not([data-theme='endfield']) { --manage-surface: var(--bg-panel); }
+:root:not([data-theme='endfield']) .page .pane-wrap > section.card[data-tab],
+:root:not([data-theme='endfield']) .page .model-workspace > section.card.model-surface {
+  border:0; border-radius:var(--radius); background:var(--manage-surface); box-shadow:none;
+}
+:root:not([data-theme='endfield']) .page .pane-wrap > section.card[data-tab='privacy'] { background:transparent; padding-inline:0; }
+/* 胶囊控件已有边缘，表单行不再额外画一条贴着输入框的直线。 */
+:root[data-ui-style='codex']:not([data-theme='endfield']) .page .pane-wrap > section.card[data-tab] .form > :is(.field,.appearance-option) {
+  box-shadow:none;
+}
+
+:root:not([data-theme='endfield']) :is(.page.usage-page,.page .manage-workspace,.page .manage-pane) :is(.k-btn:not(.primary):not(.danger)) {
+  color:var(--text); background:var(--manage-control); border:1px solid var(--manage-control-line); border-radius:8px;
+}
+:root:not([data-theme='endfield']) :is(.page.usage-page,.page .manage-workspace,.page .manage-pane) :is(.k-btn:not(.primary):not(.danger)):not(:disabled):hover {
+  background:color-mix(in srgb,var(--manage-control) 90%,var(--text)); border-color:color-mix(in srgb,var(--text) 40%,transparent);
+}
+:root:not([data-theme='endfield']) :is(.page.usage-page,.page .manage-workspace,.page .manage-pane) .k-btn.bad { color:var(--danger); }
+/* 单行输入、按钮和下拉走同一轮廓；文本编辑区和卡片不属于胶囊控件。 */
+:root:not([data-theme='endfield']) :is(.page.usage-page,.page:has(.pane-wrap),.page:has(.model-workspace))
+  :is(input.k-input,input.nu-input,.k-dd-trigger,.k-btn,.btn):not([type='checkbox']):not([type='range']):not([type='file']) {
+  border-radius:var(--radius-pill); corner-shape:round;
+}
+:root:not([data-theme='endfield']) :is(.page.usage-page,.page:has(.pane-wrap),.page:has(.model-workspace))
+  :is(input.k-input,input.nu-input,.k-dd-trigger):not([type='checkbox']):not([type='range']):not([type='file']) {
+  border-color:var(--manage-control-line); color:var(--text);
+}
+:root:not([data-theme='endfield']) :is(.page.usage-page,.page:has(.pane-wrap),.page:has(.model-workspace))
+  :is(input.k-input,input.nu-input):not([type='checkbox']):not([type='range']):not([type='file']) { padding-inline:14px; }
+:root:not([data-theme='endfield']) .page .manage-workspace .k-btn[role='switch'][aria-checked='true'] {
+  background:color-mix(in srgb,var(--accent) 14%,var(--manage-control));
+  border-color:color-mix(in srgb,var(--accent) 54%,transparent);
+}
+.manage-workspace .k-btn[role='switch']::before {
+  content:''; width:6px; height:6px; border-radius:100%; background:var(--text-3);
+}
+.manage-workspace .k-btn[role='switch'][aria-checked='true']::before { background:var(--ok); }
+.manage-workspace .manage-title b::after { content:'›'; margin-left:6px; color:var(--text-2); display:inline-block; transition:transform 140ms ease; }
+.manage-workspace .manage-title[aria-expanded='true'] b::after { transform:rotate(90deg); }
+.manage-workspace .manage-views { gap:8px; }
+:root:not([data-theme='endfield']) .page .manage-workspace .view-control[aria-pressed='true'] { background:color-mix(in srgb,var(--accent) 16%,var(--manage-control)); border-color:var(--accent); }
+.manage-content,.manage-workspace .manage-detail,.manage-workspace details[open] > form { animation:manage-in 180ms var(--ease) both; }
+@keyframes manage-in { from { opacity:0; transform:translateY(4px); } }
+@media (prefers-reduced-motion:reduce) { .manage-content,.manage-workspace .manage-detail,.manage-workspace details[open] > form { animation:none; } }
+
+:root[data-ui-style='codex'] :is(.page.usage-page,.page:has(.pane-wrap),.page:has(.model-workspace))
+  :is(input.k-input,input.nu-input,.k-dd-trigger,.k-btn:not(.primary):not(.danger):not(.bad)) {
+  border-color:transparent;
+}

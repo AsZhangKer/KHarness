@@ -87,3 +87,15 @@ button code {
   -webkit-user-select: text;
   user-select: text;
 }
+
+/* 调试开关只解除 KHarness 界面的选择限制，不改变外部网页或隐私权限。 */
+html[data-copy-unlocked],
+html[data-copy-unlocked] * {
+  -webkit-user-select: text !important;
+  user-select: text !important;
+}
+
+/* 窗口品牌的文字也能选；空白处仍可拖动窗口。 */
+html[data-copy-unlocked] .kh-winbar .wb-brand strong {
+  -webkit-app-region: no-drag;
+}

@@ -89,7 +89,7 @@ describe('定时任务指定执行器会话', () => {
   });
 
   it('远程项目：新聊天任务把远程 project_id 传给聊天接口', async () => {
-    const hostId = Number(db.prepare("INSERT INTO ai_remote_hosts (name, host, port, username, auth, secret) VALUES ('远端', '203.0.113.9', 22, 'dev', 'password', 'x')").run().lastInsertRowid);
+    const hostId = Number(db.prepare("INSERT INTO ai_remote_hosts (name, host, port, username, auth, secret) VALUES ('远端', '10.0.0.9', 22, 'dev', 'password', 'x')").run().lastInsertRowid);
     const rpid = Number(db.prepare("INSERT INTO projects (name, root_path, remote_id) VALUES ('远程项目', '/srv/remote', ?)").run(hostId).lastInsertRowid);
     const modelId = db.prepare("SELECT id FROM ai_models WHERE model_id = 'task-model'").get().id;
     const tid = db.prepare(`INSERT INTO scheduled_tasks

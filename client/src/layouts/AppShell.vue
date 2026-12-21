@@ -101,7 +101,7 @@ onMounted(() => { relayStore.load(); });
 watch(() => relayStore.state.enabled, () => nextTick(() => measureNavPill()));
 
 function isActive(item) {
-  if (item.to === '/models') return route.path === '/models';
+  if (item.to === '/models/manage' && route.path === '/models') return true;
   return route.path.startsWith(item.to);
 }
 

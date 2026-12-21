@@ -72,6 +72,9 @@ function rows() {
 }
 
 async function openDialog(host) {
+  const providers = [...host.querySelectorAll('nav[aria-label="模型管理分类"] button')].find(b => b.textContent.trim() === '提供商');
+  providers?.click();
+  await wait();
   const btn = [...host.querySelectorAll('button')].find((b) => b.textContent.trim() === '管理模型');
   btn.click();
   await wait();

@@ -14,6 +14,8 @@ const readline = require('readline');
 const { URL } = require('url');
 const { db } = require('../database');
 const toolgate = require('./toolgate');
+const { inlineImage } = require('./shotfeed');
+const { MAX_IMAGES_PER_REQUEST } = require('./protocols');
 
 const PROTOCOL_VERSION = '2025-06-18';
 const CLIENT_INFO = { name: 'KHarness', version: '1.0.0' };
@@ -261,17 +263,28 @@ function capText(s) {
   return t.length > RESULT_CAP ? t.slice(0, RESULT_CAP) + `\n…（已截断，共 ${t.length} 字符）` : t;
 }
 
-/** MCP 的 content[] 拍平成给模型看的文本；二进制内容只报存在，不塞 base64 */
-function flattenResult(result) {
+/** 文本和内嵌图片分开走，二进制数据不拼进工具正文或错误日志。 */
+function flattenResult(result, images) {
   const parts = Array.isArray(result && result.content) ? result.content : [];
   const lines = [];
   for (const p of parts) {
     if (!p || typeof p !== 'object') { lines.push(String(p)); continue; }
     if (p.type === 'text') { lines.push(String(p.text ?? '')); continue; }
-    if (p.type === 'image' || p.type === 'audio') { lines.push(`[${p.type} ${p.mimeType || ''} 未渲染]`); continue; }
-    if (p.type === 'resource') {
-      const r = p.resource || {};
-      lines.push(String(r.text ?? `[资源 ${r.uri || ''} 非文本]`));
+    const resource = p.type === 'resource' ? p.resource || {} : null;
+    if (p.type === 'image' || (resource && /^image\//i.test(String(resource.mimeType || '')))) {
+      // EmbeddedResource can carry bytes too; never open or fetch its URI.
+      if (!images) lines.push('[图片未回喂] 当前调用仅显示文本');
+      else if (images.length >= MAX_IMAGES_PER_REQUEST) lines.push(`[图片未回喂] 一次工具结果最多带 ${MAX_IMAGES_PER_REQUEST} 张图`);
+      else {
+        const image = inlineImage(resource ? resource.blob : p.data, resource ? resource.mimeType : p.mimeType);
+        if (image.dataUrl) images.push(image.dataUrl);
+        else lines.push(`[图片未回喂] ${image.note}`);
+      }
+      continue;
+    }
+    if (p.type === 'audio') { lines.push('[音频未回喂]'); continue; }
+    if (resource) {
+      lines.push(String(resource.text ?? `[资源 ${resource.uri || ''} 非文本]`));
       continue;
     }
     if (p.type === 'resource_link') { lines.push(`[资源 ${p.uri || p.name || ''}]`); continue; }
@@ -279,8 +292,8 @@ function flattenResult(result) {
   }
   // 很多 server 会同时回 text 和 structuredContent（同一份内容两种表示），
   // 两份都给模型就是白烧 token —— 有文本就只给文本。
-  if (!lines.length && result && result.structuredContent !== undefined) lines.push(JSON.stringify(result.structuredContent));
-  if (!lines.length && result && result.output !== undefined) lines.push(typeof result.output === 'string' ? result.output : JSON.stringify(result.output));
+  if (!lines.length && !images?.length && result && result.structuredContent !== undefined) lines.push(JSON.stringify(result.structuredContent));
+  if (!lines.length && !images?.length && result && result.output !== undefined) lines.push(typeof result.output === 'string' ? result.output : JSON.stringify(result.output));
   return capText(lines.join('\n').trim());
 }
 
@@ -395,7 +408,7 @@ function disconnect(id, opts = {}) {
   s.pending.clear();
 }
 
-async function callTool(id, mcpToolName, args) {
+async function callTool(id, mcpToolName, args, ctx = {}) {
   let s = live.get(Number(id));
   if (!s || s.status !== 'live') {
     /* 掉线先自愈一次：MCP server 是独立子进程，它会因为 npx 更新、内存、自己崩而退出，
@@ -421,7 +434,9 @@ async function callTool(id, mcpToolName, args) {
     if (result && result.isError) {
       return { error: `MCP 工具 ${mcpToolName} 执行失败：${flattenResult(result) || '未给出原因'}` };
     }
-    const text = flattenResult(result);
+    const images = ctx.testRun ? undefined : [];
+    const text = flattenResult(result, images);
+    if (images?.length) return { output: text || `工具返回 ${images.length} 张图片`, image_data_urls: images };
     return { output: text || '(该工具没有返回内容)' };
   } catch (e) {
     return { error: `调用 MCP 工具 ${mcpToolName} 失败：${String((e && e.message) || e).slice(0, 400)}` };
@@ -518,7 +533,10 @@ function listForUi() {
     env: parseJson(r.env, {}),
     headers: parseJson(r.headers, {}),
     tools: parseJson(r.tools, []),
-    connected: live.has(r.id),
+    // 握手期间也占用 live；持久化的 live 可能属于上一次启动。
+    status: live.get(r.id)?.status || (!r.enabled ? 'off' : r.status === 'live' ? 'offline' : r.status),
+    connected: live.get(r.id)?.status === 'live',
+    last_error: live.get(r.id)?.status === 'connecting' ? '' : r.last_error,
     server_info: (live.get(r.id) || {}).serverInfo || null,
   }));
 }

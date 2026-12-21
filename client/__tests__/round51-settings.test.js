@@ -5,18 +5,25 @@ import path from 'node:path';
 const root = path.resolve(__dirname, '../..');
 const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
 
-describe('设置改版：常规卡片、隐藏实验室、连点版本号开启调试', () => {
+describe('设置改版：常规卡片、实验室、连点版本号开启调试', () => {
   const settings = read('client/src/features/settings/SettingsPage.vue');
   const settingsRoute = read('server/routes/settings.js');
   const debugRoute = read('server/routes/debug.js');
   const computerRoute = read('server/routes/computer.js');
 
-  it('实验室入口隐藏但源码还在；常规页单独有 Computer Use 与图片大小控制卡片', () => {
-    expect(settings).toContain('const SHOW_LAB = false');
+  it('实验室已启用；Agent 有 Computer Use，聊天有图片大小控制', () => {
+    expect(settings).toContain('const SHOW_LAB = true');
     expect(settings).toContain('...(SHOW_LAB ? [{ id: \'lab\', label: \'实验室\' }] : [])');
     expect(settings).toContain('v-if="SHOW_LAB && (tab === \'lab\' || searching)"');
-    expect(settings).toMatch(/data-tab="general" class="card cu-card"/);
-    expect(settings).toMatch(/data-tab="general" class="card">\s*<h3>图片大小控制<\/h3>/);
+    expect(settings).toMatch(/data-tab="agent" class="card cu-card"/);
+    expect(settings).toMatch(/data-tab="chat" class="card">\s*<h3>图片大小控制<\/h3>/);
+  });
+
+  it('工具结果裁剪只在实验室，终末地不再出现为实验开关', () => {
+    const lab = settings.match(/data-tab="lab"[\s\S]*?<\/section>/)?.[0];
+    expect(lab).toContain('prefs.roundFold');
+    expect(settings.match(/:checked="prefs\.roundFold"/g)).toHaveLength(1);
+    expect(settings).not.toContain('endfieldTheme');
   });
 
   it('调试默认隐藏；版本号连点五次且相邻间隔不超过 1 秒才解锁', () => {

@@ -176,6 +176,18 @@ function runner(name, timeoutMs, opts = {}) {
 }
 
 const TOOLS = {
+  browser_lock: {
+    kind: 'builtin', provider: '内置浏览器', category: '浏览器',
+    label: '锁定用户网页操作', source: '内置浏览器', doc: '—', cost: '不消耗积分',
+    description: '手动锁定用户对内置网页的点击、滚轮和键盘操作，直到 browser_unlock 或用户从浏览器底栏解锁。AI 操作不受影响。无需参数。',
+    params: {}, run: runner('browser_lock'),
+  },
+  browser_unlock: {
+    kind: 'builtin', provider: '内置浏览器', category: '浏览器',
+    label: '解锁用户网页操作', source: '内置浏览器', doc: '—', cost: '不消耗积分',
+    description: '解除手动锁定。AI 正在执行的操作仍会临时接管，动作结束后用户可继续操作。无需参数。',
+    params: {}, run: runner('browser_unlock'),
+  },
   browser_open: {
     kind: 'builtin', provider: '内置浏览器', category: '浏览器',
     label: '打开网页',
@@ -257,10 +269,12 @@ const TOOLS = {
   browser_click: {
     kind: 'builtin', provider: '内置浏览器', category: '浏览器',
     label: '点击元素', source: '内置浏览器', doc: '—', cost: '不消耗积分',
-    description: '点击页面上的元素。优先用 browser_snapshot 给的 ref（编号稳定且带可读名字），也可以直接给 CSS 选择器。点击是真实鼠标事件，站点的风控判定与人工点击一致。',
+    description: '点击页面上的元素。优先用 browser_snapshot 的编号或 CSS 选择器；也可用 x、y 指定完整网页视口的坐标（不是侧栏可见区或缩放后的图片坐标）。',
     params: {
       ref: { type: 'string', required: false, desc: '快照里的元素编号，如 "12"' },
       selector: { type: 'string', required: false, desc: 'CSS 选择器' },
+      x: { type: 'number', required: false, desc: '完整网页视口中的水平 CSS 像素坐标，与 y 一起使用' },
+      y: { type: 'number', required: false, desc: '完整网页视口中的垂直 CSS 像素坐标，与 x 一起使用' },
       index: { type: 'number', required: false, desc: '选择器命中多个时取第几个，默认 0' },
     },
     run: runner('browser_click'),
@@ -327,7 +341,7 @@ const TOOLS = {
   browser_screenshot: {
     kind: 'builtin', provider: '内置浏览器', category: '浏览器',
     label: '截图存档', source: '内置浏览器', doc: '—', cost: '不消耗积分',
-    description: '把当前页面截图存成 PNG 文件并返回路径（只截当前视口，不能整页）。需要留证据时用；日常看页面直接 browser_snapshot 就够。',
+    description: '截取完整浏览器视口。侧栏模式下包含未露出的区域，不受侧栏滚动位置影响；网页本身视口外的内容请用 browser_screenshot_full。',
     params: {},
     run: runner('browser_screenshot', 30000),
   },
@@ -349,7 +363,7 @@ const TOOLS = {
   browser_useragent: {
     kind: 'builtin', provider: '内置浏览器', category: '浏览器',
     label: '切换 UA（手机/电脑）', source: '内置浏览器', doc: '—', cost: '不消耗积分',
-    description: '把内置浏览器的 UA 在手机版与电脑版之间切换，并自动重载当前页。**页面按手机版返回内容时用你（模型）主动调这个**：常见于同一个站的手机页/电脑页排版不同、或对方只给移动版渲染出内容。切换会记住（右侧浏览器栏那颗手机/显示器图标就是同一个开关，用户也能手动改）。视口宽度没变，所以有的站仍按宽度断点排版 —— 需要更窄时配合页面缩放或换移动版 URL。',
+    description: '把内置浏览器的 UA 在手机版与电脑版之间切换，并自动重载当前页。**页面按手机版返回内容时用你（模型）主动调这个**：常见于同一个站的手机页/电脑页排版不同、或对方只给移动版渲染出内容。切换会记住（右侧浏览器栏那颗手机/显示器图标就是同一个开关，用户也能手动改）。手机版使用竖屏视口，恢复电脑版时恢复宽屏布局。',
     testArg: 'mode', testHint: 'mobile',
     params: { mode: { type: 'string', required: true, desc: 'mobile 手机版 / desktop 电脑版' } },
     run: runner('browser_useragent', 30000),

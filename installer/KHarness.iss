@@ -15,7 +15,12 @@
 ; 注意这个 d 是「自用测试版」的标志，要和正式版区分开：
 ;   d 版 → pack-prep 带 --dev（version.json 的 packaged:false）→ 界面显示 v1.3.8d、带「调试」板块
 ;   正式版 → pack-prep 不带参数（packaged:true）→ v1.3.8，且安装包文件名不带 d
-#define MyAppVersion "1.5.56"
+#define BaseAppVersion "1.5.65"
+#ifdef DevBuild
+  #define MyAppVersion BaseAppVersion + "d"
+#else
+  #define MyAppVersion BaseAppVersion
+#endif
 #define AppPublisher "KHarness"
 ; 默认相对 .iss 所在目录；也可用 /DUnpackedDir=... 指向独立的打包目录。
 #ifndef UnpackedDir

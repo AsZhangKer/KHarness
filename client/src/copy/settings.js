@@ -11,7 +11,7 @@ export default {
   'settings.shell.customLabel': '自定义 Shell 执行器',
   'settings.shell.customPlaceholder': '可执行文件完整路径',
   'settings.shell.apply': '确认',
-  'settings.shell.note': '自定义路径优先于默认 Shell；路径无效时命令无法执行。',
+  'settings.shell.note': '可填其他 Shell 的完整路径；路径无效不会替换当前执行器。',
 
   'settings.compress.label': '自动压缩阈值（%，10~95，默认 75）',
   'settings.upstreamTimeout.label': '上游响应超时（秒，60~3600，默认 600）',

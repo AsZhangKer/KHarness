@@ -1,5 +1,45 @@
 <template>
   <div class="page">
+    <div v-if="themeState.id !== 'endfield'" class="manage-workspace model-workspace">
+      <header class="manage-line">
+        <div class="stretch"><h1>模型管理</h1><p>{{ models.length }} 个模型 · {{ providers.length }} 个提供商</p></div>
+        <button class="k-btn primary" @click="catalog === 'providers' ? openProvider() : openModel()">{{ catalog === 'providers' ? '新建提供商' : '添加模型' }}</button>
+      </header>
+      <nav class="manage-line manage-views" aria-label="模型管理分类">
+        <button v-for="(label, key) in {models:'模型目录',providers:'提供商',errors:'异常'}" :key="key" class="k-btn sm view-control" :aria-pressed="catalog===key" @click="catalog=key">{{label}}{{key==='errors' ? ` (${errorModels.length})` : ''}}</button>
+      </nav>
+      <section class="card manage-content model-surface" :key="'providers-'+catalog" v-if="catalog==='providers' || (!providers.length && !modelsLoading)">
+        <div class="manage-line filters"><input class="k-input" type="search" v-model="qProvList" aria-label="搜索提供商" placeholder="搜索提供商名称或地址"></div>
+        <article v-for="p in shownProviders" :key="p.id" class="manage-record manage-line">
+          <div class="stretch"><b>{{p.name}}</b><p>{{styleLabel(p.api_style)}} · {{p.model_count ?? 0}} 个模型{{p.proxy_enabled?' · 代理':''}}</p><small>{{p.base_url}}</small></div>
+          <button class="k-btn sm" @click="pullRemote(p)">管理模型</button><button class="k-btn sm" @click="openProvider(p)">编辑</button>
+          <KDropdown :items="providerActions" model-value="" width="155px" @update:model-value="v=>v==='copy'?duplicateProvider(p):removeProvider(p)"><template #trigger>更多</template></KDropdown>
+        </article>
+        <KEmpty v-if="!shownProviders.length" :title="providers.length?'没有匹配结果':'暂无提供商'" />
+        <button v-if="!providers.length && catalog!=='providers'" class="k-btn" @click="openProvider()">新建提供商</button>
+      </section>
+      <section v-if="catalog!=='providers'" :key="catalog" class="card manage-workspace manage-content model-surface">
+        <div class="manage-line filters"><input class="k-input" type="search" v-model="qModel" aria-label="搜索模型" placeholder="搜索模型名称或标识"><input class="k-input" type="search" v-model="qProv" aria-label="按提供商筛选" placeholder="按提供商筛选"><KDropdown :items="SORT_ITEMS" v-model="sortBy" width="140px" /></div>
+        <div class="manage-line"><label class="manage-line stretch"><input class="k-check" type="checkbox" aria-label="选中当前筛选结果" :checked="catalog==='errors'?!!errorModels.length && errorModels.every(m=>sel.includes(m.id)):allSelected" @change="catalog==='errors'?toggleErrorAll($event):toggleAll()">全选匹配项 · 已选 {{sel.length}}</label>
+          <button v-if="sel.length" class="k-btn sm" @click="sel=[]">清除选择</button>
+          <KDropdown :items="moreActions" model-value="" width="195px" @update:model-value="onMore"><template #trigger>批量操作</template></KDropdown>
+          <button class="k-btn sm" @click="toggleView">{{viewMode==='list'?'网格视图':'列表视图'}}</button>
+        </div>
+        <p v-if="modelsLoading && !models.length" role="status">正在读取模型…</p>
+        <KEmpty v-else-if="!catalogModels.length" :title="catalog==='errors'?'没有异常模型':'没有匹配模型'" />
+        <div v-else class="catalog-stack" :class="{'catalog-grid':viewMode==='grid'}">
+          <article v-for="m in catalogModels" :key="m.id" class="manage-record catalog-row" :class="{picked:sel.includes(m.id)}">
+            <div class="manage-line">
+              <input class="k-check" type="checkbox" :aria-label="m.display_name || m.model_id" :checked="sel.includes(m.id)" @change="toggleSel(m.id)">
+              <button class="manage-title stretch" :aria-expanded="modelFocus===m.id" @click="modelFocus=modelFocus===m.id?null:m.id"><b>{{m.display_name || m.model_id}}</b><small>{{m.provider_name || providerName(m.provider_id)}} · {{m.model_id}}</small></button>
+              <small :class="{bad:isBad(m)}">{{m.disabled?'已禁用':isBad(m)?'异常':latText(m)}}</small><button class="k-btn sm" @click="openModel(m)">编辑</button>
+            </div>
+            <div v-if="modelFocus===m.id" class="manage-detail"><small>单价（输入 / 输出 / 缓存）：{{m.price_in ?? '—'}} / {{m.price_out ?? '—'}} / {{m.price_cache ?? '—'}}</small><small>工具风格 {{m.tool_style || 'auto'}} · 上次测试 {{fmtTested(m.tested_at)}}</small><pre v-if="m.error" class="bad">{{m.error}}</pre><div class="manage-line"><button class="k-btn sm" :disabled="testing || oneTesting!=null" @click="testOneModel(m)">{{oneTesting===m.id?'测试中…':'测试连接'}}</button><button class="k-btn sm bad" @click="removeModel(m)">删除模型</button></div></div>
+          </article>
+        </div>
+      </section>
+    </div>
+    <template v-else>
     <header class="page-head">
       <div>
         <h1>模型管理</h1>
@@ -218,6 +258,8 @@
         </div>
       </div>
     </section>
+
+    </template>
 
     <!-- 提供商编辑（含上游协议） -->
     <KModal :open="pOpen" :title="pForm.id ? '编辑提供商' : '新建提供商'" board="panel" tall ef-width="1080" width="620px" @close="pOpen = false" auto-footer ok-text="保存" @ok="saveProvider">
@@ -461,10 +503,16 @@ import KInput from '../../ui/KInput.vue';
 import KEmpty from '../../ui/KEmpty.vue';
 import KDropdown from '../../ui/KDropdown.vue';
 import EfSearch from '../../ui/EfSearch.vue';
+import { themeState } from '../../stores/theme';
+import '../settings/management/workspace.css';
 
 /* 母本胶囊右端圆盘里那两枚图标（与 KModal 的默认 footer 同一份）：
    取消 = 两条 3.6 描边的叉；确认 = 6.7 半径的双弧循环箭。 */
 
+const catalog = ref('models');
+const modelFocus = ref(null);
+const providerActions = [{value:'copy',label:'复制提供商参数'},{value:'delete',label:'删除提供商',danger:true}];
+const catalogModels = computed(() => catalog.value === 'errors' ? errorModels.value : shownModels.value);
 const SORT_ITEMS = [
   { value: 'id', label: '按添加时间' },
   { value: 'name', label: '按名称' },
@@ -1232,6 +1280,18 @@ async function applyManage() {
 </script>
 
 <style scoped>
+.model-workspace h1 { margin:0; font-size:22px; }
+.model-workspace .card { margin:0; }
+.catalog-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr)); gap:8px; }
+.catalog-grid .catalog-row { background:color-mix(in srgb,var(--text) 4%,transparent); padding:16px; border-radius:var(--radius-sm); }
+.model-workspace .model-surface { padding:16px; }
+.model-workspace .model-surface > .filters:first-child { margin-bottom:4px; }
+.catalog-stack { display:grid; gap:4px; }
+.catalog-stack.catalog-grid { gap:8px; }
+.catalog-row { border-radius:10px; padding-inline:12px; transition:background-color 150ms ease, box-shadow 150ms ease; }
+.catalog-row.picked { background:color-mix(in srgb,var(--accent) 13%,transparent); box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 38%,transparent); }
+.catalog-row:not(.picked):hover { background:color-mix(in srgb,var(--text) 6%,transparent); }
+
 .page { padding: 24px 28px 40px; max-width: 1100px; margin: 0 auto; }
 .page-head { display: flex; justify-content: space-between; gap: 16px; margin-bottom: 16px; flex-wrap: wrap; }
 .page-head h1 { margin: 0; font-size: 20px; }

@@ -19,7 +19,7 @@
  * 剩下三处用 Node 内置 fetch 的是 kh→kh 自己的 localhost 转发（sidebar / subagent / supervisor），
  * 没有跨网半死连接问题，故不去动全局 fetch。
  */
-const { Agent, ProxyAgent, setGlobalDispatcher } = require('undici');
+const { Agent, ProxyAgent, Dispatcher, setGlobalDispatcher } = require('undici');
 
 /** 空闲连接最多抱 3 秒；上游说多久都不算数，超过 5 秒一律按 5 秒收 */
 const KEEP_ALIVE_TIMEOUT_MS = 3000;
@@ -63,12 +63,34 @@ function clientOptions(extra = {}) {
 
 let directAgent = new Agent(clientOptions());
 let installed = false;
+let systemProxyUrl = '';
+const local = hostname => hostname === 'localhost' || hostname.endsWith('.localhost') || hostname === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(hostname) || /^\[::ffff:7f[0-9a-f]{2}:/i.test(hostname);
+const systemDispatcher = new class extends Dispatcher {
+  dispatch(opts, handler) {
+    const hostname = new URL(opts.origin).hostname;
+    const target = systemProxyUrl && !local(hostname) ? proxyAgentFor(systemProxyUrl) : directAgent;
+    return target.dispatch(opts, handler);
+  }
+}();
+function refreshDispatcher() {
+  if (installed) setGlobalDispatcher(systemProxyUrl ? systemDispatcher : directAgent);
+}
+function setSystemProxy(url) {
+  const previous = systemProxyUrl;
+  systemProxyUrl = url;
+  if (previous && previous !== url) {
+    const agent = proxyAgents.get(previous);
+    proxyAgents.delete(previous);
+    agent?.close().catch(() => {});
+  }
+  refreshDispatcher();
+}
 
 /** 在 server 启动时调一次（幂等）：没显式传 dispatcher 的请求也走这套空闲策略 */
 function install() {
   if (installed) return directAgent;
   installed = true;
-  setGlobalDispatcher(directAgent);
+  refreshDispatcher();
   return directAgent;
 }
 
@@ -85,7 +107,7 @@ function setUpstreamTimeoutMs(ms) {
   upstreamTimeoutMs = n;
   const oldDirect = directAgent;
   directAgent = new Agent(clientOptions());
-  if (installed) setGlobalDispatcher(directAgent);
+  refreshDispatcher();
   try { oldDirect.close().catch(() => {}); } catch (e) { /* 忽略 */ }
   for (const a of proxyAgents.values()) { try { a.close().catch(() => {}); } catch (e) { /* 忽略 */ } }
   proxyAgents.clear();   // 下次按同一地址建新的，带上新超时
@@ -109,6 +131,7 @@ function proxyAgentFor(proxyUrl) {
 
 module.exports = {
   install,
+  setSystemProxy,
   get directAgent() { return directAgent; },
   proxyAgentFor,
   clientOptions,

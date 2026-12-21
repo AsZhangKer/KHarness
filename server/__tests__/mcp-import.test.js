@@ -79,7 +79,11 @@ describe('MCP 连接换代', () => {
     const second = fakeChild();
     try {
       await mcp.connect(row, { spawnProcess: () => first });
-      await mcp.connect(row, { spawnProcess: () => second });
+      const reconnecting = mcp.connect(row, { spawnProcess: () => second });
+      const ui = () => mcp.listForUi().find(s => s.id === id);
+      expect(ui()).toMatchObject({ status: 'connecting', connected: false, last_error: '' });
+      await reconnecting;
+      expect(ui()).toMatchObject({ status: 'live', connected: true });
       first.emit('exit', 1, null);
       first.emit('error', new Error('旧进程的延迟错误'));
       expect(mcp.live.get(id)?.child).toBe(second);

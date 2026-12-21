@@ -54,9 +54,9 @@ describe('第一批迁移：设置页那几处不许退回硬编码', () => {
   });
 
   it('那几处都走表了', () => {
-    expect(s).toMatch(/\{\{ txt\('settings\.shell\.customLabel'\) \}\}/);
+    expect(s).toMatch(/:label="txt\('settings\.shell\.customLabel'\)"/);
     expect(s).toMatch(/:placeholder="txt\('settings\.shell\.customPlaceholder'\)"/);
-    expect(s).toMatch(/\{\{ txt\('settings\.shell\.apply'\) \}\}/);
+    expect(s).toContain('@focusout="saveShell(shellCustom, true)"');
     expect(s).toMatch(/\{\{ txt\('settings\.shell\.note'\) \}\}/);
     expect(s).toMatch(/\{\{ txt\('settings\.whale\.label'\) \}\}/);
     expect(s).toMatch(/toast\(v \? txt\('settings\.whale\.on'\) : txt\('settings\.whale\.off'\)/);

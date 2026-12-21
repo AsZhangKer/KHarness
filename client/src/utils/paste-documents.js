@@ -1,4 +1,4 @@
-export const PASTE_MARKER = /\[\[(?:img:([a-f0-9]+)|paste:[a-f0-9]{32}:([1-9]\d*))\]\]/g;
+export const PASTE_MARKER = /\[\[(?:img:([a-f0-9]+)|paste:[a-f0-9]{32}:([1-9]\d*)|source:([^\]\r\n]{1,8192}))\]\]/g;
 export const PASTE_ONLY = /\[\[paste:[a-f0-9]{32}:[1-9]\d*\]\]/g;
 export const MAX_PASTE_FILES = 5;
 export const MAX_PASTE_BYTES = 2 * 1024 * 1024;

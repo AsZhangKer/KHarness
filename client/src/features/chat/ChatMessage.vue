@@ -63,6 +63,7 @@
           <div
             v-if="prefs.reasonMarkdown"
             class="reason-md md"
+            @click="onMdClick"
             v-rich-markdown
             v-html="renderMarkdownCached(item.text)"
           ></div>
@@ -206,7 +207,8 @@
             :class="{ clamped: prefs.longCollapse && !textOpen[i] && isLongText(item.text) }"
             @click="onMdClick"
             v-rich-markdown
-          v-html="caret(renderMarkdownCached(liveReady(i) ? liveSrc : item.text), caretAt('text', i))"
+            v-stream-tail="liveReady(i) ? liveSrc : null"
+            v-html="caret(renderMarkdownCached(liveReady(i) ? liveSrc : item.text), caretAt('text', i))"
           ></div>
           <button
             v-if="prefs.longCollapse && isLongText(item.text)"
@@ -217,7 +219,7 @@
         </div>
         </template>
       </template>
-      <div v-if="!timeline.length" class="body md ef-bubble" v-rich-markdown v-html="renderMarkdownCached(content)"></div>
+      <div v-if="!timeline.length" class="body md ef-bubble" @click="onMdClick" v-rich-markdown v-html="renderMarkdownCached(content)"></div>
       <ChatPhase v-if="busy && timeline.length" :phase="phase" />
     </template>
     <div v-else class="body user-body ef-bubble ef-bubble--self">
@@ -249,6 +251,7 @@
           />
           <span v-else class="shot-dead">图片已被清理</span>
         </div>
+        <span v-else-if="sg.source" class="paste-chip" :title="sg.source"><DocFileIcon :size="18" /> {{ sg.source.split(/[\/]/).at(-1) }}</span>
         <span v-else-if="sg.doc" class="paste-chip" title="临时文档只在本轮可读"><DocFileIcon :size="18" /> 粘贴文本 {{ sg.doc }}.txt</span>
         <span v-else>{{ sg.text }}</span>
       </template>
@@ -267,8 +270,11 @@ import { renderMarkdownCached } from '../../utils/mdcache';
 
 onUnmounted(() => { if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; } });
 import { withCaret } from '../../utils/caret';
+import { streamReveal } from '../../utils/stream-reveal';
 import { renderMermaid } from '../../utils/mermaid';
 import { renderMath } from '../../utils/math';
+import { decorateReplyLinks, replyPathOf } from '../../utils/reply-links';
+import { decodeSource } from '../../utils/dropped-files';
 import { PASTE_MARKER } from '../../utils/paste-documents';
 import { readMentions } from '../../utils/mentions';
 import BusyIcon from '../../ui/BusyIcon.vue';
@@ -360,9 +366,9 @@ function mentionSegments(text) {
   for (const mention of readMentions(text)) {
     if (mention.start > last) segs.push({ text: text.slice(last, mention.start) });
     const token = mention.tool ? mention.value.slice(5) : mention.value;
-    const abs = mention.tool ? token : joinPath(props.cwd, token);
+    const abs = mention.tool ? token : mention.skill ? `@${token}` : joinPath(props.cwd, token);
     segs.push({ at: true, name: '@' + token, abs, tool: mention.tool,
-      hint: !mention.tool && abs === token ? '（相对会话目录）' : '' });
+      hint: !mention.tool && !mention.skill && abs === token ? '（相对会话目录）' : '' });
     last = mention.end;
   }
   if (last < text.length) segs.push({ text: text.slice(last) });
@@ -383,7 +389,7 @@ function splitImageMarkers(text) {
   while ((m = PASTE_MARKER.exec(text))) {
     const before = text.slice(last, m.index).replace(/\s+$/, '');
     if (before) out.push(...mentionSegments(before));
-    out.push(m[1] ? { img: m[1] } : { doc: m[2] });
+    out.push(m[1] ? { img: m[1] } : m[2] ? { doc: m[2] } : { source: decodeSource(m[3]) });
     last = m.index + m[0].length;
   }
   const tail = text.slice(last).replace(/^\s+/, '');
@@ -393,7 +399,7 @@ function splitImageMarkers(text) {
 
 const userSegments = computed(() => {
   const text = String(props.content || '');
-  return text.includes('[[img:') || text.includes('[[paste:') ? splitImageMarkers(text) : mentionSegments(text);
+  return text.includes('[[img:') || text.includes('[[paste:') || text.includes('[[source:') ? splitImageMarkers(text) : mentionSegments(text);
 });
 
 function openShot(token) {
@@ -609,8 +615,10 @@ function argsLine(item) {
 }
 
 // v-html may change after a throttled stream tick. Run only on the actual Markdown node.
-const drawRichMarkdown = (el) => { renderMath(el); renderMermaid(el); };
+const drawRichMarkdown = (el) => { decorateReplyLinks(el); renderMath(el); renderMermaid(el); };
 const vRichMarkdown = { mounted: drawRichMarkdown, updated: drawRichMarkdown };
+const vStreamTail = { mounted: (el, binding) => streamReveal(el,binding.value),
+  updated: (el, binding) => streamReveal(el,binding.value) };
 
 /* 长回合向上折叠（#231 三条里的第二条）：一轮里段落一多，就把**上面**那些折起来，只留最近 ROUND_KEEP 段。
    流式时 foldFrom 跟着数组长度往前推，所以「最新那一段永远在眼前」，不必手动下翻；
@@ -772,7 +780,18 @@ async function copyText(t) {
   }
 }
 
-function onMdClick(e) {
+async function onMdClick(e) {
+  const path = replyPathOf(e.target);
+  if (path && (e.ctrlKey || e.shiftKey)) {
+    e.preventDefault();
+    if (props.remote) return toast('远端会话的路径不能在本机打开。', 'warn');
+    if (!window.khDesktop?.openLocalPath) return toast('请在桌面版打开本机路径。', 'warn');
+    try {
+      const result = await window.khDesktop.openLocalPath(joinPath(props.cwd, path), e.shiftKey);
+      if (!result?.ok) toast(result?.error || '无法打开路径', 'warn');
+    } catch (err) { toast(err.message || '无法打开路径', 'warn'); }
+    return;
+  }
   const btn = e.target.closest?.('.md-copy');
   if (!btn) return;
   const pre = btn.closest('.md-code')?.querySelector('pre');

@@ -20,6 +20,7 @@ const state = reactive({
   reasonOpen: false,
   longCollapse: false,
   toolCollapse: true,
+  sidebarHoverExpand: true,
   // 全局代理总闸：true = 所有提供商即使勾了「代理」也直连
   proxyDisabled: false,
   // 内置浏览器 UA 形态：'desktop' / 'mobile'（界面开关与 AI 工具共用）
@@ -48,6 +49,13 @@ const state = reactive({
      因为 uiPrefs 是异步拉的，等它回来再决定，最该盖的那段已经过去了。 */
   bootPlate: true,
   pasteAsDocument: true,
+  floatingEnabled: false,
+  floatingStyle: 'window',
+  floatingVisibility: 'always',
+  floatingBallTop: false,
+  floatingBallSize: 68,
+  floatingOpacity: 88,
+  compressThreshold: 75,
   materialEnabled: false,
   materialMode: 'acrylic',
   materialTransparency: 5,
@@ -76,6 +84,7 @@ function apply(s) {
   state.reasonOpen = bool(s.reasoning_default_open, state.reasonOpen);
   state.longCollapse = bool(s.long_reply_collapse, state.longCollapse);
   state.toolCollapse = bool(s.tool_call_collapse, state.toolCollapse);
+  state.sidebarHoverExpand = bool(s.sidebar_hover_expand, state.sidebarHoverExpand);
   state.proxyDisabled = bool(s.proxy_disabled, state.proxyDisabled);
   if (s.browser_ua_mode === 'mobile' || s.browser_ua_mode === 'desktop') state.browserUa = s.browser_ua_mode;
   if (s.term_font !== undefined) state.termFont = String(s.term_font || '');
@@ -94,6 +103,13 @@ function apply(s) {
   state.bootPlate = bool(s.boot_plate, state.bootPlate);
   state.pasteAsDocument = bool(s.paste_as_document, state.pasteAsDocument);
   state.reasonMarkdown = bool(s.reason_markdown, state.reasonMarkdown);
+  state.floatingEnabled = bool(s.floating_enabled, state.floatingEnabled);
+  if (['window', 'ball'].includes(s.floating_style)) state.floatingStyle = s.floating_style;
+  if (['always', 'minimized', 'background'].includes(s.floating_visibility)) state.floatingVisibility = s.floating_visibility;
+  state.floatingBallTop = bool(s.floating_ball_top, state.floatingBallTop);
+  state.floatingBallSize = clamp(num(s.floating_ball_size, state.floatingBallSize), 48, 144);
+  state.floatingOpacity = clamp(num(s.floating_opacity, state.floatingOpacity), 30, 100);
+  state.compressThreshold = clamp(num(s.compress_threshold, state.compressThreshold), 10, 95);
   state.materialEnabled = bool(s.material_enabled, state.materialEnabled);
   if (['acrylic', 'clear'].includes(s.material_mode)) state.materialMode = s.material_mode;
   state.materialTransparency = clamp(Math.round(num(s.material_transparency, state.materialTransparency)), 0, 65);
@@ -121,6 +137,7 @@ const FIELD_TO_KEY = {
   sound: 'sound_enabled', volume: 'sound_volume', compressKeep: 'compress_keep_messages',
   approvalTimeout: 'approval_timeout_seconds', reasonOpen: 'reasoning_default_open',
   longCollapse: 'long_reply_collapse', toolCollapse: 'tool_call_collapse',
+  sidebarHoverExpand: 'sidebar_hover_expand',
   proxyDisabled: 'proxy_disabled',
   browserUa: 'browser_ua_mode',
   termFont: 'term_font', termSize: 'term_size', termHeight: 'term_height',
@@ -131,6 +148,9 @@ const FIELD_TO_KEY = {
   roundFold: 'round_tool_fold',
   bootPlate: 'boot_plate',
   pasteAsDocument: 'paste_as_document', reasonMarkdown: 'reason_markdown',
+  floatingEnabled: 'floating_enabled', floatingStyle: 'floating_style', floatingBallTop: 'floating_ball_top',
+  floatingVisibility: 'floating_visibility',
+  floatingBallSize: 'floating_ball_size', floatingOpacity: 'floating_opacity',
   materialEnabled: 'material_enabled', materialMode: 'material_mode',
   materialTransparency: 'material_transparency', materialBlur: 'material_blur',
 };

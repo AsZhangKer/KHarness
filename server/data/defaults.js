@@ -49,6 +49,7 @@ const DEFAULT_SETTINGS = {
   reasoning_default_open: '0',
   long_reply_collapse: '0',
   tool_call_collapse: '1',
+  sidebar_hover_expand: '1',
   // 思考内容是否按 Markdown / LaTeX 渲染（默认开）
   reason_markdown: '1',
   // 长文本粘贴转为文档（默认开）
@@ -57,6 +58,7 @@ const DEFAULT_SETTINGS = {
   img_max_side: '0',
   // 全局代理总闸：开（'1'）时所有提供商即使勾了「代理」也直连
   proxy_disabled: '0',
+  system_proxy_url: '',
   // 内置浏览器用哪种 UA：desktop / mobile（界面开关与 browser_useragent 工具共用这一条）
   browser_ua_mode: 'desktop',
   /* 开屏加载动画。默认开（他拍的口径），设置-外观 可关。
@@ -70,6 +72,12 @@ const DEFAULT_SETTINGS = {
   relay_api_key: '',
   // 高级材质：默认关闭；开启后透明度默认 5%
   material_enabled: '0',
+  floating_enabled: '0',
+  floating_style: 'window',
+  floating_visibility: 'always',
+  floating_ball_top: '0',
+  floating_ball_size: '68',
+  floating_opacity: '88',
   material_mode: 'acrylic',
   material_transparency: '5',
   material_blur: '18',

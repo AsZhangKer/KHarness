@@ -126,7 +126,7 @@
     <div ref="inputBox" class="box" :class="ef ? 'ef-chat-frame' : 'ui-chat-input'" :style="popupStyle">
       <!-- 五段外框的三色条：三条 64×2（品红/青/黄，两条带切角、各带同色辉光）。
            值与画法出处 = 样式库 design/endfield/tokens.css §⑪ 第 618–634 / 653–701 行，
-           由 D:/tmp/ef_port.js 按行号切进 endfield-masters.css（.ef-chat-frame / .ef-tri-bars）。
+           由 ef_port.js 按行号切进 endfield-masters.css（.ef-chat-frame / .ef-tri-bars）。
            六套原主题里这个 span 没有任何样式规则 ⇒ 零尺寸、不可见，只有终末地会画出来。
            （母本那条 232×10 的下沉折线要一段 svg，样式库里也只留了令牌没落画法 ⇒ 暂不画。） -->
       <span class="ef-tri-bars" aria-hidden="true"><i></i><i></i><i></i></span>
@@ -161,7 +161,8 @@
       <Transition name="pop">
         <div v-if="menVisible" ref="menPopEl" class="cmd-pop men-pop" role="listbox" aria-label="引用">
           <div class="men-dir">
-            <i class="fas" :class="menRemote ? 'fa-server' : 'fa-hard-drive'"></i>
+            <ServerOutlineIcon v-if="menRemote" />
+            <i v-else class="fas fa-hard-drive" aria-hidden="true"></i>
             <code :title="menShown">{{ menShown || '…' }}</code>
             <span class="men-tip">Tab或Enter 选中，Esc 收起</span>
           </div>
@@ -177,7 +178,7 @@
           >
             <i class="fas men-ico" :class="it.skill ? 'fa-book' : it.tool ? 'fa-wrench' : it.dir ? 'fa-folder' : 'fa-file-lines'" aria-hidden="true"></i>
             <code class="cmd-name" :title="it.name">{{ it.name }}{{ it.dir ? '/' : '' }}</code>
-            <span v-if="it.skill || it.tool" class="men-tag">{{ it.tool ? '工具' : '技能' }}</span>
+            <span v-if="it.skill || it.tool" class="men-tag">{{ it.tool ? '工具' : '@$ 技能' }}</span>
           </div>
           <div v-if="menLoading && !menItems.length" class="men-empty">读取目录中…</div>
           <div v-else-if="menErr" class="men-empty men-bad">{{ menErr }}</div>
@@ -206,16 +207,17 @@
             <i class="fas fa-triangle-exclamation"></i> 图片已失效
           </span>
           <span
-            v-else-if="a.kind === 'paste'"
+            v-else-if="a.kind === 'paste' || a.kind === 'source'"
             class="attach-doc"
             role="img"
-            :title="`${a.name} · ${String(a.text || '').length} 字`"
-            :aria-label="`${a.name}，${String(a.text || '').length} 字`"
+            :title="a.path || `${a.name} · ${String(a.text || '').length} 字`"
+            :aria-label="a.path || `${a.name}，${String(a.text || '').length} 字`"
           ><DocFileIcon :size="40" /></span>
           <span v-else class="attach-file"><i class="fas fa-file"></i> {{ a.name }}</span>
           <button class="attach-x" type="button" :aria-label="`移除 ${a.name || '附件'}`" @click="$emit('remove-attach', i)">×</button>
         </div>
       </div>
+      <div class="caret-field" :class="{ 'smooth-caret': caretPosition, 'height-reset': taResetting }">
       <textarea
         :class="ef ? 'ta' : ['ui-chat-input__field', { 'is-grown': taGrown }]"
         ref="ta"
@@ -228,18 +230,22 @@
         @input="onEdit"
         @click="syncMention"
         @paste="onPaste"
+        @compositionstart="composeCaret(true)"
+        @compositionend="composeCaret(false)"
+        @transitionend.self="onTaTransition"
       ></textarea>
-      <div ref="barEl" class="bar" :class="[ef ? 'cbar' : '', { tight }]">
+      <span v-if="caretPosition" class="typing-caret" :class="{ idle:caretIdle }" aria-hidden="true"
+        :style="{ transform:`translate3d(${caretPosition.x}px,${caretPosition.y}px,0)`,height:`${caretPosition.line}px` }" />
+      </div>
+      <div ref="barEl" class="bar" :class="[ef ? 'cbar' : '', { tight, 'ultra-tight': ultraTight }]">
         <button :class="ef ? 'rnd' : ['icon-btn', 'ui-chat-input__btn']" type="button" title="上传文件" @click="$emit('upload')">
           <i class="fas fa-plus"></i>
-        </button>
-        <button :class="ef ? 'rnd' : ['icon-btn', 'ui-chat-input__btn']" type="button" title="模型设置" @click="$emit('model-settings')">
-          <i class="fas fa-sliders"></i>
         </button>
         <KDropdown
           :items="approvalItems"
           :model-value="approvalMode"
           :label="approvalShort"
+          :aria-label="`审批：${approvalShort}`"
           width="160px"
           :disabled="busy"
           :title="approvalMode === 'fullsend'
@@ -247,10 +253,8 @@
             : `审批：${approvalShort}（${approvalExplicit ? '本会话覆盖' : '跟随全局'}）`"
           @change="(v) => $emit('set-approval', v)"
         >
-          <!-- 窄到放不下时（tight）只剩图标，文字靠 title 悬浮看 -->
           <template #trigger>
-            <i class="fas fa-pen-nib" :class="{ 'ap-fs': approvalMode === 'fullsend' }"></i>
-            <span v-if="!tight" :class="{ 'ap-fs': approvalMode === 'fullsend' }">{{ approvalShort }}</span>
+            <span :class="{ 'ap-fs': approvalMode === 'fullsend' }">{{ ultraTight ? approvalShort.replace(/审批$/, '') || '审批' : approvalShort }}</span>
           </template>
         </KDropdown>
 
@@ -258,6 +262,7 @@
           :items="thinkingItems"
           :model-value="thinkingSel"
           :label="thinkingLabel"
+          :aria-label="`思考：${thinkingShort}`"
           width="180px"
           :disabled="busy"
           :title="`思考： ${thinkingShort}`"
@@ -266,7 +271,7 @@
           <!-- 这一颗即使收窄也留着强度档位（去掉「思考 ·」前缀），用户要看的就是当前档 -->
           <template #trigger>
             <ThinkIcon :size="13" />
-            <span>{{ tight ? thinkingShort : thinkingLabel }}</span>
+            <span v-if="!ultraTight">{{ tight ? thinkingShort : thinkingLabel }}</span>
           </template>
         </KDropdown>
 
@@ -275,6 +280,7 @@
           :items="gitItems"
           :model-value="''"
           label="Git"
+          aria-label="Git 分支与操作"
           width="220px"
           :disabled="busy"
           :title="`分支： ${gitBranch || 'Git'}`"
@@ -310,19 +316,23 @@
              和 /model 弹出的那一扇同一个（选择器在长清单里比就地下拉开合更清楚）。 -->
         <span class="model-seg">
           <KDropdown
+            ref="modelDropdown"
             :items="modelItems"
             :model-value="currentModelId"
             :label="modelName || '模型'"
+            :aria-label="`模型：${modelName || '未选择'}`"
             width="260px"
             :searchable="true"
             search-placeholder="搜索模型"
             :disabled="busy"
-            :title="modelName || '模型'"
+            :title="`${modelName || '模型'} · 右键打开模型设置`"
+            @contextmenu.prevent="openModelMenu"
             @change="(v) => $emit('select-model', v)"
           >
             <template #trigger>
               <BusyIcon v-if="busy" :size="12" />
-              <span class="bar-txt">{{ modelName || '模型' }}</span>
+              <i v-if="ultraTight && !busy" class="fas fa-cube" aria-hidden="true"></i>
+              <span v-if="!ultraTight" class="bar-txt">{{ modelName || '模型' }}</span>
             </template>
           </KDropdown>
           <button
@@ -343,11 +353,22 @@
           :title="busy ? '停止' : '发送'"
           @click="busy ? $emit('stop') : submit()"
         >
-          <i class="fas" :class="busy ? 'fa-stop' : 'fa-arrow-up'"></i>
+          <i class="fas" :class="busy ? 'fa-stop' : 'fa-paper-plane'"></i>
         </button>
       </div>
       </div><!-- /.comp-wrap（终末地下即母本的 .comp 白卡；六套原主题无样式） -->
     </div>
+
+    <Teleport to="body">
+      <template v-if="modelMenu">
+        <div class="ctx-mask" @mousedown="closeModelMenu()" @contextmenu.prevent="closeModelMenu()"></div>
+        <div ref="modelMenuEl" class="ctx-menu composer-model-menu" role="menu" aria-label="模型操作"
+          :style="{ left: modelMenu.x + 'px', top: modelMenu.y + 'px' }"
+          @keydown.esc.stop.prevent="closeModelMenu(true)" @keydown.tab="closeModelMenu(true)">
+          <button role="menuitem" type="button" @click="showModelSettings">模型设置</button>
+        </div>
+      </template>
+    </Teleport>
 
     <!-- 上下文用量环点开的明细：各来源占多少、各占百分之几 -->
     <ContextUsageModal
@@ -372,6 +393,9 @@ import MessageQueue from './MessageQueue.vue';
 import DocFileIcon from '../../ui/DocFileIcon.vue';
 import BusyIcon from '../../ui/BusyIcon.vue';
 import ThinkIcon from '../../ui/ThinkIcon.vue';
+import ServerOutlineIcon from '../../ui/ServerOutlineIcon.vue';
+import { motionState } from '../../stores/motion';
+import { useSmoothCaret } from '../../ui/useSmoothCaret';
 import { useBarOverflow, rowNeed } from '../../ui/useBarOverflow.js';
 import { aiApi } from '../../api';
 import { uiPrefs } from '../../stores/prefs';
@@ -464,6 +488,14 @@ const ef = computed(() => themeState.id === 'endfield');
  * 模型名长短、有没有分支按钮都会改变需要的宽度，断点猜不准。见 ui/useBarOverflow.js。
  */
 const barEl = ref(null);
+const ultraTight = ref(false);
+let barObserver;
+onMounted(() => {
+  if (typeof ResizeObserver === 'undefined' || !barEl.value) return;
+  barObserver = new ResizeObserver(([entry]) => { ultraTight.value = entry.contentRect.width < 310; });
+  barObserver.observe(barEl.value);
+});
+onBeforeUnmount(() => barObserver?.disconnect());
 /**
  * 这一排「真正需要多宽」。
  * 为什么不能直接用 rowNeed：模型那颗胶囊现在允许被压窄（终末地 `.bar > .k-dropdown`
@@ -688,6 +720,7 @@ const draft = computed({
 watch(draft, () => {
   nextTick(sizeTa);
 });
+const { position: caretPosition, compose: composeCaret, caretIdle } = useSmoothCaret(ta, draft, () => motionState.on);
 
 /* ---- 输入框自己调高：按住上边缘那条小横条往上拖（最多五倍初始值） ------------
    高度存服务端 settings（uiPrefs.composerHeight），不存 localStorage ——
@@ -696,12 +729,19 @@ watch(draft, () => {
 const TA_BASE = 56;
 const TA_MAX = TA_BASE * 5;
 const taDragging = ref(false);
+const taResetting = ref(false);
+let resetTimer;
+let cancelTaDrag;
+function endTaReset() { clearTimeout(resetTimer); taResetting.value = false; }
+function onTaTransition(event) { if (event.propertyName === 'height') endTaReset(); }
+onBeforeUnmount(() => { endTaReset(); cancelTaDrag?.(); });
 const taMin = computed(() => `${uiPrefs.state.composerHeight || TA_BASE}px`);
 
 /** 把 textarea 收/放到「不低于用户调过的高度」：内容多时仍按老规矩最多 84px 起自动长 */
 function sizeTa() {
   const el = ta.value;
   if (!el) return;
+  if (taResetting.value) return;
   const base = uiPrefs.state.composerHeight || TA_BASE;
   el.style.height = 'auto';
   el.style.height = `${Math.max(base, Math.min(84, el.scrollHeight))}px`;
@@ -722,6 +762,9 @@ onMounted(() => {
 onBeforeUnmount(() => { taRo?.disconnect(); taRo = null; });
 
 function startTaGrip(e) {
+  if (e.button !== 0 || e.detail > 1) return;
+  endTaReset();
+  cancelTaDrag?.();
   const from = uiPrefs.state.composerHeight || TA_BASE;
   const startY = e.clientY;
   taDragging.value = true;
@@ -732,27 +775,79 @@ function startTaGrip(e) {
     uiPrefs.state.composerHeight = Math.min(TA_MAX, Math.max(TA_BASE, from + (startY - ev.clientY)));
     sizeTa();
   };
-  const up = () => {
+  const cleanup = () => {
+    cancelTaDrag = null;
     taDragging.value = false;
     document.body.style.cursor = '';
     document.body.style.userSelect = '';
     window.removeEventListener('mousemove', move);
     window.removeEventListener('mouseup', up);
-    uiPrefs.save({ composerHeight: uiPrefs.state.composerHeight });
+    window.removeEventListener('blur', up);
   };
+  const up = () => { cleanup(); uiPrefs.save({ composerHeight: uiPrefs.state.composerHeight }); };
+  cancelTaDrag = cleanup;
   window.addEventListener('mousemove', move);
   window.addEventListener('mouseup', up);
+  window.addEventListener('blur', up);
 }
 
 /** 双击把手：回到没调过时的默认高度 */
 function resetTaHeight() {
+  const el = ta.value;
+  endTaReset();
+  const oldHeight = el?.getBoundingClientRect().height || TA_BASE;
   uiPrefs.state.composerHeight = 0;
-  sizeTa();
+  if (el && motionState.on && oldHeight > TA_BASE) {
+    const oldScroll = el.scrollTop;
+    el.style.minHeight = `${TA_BASE}px`;
+    el.style.height = `${TA_BASE}px`;
+    const target = Math.max(TA_BASE, Math.min(84, el.scrollHeight));
+    el.style.height = `${oldHeight}px`;
+    el.scrollTop = oldScroll;
+    void el.offsetHeight;
+    taResetting.value = true;
+    nextTick(() => { if (taResetting.value) el.style.height = `${target}px`; });
+    resetTimer = setTimeout(endTaReset, 450);
+  } else sizeTa();
   uiPrefs.save({ composerHeight: 0 });
 }
 
 // 服务端偏好回来的那一刻（启动后）也要按用户调过的高度重画一次
 watch(() => uiPrefs.state.composerHeight, () => nextTick(sizeTa));
+
+const modelDropdown = ref(null);
+const modelMenuEl = ref(null);
+const modelMenu = ref(null);
+let modelMenuTrigger;
+async function openModelMenu(event) {
+  const trigger = event.target.closest?.('.k-dd-trigger') || event.currentTarget.querySelector?.('.k-dd-trigger');
+  if (!trigger) return;
+  modelDropdown.value?.close();
+  modelMenuTrigger = trigger;
+  const bounds = trigger.getBoundingClientRect();
+  const x = event.clientX || bounds.left;
+  const y = event.clientY || bounds.bottom;
+  modelMenu.value = { x, y };
+  await nextTick();
+  const menu = modelMenuEl.value;
+  if (!menu || !modelMenu.value) return;
+  modelMenu.value = {
+    x: Math.max(4, Math.min(x, window.innerWidth - menu.offsetWidth - 4)),
+    // 共用菜单入场会从下方平移 16px，贴着窗口底边时也给动效留空间。
+    y: Math.max(4, Math.min(y, window.innerHeight - menu.offsetHeight - 20)),
+  };
+  menu.querySelector('button')?.focus({ preventScroll: true });
+}
+function closeModelMenu(restore = false) {
+  modelMenu.value = null;
+  if (restore) modelMenuTrigger?.focus({ preventScroll: true });
+  modelMenuTrigger = null;
+}
+function showModelSettings() {
+  closeModelMenu();
+  emit('model-settings');
+}
+watch(() => [props.chatId, props.busy], () => closeModelMenu());
 
 const approvalShort = computed(
   () => approvalLabels[props.approvalMode] || '审批'
@@ -851,7 +946,7 @@ async function syncMention() {
   if (!t) return;
   const { dir, q, tool } = t;
   const key = JSON.stringify([props.chatId, props.cwd, dir]);
-  const shown = tool ? '工具' : dir || props.cwd || '.';
+  const shown = tool ? '工具' : t.skill ? '技能' : dir || props.cwd || '.';
   menIdx.value = 0;
   menErr.value = '';
   menShown.value = shown;
@@ -861,12 +956,14 @@ async function syncMention() {
   menItems.value = namesMatching(skills, q).slice(0, 12);
   const publish = (items, extra = []) => {
     if (request !== mentionRequest) return;
-    menItems.value = [...namesMatching(skills, q).slice(0, 12), ...namesMatching(extra, q).slice(0, 12), ...namesMatching(items, q)];
+    const matchedFiles = namesMatching(items, q);
+    menItems.value = [...matchedFiles, ...namesMatching(skills, q).slice(0, 12), ...namesMatching(extra, q).slice(0, 12)];
+    menIdx.value = 0;
   };
   const ordinary = dirCache.get(key);
   const plan = !!props.planMode;
   const tools = async () => {
-    if (dir || t.quoted || typeof aiApi.mentionTools !== 'function') return [];
+    if (dir || t.quoted || t.skill || typeof aiApi.mentionTools !== 'function') return [];
     const cached = toolCache.get(plan);
     if (cached && Date.now() - cached.at < 30000) return cached.items;
     try {
@@ -877,7 +974,7 @@ async function syncMention() {
     } catch { return []; }
   };
   const files = async () => {
-    if (tool) return [];
+    if (tool || t.skill) return [];
     try {
       const r = ordinary || await aiApi.fsLs({ path: dir, chat_id: props.chatId || undefined, cwd: props.cwd || undefined, limit: 200 });
       if (!ordinary && request === mentionRequest) dirCache.set(key, r);
@@ -900,7 +997,7 @@ async function syncMention() {
 function pickMention(it) {
   const el = ta.value;
   const ctx = el && mentionAt(el.value, el.selectionStart, el.selectionEnd);
-  if (!it || !ctx || ctx.start !== menCtx.value?.start || ctx.dir !== menCtx.value?.dir || ctx.q !== menCtx.value?.q || ctx.tool !== menCtx.value?.tool) return;
+  if (!it || !ctx || ctx.start !== menCtx.value?.start || ctx.dir !== menCtx.value?.dir || ctx.q !== menCtx.value?.q || ctx.tool !== menCtx.value?.tool || ctx.skill !== menCtx.value?.skill) return;
   const next = insertMention(el.value, ctx, it);
   ++mentionRequest;
   menOpen.value = false;
@@ -1045,7 +1142,15 @@ function focus() {
   ta.value?.focus();
 }
 
-defineExpose({ focus });
+function insertReferences(text) {
+  const el = ta.value;
+  if (!el) return;
+  const from = el.selectionStart, to = el.selectionEnd;
+  const prefix = from > 0 && !/\s$/.test(draft.value.slice(0,from)) ? ' ' : '';
+  draft.value = draft.value.slice(0,from) + prefix + text + draft.value.slice(to);
+  nextTick(() => { el.focus(); el.setSelectionRange(from + prefix.length + text.length, from + prefix.length + text.length); });
+}
+defineExpose({ focus, insertReferences });
 </script>
 
 <style scoped>
@@ -1168,11 +1273,17 @@ textarea {
   background: transparent;
   outline: none;
   min-height: 56px;
-  max-height: 84px;
   overflow-y: auto;
   padding: 0 4px 8px;
 }
 textarea::placeholder { color: var(--text-3); }
+.caret-field { position:relative; }
+.caret-field textarea { display:block; }
+.smooth-caret textarea { caret-color:transparent; }
+.typing-caret { position:absolute; z-index:1; inset:0 auto auto 0; width:1.5px; border-radius:1px; background:currentColor; pointer-events:none; transition:transform 95ms cubic-bezier(.2,.75,.25,1); }
+.typing-caret.idle { animation:typing-caret-blink 1.05s step-end infinite; }
+@keyframes typing-caret-blink { 50% { opacity:0; } }
+.height-reset textarea { transition:height var(--dur) var(--ease); }
 .bar {
   display: flex;
   align-items: center;
@@ -1180,20 +1291,29 @@ textarea::placeholder { color: var(--text-3); }
   /* 窄屏靠实测降级（tight），不靠换行：一换行整行高度就跳 */
   flex-wrap: nowrap;
 }
-/* 但 tight 只是「把文字收成图标」，收完仍可能放不下（1024 档实测要 529px、只有 380px，
-   再收也差 149px）。这时不能再硬挺着溢出 —— 溢出的那截会被右侧 dock 盖住，
-   模型选择和发送按钮直接点不到。降级态下允许换行，非降级态仍保持一行。 */
-.bar.tight {
-  flex-wrap: wrap;
-}
-.bar > * {
-  /* 子项不许被压扁，否则 scrollWidth 量不出「真需要多宽」 */
-  flex: 0 0 auto;
-  min-width: 0;
-}
-.bar .k-dropdown {
-  min-width: 0;
-}
+.bar.tight { gap:4px; flex-wrap:nowrap; }
+.bar > * { flex:0 0 auto; min-width:0; }
+.bar .k-dropdown { min-width:0; }
+.bar .model-seg { flex:0 1 auto; }
+.model-seg > .k-dropdown { flex:1 1 auto; }
+.model-seg :deep(.k-dd-trigger) { min-width:0; }
+.model-seg :deep(.bar-txt) { min-width:0; }
+/* 最窄档仍保留全部操作：压缩标签、让模型名省略，不把发送按钮推到下一行。 */
+.bar.tight :deep(.k-dd-trigger) { padding-inline:6px; gap:4px; }
+.bar.tight > :is(.icon-btn,.rnd,.send,.ring-btn) { width:28px; height:28px; }
+.bar.tight .ctx-ring .ring { width:28px; height:28px; }
+.bar.tight .model-more { width:24px; }
+.bar.ultra-tight { gap:3px; }
+.bar.ultra-tight > :is(.icon-btn,.rnd,.send,.ring-btn) { width:25px; height:25px; }
+.bar.ultra-tight .ctx-ring .ring { width:25px; height:25px; }
+.bar.ultra-tight .model-seg { flex-shrink:0; }
+.bar.ultra-tight .model-more { width:23px; }
+.bar.ultra-tight > .sp { display:none; }
+.bar.ultra-tight :deep(.k-dd-trigger) { padding-inline:5px; gap:3px; min-height:25px; }
+.bar.ultra-tight :deep(.k-dd-trigger :is(.caret,.car)) { display:none; }
+:global(:root[data-theme='endfield']) .comp-wrap.comp .typing-caret.idle { animation:typing-caret-blink 1.05s step-end infinite; }
+@keyframes typing-caret-blink { 50% { opacity:0; } }
+.height-reset textarea { max-height:none; }
 /* 模型胶囊与它右边那颗三点：两块各自成块，中间留一道缝（设计图里就是两个分开的圆角块）。
    三段高度用 stretch 对齐，换主题时不用各写一遍高。 */
 .model-seg {
@@ -1500,7 +1620,7 @@ html[data-motion='off'] .model-more { transition: none; }
   color: var(--text-3);
   margin-bottom: 6px;
 }
-/* FULL-SEND 生效时那排审批位要一眼看得出：文字与图标都标红（这一档什么都不问） */
+/* FULL-SEND 生效时那排审批位要一眼看得出：文字标红（这一档什么都不问） */
 .ap-fs {
   color: var(--danger, #e5484d) !important;
   font-weight: 600;

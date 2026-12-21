@@ -113,6 +113,8 @@
   color: #ffffff;
 }
 
+:root[data-theme='endfield'] .rail .options-action > i { order: 0; }
+
 /* ──────────────────────────────────────────────────────────────────────────
    四 · 左栏父子级换成 ai_generate/HIGHLIGHT_STROKE/子项展开栏.html 的 ui-accordion
    母本读数（原样搬，只按 app 尺度等比缩）：
@@ -148,9 +150,7 @@
   color: #ffffff;
 }
 /* 项目 / 主机那枚图标 = 母本 __pin 的黄（装饰位，不承载字） */
-:root[data-theme='endfield'] .rail .proj-head > i.fa-folder,
-:root[data-theme='endfield'] .rail .proj-head > i.fa-folder-tree,
-:root[data-theme='endfield'] .rail .proj-head > i.fa-server {
+:root[data-theme='endfield'] .rail .proj-head > .rail-tree-icon {
   color: #ffff0e;
 }
 /* 折角钮 = 母本 __chevron（30 圆 + 2px #ddd 边），缩到 app 档 18 圆 + 1.5px；
@@ -1085,3 +1085,10 @@
   color: #212121;
   font-weight: 700;
 }
+
+/* 仅压缩极窄输入栏的尺寸：终末地原来的白边、箭头与色面不变。 */
+:root[data-theme='endfield'] .composer .bar.cbar.ultra-tight { padding-inline:4px; gap:3px; }
+:root[data-theme='endfield'] .composer .bar.ultra-tight .k-dd-trigger.sel { padding-inline:4px; height:27px; gap:2px; }
+:root[data-theme='endfield'] .composer .bar.ultra-tight .k-dd-trigger.sel .car { border-inline-width:3px; border-bottom-width:5px; margin-left:0; }
+:root[data-theme='endfield'] .composer .bar.ultra-tight .model-more { width:23px; }
+:root[data-theme='endfield'] .composer .bar.ultra-tight > .sp { display:none; }

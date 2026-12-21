@@ -1,5 +1,18 @@
 <template>
   <div class="page usage-page">
+    <template v-if="!isEndfield">
+      <header class="usage-modern-head">
+        <div><h1>用量统计</h1><p>查看 Token 消耗、费用趋势及模型分布</p></div>
+        <div class="page-actions">
+          <button class="k-btn" type="button" @click="compact = !compact">{{ compact ? '显示完整数字' : '缩写数字' }}</button>
+          <KDropdown :items="DAYS_ITEMS" v-model="days" width="120px" />
+        </div>
+      </header>
+      <div v-if="error" role="alert" class="usage-notice">{{error}} <button class="k-btn sm" @click="load">重试</button></div>
+      <div v-else-if="pending" role="status" class="usage-notice">正在读取用量…</div>
+      <UsageWorkspace v-else :summary="summary" :daily="daily" :models="byModel" :format="fmt" :has-prices="!!data.has_prices" />
+    </template>
+    <template v-else>
     <header class="page-head">
       <div>
         <h1><i class="fas fa-chart-column"></i> 用量统计</h1>
@@ -134,6 +147,7 @@
       </div>
       <KEmpty v-if="!byModel.length" title="暂无数据" />
     </section>
+    </template>
   </div>
 </template>
 
@@ -146,6 +160,9 @@ import { isQuietUi } from '../../stores/ui-style';
 import KEmpty from '../../ui/KEmpty.vue';
 import KDropdown from '../../ui/KDropdown.vue';
 import EndfieldPriceChart from './EndfieldPriceChart.vue';
+import UsageWorkspace from './UsageWorkspace.vue';
+import '../settings/management/workspace.css';
+import { errFull } from '../../utils/errText';
 
 const DAYS_ITEMS = [
   { value: 7, label: '近 7 天' },
@@ -159,7 +176,7 @@ const data = ref({});
 // 悬停中的那一天（读数条与高亮共用）—— 比只靠 title 提示语直观得多
 const hoverDay = ref(null);
 
-const daily = computed(() => data.value.daily || data.value.days || []);
+const daily = computed(() => Array.isArray(data.value.daily) ? data.value.daily : Array.isArray(data.value.days) ? data.value.days : []);
 const byModel = computed(() => data.value.models || data.value.by_model || []);
 
 const isEndfield = computed(() => themeState.id === 'endfield');
@@ -236,9 +253,19 @@ const yGrid = computed(() => [Math.round(niceMax.value / 2), niceMax.value].filt
 onMounted(load);
 watch(days, load);
 
+const pending = ref(true);
+const error = ref('');
+let loadId = 0;
 async function load() {
-  data.value = (await aiApi.getUsage(days.value)) || {};
+  const id = ++loadId;
+  pending.value = true; error.value = ''; hoverDay.value = null;
+  try {
+    const result = await aiApi.getUsage(days.value);
+    if (id === loadId) data.value = result || {};
+  } catch (e) { if (id === loadId) error.value = errFull(e,'用量读取失败'); }
+  finally { if (id === loadId) pending.value = false; }
 }
+
 
 function fmt(n) {
   return compact.value ? formatCompact(n || 0) : formatTokens(n || 0);
@@ -273,6 +300,11 @@ function shortDate(s) {
 </script>
 
 <style scoped>
+.usage-modern-head { display:flex; flex-wrap:wrap; gap:16px; align-items:center; justify-content:space-between; margin-bottom:24px; }
+.usage-modern-head h1 { margin:0; font-size:22px; }
+.usage-modern-head p { margin:4px 0 0; font-size:13px; color:var(--text-2); }
+.usage-notice { padding:24px 16px; color:var(--text-2); }
+
 .page { padding: 24px 28px 40px; max-width: 1100px; margin: 0 auto; }
 .page-head {
   display: flex;

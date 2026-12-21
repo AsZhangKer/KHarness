@@ -3,8 +3,8 @@
     <button ref="toggleEl" class="dock-toggle" type="button" :title="collapsed ? '展开面板' : '收起面板'" @click="collapsed = !collapsed">
       <i class="fas" :class="collapsed ? 'fa-chevron-left' : 'fa-chevron-right'"></i>
     </button>
-    <div v-show="!collapsed || peek" class="dock-inner">
-      <!-- 标签条右键可勾选显示哪些面板：默认显示 计划任务 / 后台任务 / 电脑操作 / 子智能体 / 文件列表 / 用量信息 -->
+    <div v-show="!collapsed || peek || drawerOpen" class="dock-inner">
+      <!-- 标签条右键可勾选显示哪些面板：默认显示 计划任务 / 后台任务 / 电脑操作 / 子智能体 / 用量信息 -->
       <div class="dock-tabs" @contextmenu.prevent="openTabsMenu">
         <KTabs v-model="tab" :items="tabs" icons-only />
       </div>
@@ -12,26 +12,24 @@
       <!-- 计划 -->
       <section v-if="tabVisible('plan')" class="dock-panel" :class="{ 'is-active': tab === 'plan' }">
         <h4>计划任务</h4>
-        <div class="card">
-          <div v-if="!tasks.length" class="muted">{{ txt('chat.dock.planEmpty') }}</div>
-          <div v-for="t in tasks" :key="t.id" class="task" :class="'is-' + t.status">
-            <BusyIcon v-if="t.status === 'doing'" class="task-icon" :size="13" />
-            <i v-else :class="taskIcon(t.status)" class="task-icon"></i>
-            <div
-              class="t"
-              :class="{ open: expandedPlan.has(t.id) }"
-              :title="t.error_summary || t.content"
-              @click="toggleExpand(expandedPlan, t.id)"
-            >{{ t.content }}</div>
-            <KDropdown
-              class="task-status"
-              :items="TASK_STATUS"
-              :model-value="t.status"
-              :label="taskStatusLabel(t.status)"
-              width="104px"
-              @change="(v) => $emit('update-task', t.id, { status: v })"
-            />
-          </div>
+        <div v-if="!tasks.length" class="muted">{{ txt('chat.dock.planEmpty') }}</div>
+        <div v-for="t in tasks" :key="t.id" class="task" :class="'is-' + t.status">
+          <BusyIcon v-if="t.status === 'doing'" class="task-icon" :size="13" />
+          <i v-else :class="taskIcon(t.status)" class="task-icon"></i>
+          <div
+            class="t"
+            :class="{ open: expandedPlan.has(t.id) }"
+            :title="t.error_summary || t.content"
+            @click="toggleExpand(expandedPlan, t.id)"
+          >{{ t.content }}</div>
+          <KDropdown
+            class="task-status"
+            :items="TASK_STATUS"
+            :model-value="t.status"
+            :label="taskStatusLabel(t.status)"
+            width="104px"
+            @change="(v) => $emit('update-task', t.id, { status: v })"
+          />
         </div>
       </section>
 
@@ -41,44 +39,42 @@
           后台任务
           <button class="k-btn sm ghost refresh" type="button" @click="loadBg">刷新</button>
         </h4>
-        <div class="card">
-          <div v-if="bgErr" class="muted">{{ bgErr }}</div>
-          <div v-else-if="bgLoading && !bgTasks.length" class="muted loading-row">
-            <BusyIcon :size="12" /> 加载中…
-          </div>
-          <div v-else-if="!bgTasks.length" class="muted">
-            {{ txt('chat.dock.bgEmpty') }}
-          </div>
-          <div v-for="t in bgTasks" :key="t.id" class="bg-item">
-            <div class="row">
-              <span class="badge" :class="t.state === 'running' ? 'on' : ''">{{ bgState(t.state) }}</span>
-              <span
-                class="mono grow cmd"
-                :class="{ open: expandedCmd.has(t.id) }"
-                :title="t.command"
-                @click="toggleExpand(expandedCmd, t.id)"
-              >{{ t.command }}</span>
-              <button
-                v-if="t.state === 'running'"
-                class="k-btn sm danger"
-                type="button"
-                @click="killBg(t.id)"
-              >终止</button>
-            </div>
-            <div class="row muted small">
-              <span>{{ t.id }}</span><span>PID {{ t.pid }}</span><span>{{ fmtDur(t.runtime_ms) }}</span>
-              <span v-if="t.exit != null">退出码 {{ t.exit }}</span>
-            </div>
-            <pre
-              v-if="t.tail"
-              class="bg-tail"
-              :class="{ open: expandedTail.has(t.id) }"
-              :title="expandedTail.has(t.id) ? '收起' : '展开全部'"
-              @click="toggleExpand(expandedTail, t.id)"
-            >{{ t.tail }}</pre>
-          </div>
-          <div v-if="bgHidden" class="muted small">{{ txt('chat.dock.bgHidden', { n: bgHidden }) }}</div>
+        <div v-if="bgErr" class="muted">{{ bgErr }}</div>
+        <div v-else-if="bgLoading && !bgTasks.length" class="muted loading-row">
+          <BusyIcon :size="12" /> 加载中…
         </div>
+        <div v-else-if="!bgTasks.length" class="muted">
+          {{ txt('chat.dock.bgEmpty') }}
+        </div>
+        <div v-for="t in bgTasks" :key="t.id" class="bg-item">
+          <div class="row">
+            <span class="badge" :class="t.state === 'running' ? 'on' : ''">{{ bgState(t.state) }}</span>
+            <span
+              class="mono grow cmd"
+              :class="{ open: expandedCmd.has(t.id) }"
+              :title="t.command"
+              @click="toggleExpand(expandedCmd, t.id)"
+            >{{ t.command }}</span>
+            <button
+              v-if="t.state === 'running'"
+              class="k-btn sm danger"
+              type="button"
+              @click="killBg(t.id)"
+            >终止</button>
+          </div>
+          <div class="row muted small">
+            <span>{{ t.id }}</span><span>PID {{ t.pid }}</span><span>{{ fmtDur(t.runtime_ms) }}</span>
+            <span v-if="t.exit != null">退出码 {{ t.exit }}</span>
+          </div>
+          <pre
+            v-if="t.tail"
+            class="bg-tail"
+            :class="{ open: expandedTail.has(t.id) }"
+            :title="expandedTail.has(t.id) ? '收起' : '展开全部'"
+            @click="toggleExpand(expandedTail, t.id)"
+          >{{ t.tail }}</pre>
+        </div>
+        <div v-if="bgHidden" class="muted small">{{ txt('chat.dock.bgHidden', { n: bgHidden }) }}</div>
       </section>
 
       <!-- 电脑操作（Computer Use）：总开关和急停快捷键在「设置 → 实验室功能」，
@@ -97,22 +93,20 @@
             {{ txt('chat.agent.stopAll') }}
           </button>
         </h4>
-        <div class="card">
-          <div v-if="!agents.length" class="muted">{{ txt('chat.dock.agentEmpty') }}</div>
-          <!-- 一行一路，只留名称 + 一颗红绿点（第七十六轮他定的形状）：
-               名称不换行、超出用省略号；点一下开执行步骤弹窗；右键出「停止 / 删除」。
-               状态文字与任务全文都在 title 里，不占版面。 -->
-          <div
-            v-for="a in agents"
-            :key="a.id"
-            class="ag-row"
-            :title="`${a.name || a.id} · ${agentState(a.status)}\n${a.task || ''}`"
-            @click="emit('open-agent', a.id)"
-            @contextmenu.prevent="openAgMenu(a, $event)"
-          >
-            <i class="ag-dot" :class="a.running ? 'run' : 'stop'"></i>
-            <span class="ag-name">{{ a.name || a.id }}</span>
-          </div>
+        <div v-if="!agents.length" class="muted">{{ txt('chat.dock.agentEmpty') }}</div>
+        <!-- 一行一路，只留名称 + 一颗红绿点（第七十六轮他定的形状）：
+             名称不换行、超出用省略号；点一下开执行步骤弹窗；右键出「停止 / 删除」。
+             状态文字与任务全文都在 title 里，不占版面。 -->
+        <div
+          v-for="a in agents"
+          :key="a.id"
+          class="ag-row"
+          :title="`${a.name || a.id} · ${agentState(a.status)}\n${a.task || ''}`"
+          @click="emit('open-agent', a.id)"
+          @contextmenu.prevent="openAgMenu(a, $event)"
+        >
+          <i class="ag-dot" :class="a.running ? 'run' : 'stop'"></i>
+          <span class="ag-name">{{ a.name || a.id }}</span>
         </div>
       </section>
 
@@ -135,63 +129,26 @@
         </div>
       </section>
 
-      <!-- 文件列表：只列本会话读写过的文件。原来顶部还有一行「工作目录 + 路径」，
-           与输入框上方那条信息横条重复，删掉（用户点名）。 -->
-      <section v-if="tabVisible('files')" class="dock-panel" :class="{ 'is-active': tab === 'files' }">
-        <h4>文件列表</h4>
-        <div class="card">
-          <div v-if="!files.length" class="muted">暂无文件记录。</div>
-          <div v-for="f in files" :key="f" class="file">
-            <i class="fas fa-file-lines"></i>
-            <span class="mono" :title="f">{{ f }}</span>
-          </div>
-        </div>
-
-        <h4 class="sub-head">
-          工作区变更
-          <button class="k-btn sm ghost" type="button" @click="loadChanges">刷新</button>
-        </h4>
-        <div class="card">
-          <div v-if="!labGit" class="muted">
-            该功能已弃用。
-          </div>
-          <div v-else-if="chgErr" class="muted">{{ chgErr }}</div>
-          <div v-else-if="!chg.is_repo" class="muted">非 Git 仓库。</div>
-          <template v-else>
-            <div class="row">
-              <span class="muted">分支</span>
-              <span class="mono">{{ chg.branch || '—' }}</span>
-              <span class="muted">{{ chg.files.length }} 项未提交{{ chg.truncated ? '（已截断）' : '' }}</span>
-            </div>
-            <div v-if="chg.stat" class="chg-stat">{{ chg.stat }}</div>
-            <div v-for="f in chg.files.slice(0, 60)" :key="f.path" class="row chg-row">
-              <span class="chg-flag" :class="flagClass(f.status)">{{ f.status || '?' }}</span>
-              <span class="mono grow ellip" :title="f.path">{{ f.path }}</span>
-            </div>
-            <div v-if="!chg.files.length" class="muted">工作区无未提交变更。</div>
-            <div class="actions">
-              <button class="btn" type="button" :disabled="!chg.files.length" @click="$emit('git-action', 'commit')">
-                提交全部
-              </button>
-              <button class="btn" type="button" :disabled="!chg.files.length" @click="$emit('git-action', 'commit-push')">
-                提交并推送
-              </button>
-            </div>
-            <p class="muted tip">提交由服务端执行；暂存区含数据库、日志或撤销快照时会被拦截。</p>
-          </template>
-        </div>
-      </section>
-
       <!-- 用量 + 参数 -->
       <section v-if="tabVisible('usage')" class="dock-panel" :class="{ 'is-active': tab === 'usage' }">
         <h4>用量信息</h4>
         <div class="card">
+          <div v-if="themeState.id !== 'endfield'" class="turn-meter">
+            <div v-for="m in turnMetrics" :key="m.key" tabindex="0" class="turn-metric" :class="{ secondary:m.secondary }">
+              <div class="row"><span class="muted">{{m.label}}</span><span>{{turnTokens(m.key)}}</span></div>
+              <div class="turn-track"><i :style="{width:`${m.width}%`}" /></div>
+              <span class="turn-tip">{{m.note}} · {{turnTokens(m.key)}}</span>
+            </div>
+            <router-link v-if="router" class="k-btn sm" to="/usage">打开用量统计</router-link>
+          </div>
+          <template v-else>
           <!-- 这四格是**单个回合**的 token 明细（第七十四轮起随消息落库，所以刷新、切回来都还在）：
                没在跑的时候显示的是上一轮的数字，标错成「本轮」就是假话，所以跟着 busy 换词。 -->
           <div class="row" :title="turnNote"><span class="muted">{{ turnWord }}输入</span><span>{{ turnTokens('prompt_tokens') }}</span></div>
           <div class="row" :title="turnNote"><span class="muted">{{ turnWord }}输出</span><span>{{ turnTokens('completion_tokens') }}</span></div>
           <div class="row" :title="turnNote"><span class="muted">缓存</span><span>{{ turnTokens('cached_tokens') }}</span></div>
           <div class="row" :title="turnNote"><span class="muted">思考</span><span>{{ turnTokens('reasoning_tokens') }}</span></div>
+          </template>
           <div class="row" :title="ctxTitle"><span class="muted">上下文</span><span>{{ fmt(contextUsed) }} / {{ fmt(contextLimit) || '—' }}</span></div>
           <div class="actions ctx-actions">
             <button
@@ -330,9 +287,12 @@ import KInput from '../../ui/KInput.vue';
 import KDropdown from '../../ui/KDropdown.vue';
 import ComputerUsePanel from './ComputerUsePanel.vue';
 import { useEdgePeek } from '../../ui/useEdgePeek';
+import { useCollapsedPanel } from '../../ui/useCollapsedPanel';
 import { baseName } from '../../utils/diffview';
 import { formatTokens } from '../../utils/format';
 import { aiApi } from '../../api';
+import { useRouter } from 'vue-router';
+import { themeState } from '../../stores/theme';
 import { uiPrefs } from '../../stores/prefs';
 import { useChatStore } from './chatStore';
 import { toast } from '../../stores/toast';
@@ -349,11 +309,10 @@ const TASK_STATUS = [
 ];
 
 const props = defineProps({
+  drawerOpen: Boolean,
   tasks: { type: Array, default: () => [] },
   history: { type: Array, default: () => [] },
-  files: { type: Array, default: () => [] },
   usage: { type: Object, default: () => ({}) },
-  cwd: { type: String, default: '' },
   planMode: Boolean,
   agentMode: Boolean,
   readonlyMode: Boolean,
@@ -370,42 +329,11 @@ const props = defineProps({
   contextConfigured: { type: Number, default: 0 },
   /** 手动压缩在跑：那颗按钮要禁用 + 转圈（一次摘要要等上游几十秒，没反馈就像点死了） */
   pressing: { type: Boolean, default: false },
-  /** 实验室「Git 版本预览」开关（来自 localStorage，随请求一起发给后端） */
-  labGit: { type: Boolean, default: false },
   /** 展开态的栏宽（父组件拖分栏那个值）：贴边临时展开时按它判断指针是否已离开栏体 */
   dockW: { type: Number, default: 300 },
 });
 
-const emit = defineEmits(['undo', 'update-task', 'press', 'cancel-press', 'set-context', 'clear-insert', 'remove-insert', 'git-action', 'open-agent', 'review']);
-
-/* ---- 工作区变更预览 ---- */
-const chg = ref({ is_repo: false, branch: '', files: [], stat: '' });
-const chgErr = ref('');
-
-function flagClass(s) {
-  const v = String(s || '');
-  if (v.includes('D')) return 'del';
-  if (v.includes('A') || v === '??') return 'add';
-  if (v.includes('M') || v.includes('R')) return 'mod';
-  return '';
-}
-
-async function loadChanges() {
-  if (!props.labGit) return;
-  chgErr.value = '';
-  try {
-    const r = await aiApi.gitChanges({ path: props.cwd || undefined, chat_id: store.state.chatId || undefined });
-    chg.value = {
-      is_repo: !!r?.is_repo,
-      branch: r?.branch || '',
-      files: r?.files || [],
-      stat: r?.stat || '',
-      truncated: !!r?.truncated,
-    };
-  } catch (e) {
-    chgErr.value = e?.response?.data?.message || '变更读取失败';
-  }
-}
+const emit = defineEmits(['undo', 'update-task', 'press', 'cancel-press', 'set-context', 'clear-insert', 'remove-insert', 'open-agent', 'review']);
 
 const ALL_TABS = [
   { id: 'plan', label: '计划', icon: 'fas fa-list-check' },
@@ -413,11 +341,10 @@ const ALL_TABS = [
   { id: 'cu', label: '电脑', icon: 'fas fa-arrow-pointer' },   // 鼠标指针：「电脑操作」这一栏做的就是这个
   { id: 'agents', label: '子智能体', icon: 'fas fa-diagram-project' },
   { id: 'history', label: '历史', icon: 'fas fa-clock-rotate-left' },
-  { id: 'files', label: '文件', icon: 'fas fa-folder-open' },
   { id: 'usage', label: '用量参数', icon: 'fas fa-chart-simple' },
 ];
-// 默认显示：计划任务 / 后台任务 / 电脑操作 / 子智能体 / 文件列表 / 用量信息（修改历史默认不摆出来，右键标签条可勾）
-const DEFAULT_SHOWN = ['plan', 'bg', 'cu', 'agents', 'files', 'usage'];
+// 默认显示：计划任务 / 后台任务 / 电脑操作 / 子智能体 / 用量信息（修改历史默认不摆出来，右键标签条可勾）
+const DEFAULT_SHOWN = ['plan', 'bg', 'cu', 'agents', 'usage'];
 const SHOWN_KEY = 'kh.dock.tabs';
 // 「电脑」是后加的一页：老清单里没有它，光靠 DEFAULT_SHOWN 对已经有存档的人没用。
 // 补一次之后就记个标记，免得用户手动关掉后每次进来又被塞回去。
@@ -447,6 +374,7 @@ const tabs = computed(() => visibleTabs.value.filter((t) => shownTabs.value.incl
  * 以前全是 v-show —— 七个面板连同它们的表格/列表/图表一直在 DOM 里，
  * 每 5 秒那两处轮询还会连带触发重算，长会话里这就是「切个标签页也一顿」的来源。
  */
+const tabsMenu = ref(false);
 const tabsPos = ref({ x: 0, y: 0 });
 
 function persistShownTabs() {
@@ -497,13 +425,14 @@ const tab = ref(shownTabs.value[0] || 'plan');
 const seenTabs = reactive(new Set([tab.value]));
 watch(tab, (v) => { if (v) seenTabs.add(v); });
 function tabVisible(t) { return tab.value === t || seenTabs.has(t); }
-const collapsed = ref(false);
+const collapsed = useCollapsedPanel('dock');
 const dockEl = ref(null);
 const toggleEl = ref(null);
 // 收起时鼠标贴栏右边临时探出来；把手那条通道刻意排除（见 useEdgePeek 注释）
 const { peek } = useEdgePeek({
   collapsed,
   side: 'right',
+  enabled: () => uiPrefs.state.sidebarHoverExpand,
   hostEl: dockEl,
   toggleEl,
   widthOf: () => props.dockW || 300,
@@ -607,12 +536,24 @@ const bgErr = ref('');
 let bgTimer = null;
 
 /* 用量那四格的说法：跑动中才是「本轮」，静止时展示的是上一轮落库的那份（数字来源不同，别糊弄） */
+const router = useRouter();
 const turnWord = computed(() => (store.state.busy ? '本轮' : '上轮'));
 function turnTokens(key) {
   if (!store.state.busy) return `${fmt(props.usage[key])} tok`;
   const current = store.state.messages.at(-1)?.usage;
   return current?.[key] != null ? `${fmt(current[key])} tok` : '待统计';
 }
+const turnMetrics = computed(() => {
+  const u = store.state.busy ? store.state.messages.at(-1)?.usage : props.usage;
+  const rows = [
+    ['prompt_tokens', `${turnWord.value}输入`, '发送给模型的输入'],
+    ['completion_tokens', `${turnWord.value}输出`, '模型返回的输出'],
+    ['cached_tokens', '缓存', '缓存读取单独展示'],
+    ['reasoning_tokens', '思考', '上游回执中的推理用量'],
+  ];
+  const top = Math.max(1, ...rows.map(([key]) => Number(u?.[key]) || 0));
+  return rows.map(([key,label,note],i)=>({key,label,note,secondary:i>1,width:100*Math.max(0,Number(u?.[key]) || 0)/top}));
+});
 const turnNote = computed(() => (store.state.busy
   ? '这一回合的 token 明细（跑完随消息落库）'
   : '上一回合的 token 明细（从这条会话最近一条回复的落库记录读，刷新与切回来都还在）'));
@@ -669,14 +610,6 @@ watch(() => store.state.chatId, () => {
   if (tab.value === 'bg') loadBg();
   if (tab.value === 'agents') loadAgents();
 });
-// 切到「文件」页或换工作目录时刷新变更预览
-watch(
-  () => [tab.value, props.cwd, props.labGit],
-  () => {
-    if (tab.value === 'files' && props.labGit) loadChanges();
-  }
-);
-
 /* 子智能体：一行一路的紧凑清单。SSE 推来的实时进度合并进列表，
    所以主 Agent 正在派活时不用刷新也能看到步数在涨。
    卡片本身只承担两件事：点 = 看执行步骤弹窗，右键 = 停止/删除。人工下发已经撤掉
@@ -818,6 +751,15 @@ function saveCtx() {
 </script>
 
 <style scoped>
+.turn-meter { display:grid; gap:8px; margin-bottom:8px; font-variant-numeric:tabular-nums; }
+.turn-metric { position:relative; }
+.turn-track { height:5px; border-radius:3px; background:var(--border-soft); overflow:hidden; }
+.turn-track i { display:block; height:100%; border-radius:3px; background:color-mix(in srgb,var(--accent) 72%,var(--text-2)); }
+.turn-metric.secondary i { opacity:.55; }
+.turn-tip { display:none; position:absolute; z-index:3; right:0; top:100%; padding:8px; border-radius:8px; background:var(--bg-panel); box-shadow:var(--shadow); color:var(--text); font-size:11px; }
+.turn-metric:is(:hover,:focus-visible) .turn-tip { display:block; }
+.turn-meter > a { justify-self:start; text-decoration:none; }
+
 /* 右栏：对齐参考图环境信息/任务清单面板 */
 /* 面板切换动画：DOM 保留（懒渲染 + 状态不丢），显示交给 is-active，
    切过来时淡入并向上 4px 收位 —— 之前是硬切，切标签时视觉上会「跳」一下。 */
@@ -993,34 +935,8 @@ section h4 .refresh { margin-left: auto; }
   border-color: var(--ok);
   background: var(--ok-soft);
 }
-/* 工作区变更预览 */
-.sub-head { display: flex; align-items: center; gap: 8px; margin: 14px 0 6px; font-size: 13px; }
-.sub-head button { margin-left: auto; }
-.chg-row { padding: 4px 0; }
-.chg-flag {
-  font-family: var(--mono);
-  font-size: 10px;
-  min-width: 22px;
-  text-align: center;
-  color: var(--text-3);
-}
-.chg-flag.add { color: var(--ok); }
-.chg-flag.del { color: var(--danger); }
-.chg-flag.mod { color: var(--gold); }
 .ellip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chg-stat {
-  font-family: var(--mono);
-  font-size: 11px;
-  color: var(--text-3);
-  white-space: pre-wrap;
-  max-height: 120px;
-  overflow: auto;
-  padding: 6px 8px;
-  background: var(--bg-elev);
-  border-radius: var(--radius-sm);
-}
 .actions { display: flex; gap: 8px; margin-top: 8px; }
-.tip { margin: 6px 0 0; font-size: 11px; opacity: 0.8; }
 .task {
   animation: row-in 0.16s var(--ease, ease-out) both;
   display: flex;
@@ -1055,19 +971,6 @@ section h4 .refresh { margin-left: auto; }
   text-decoration: line-through;
 }
 .task.is-failed .t { color: var(--danger); }
-.file {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  padding: 6px 4px;
-  font-size: 11px;
-  color: var(--text-2);
-}
-.file .mono {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .chips {
   display: flex;
   flex-wrap: wrap;

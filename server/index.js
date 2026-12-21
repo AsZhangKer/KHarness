@@ -12,6 +12,7 @@ require('./utils/logbus').hookConsole();
 const { initDatabase, dataHome } = require('./database');
 
 initDatabase();
+require('./utils/system-proxy').applyStoredProxy();
 
 // 全局系统提示词：启动时若全局 AGENTS.md 不存在或为空，自动写入出厂模板
 try {

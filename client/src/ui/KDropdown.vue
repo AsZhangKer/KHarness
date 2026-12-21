@@ -15,6 +15,7 @@
       :class="ef ? ['sel', 'ef-dd__btn', { open, disabled }] : ['pill-btn', { open, disabled }]"
       type="button"
       :disabled="disabled"
+      :aria-label="ariaLabel || undefined"
       aria-haspopup="listbox"
       :aria-expanded="open"
       ref="triggerEl"
@@ -89,6 +90,9 @@ import { themeState } from '../stores/theme';
 
 const props = defineProps({
   items: { type: Array, default: () => [] },
+  ariaLabel: { type: String, default: '' },
+  // Filter menus may use an explicit empty-string option; action menus keep the old behavior.
+  allowEmpty: Boolean,
   modelValue: { type: [String, Number, Boolean, Object], default: '' },
   /** 覆盖触发器文案；不传则显示选中项的 label（表单里当 select 用） */
   label: { type: String, default: '' },
@@ -136,7 +140,8 @@ const visibleItems = computed(() => {
 });
 
 function isOn(item) {
-  return String(item.value) === String(props.modelValue) && props.modelValue !== '' && props.modelValue != null;
+  return !item.sep && props.modelValue != null && (props.allowEmpty || props.modelValue !== '')
+    && String(item.value) === String(props.modelValue);
 }
 
 // 面板能用的横向空间：视口与「最近的裁切祖先」的交集。
@@ -260,6 +265,8 @@ function close() {
   open.value = false;
   emit('close');
 }
+defineExpose({ close });
+
 function pick(item) {
   if (!item || item.sep || item.disabled) return;   // 分隔线 / 置灰项不响应
   emit('update:modelValue', item.value);

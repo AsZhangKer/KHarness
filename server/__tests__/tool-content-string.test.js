@@ -18,7 +18,10 @@ const provider = (api_style) => ({ api_style, base_url: 'https://example.test/v1
 function msgsWithShot() {
   return [
     { role: 'user', content: '截个图' },
-    { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'screenshot', arguments: '{}' } }] },
+    { role: 'assistant', content: '', tool_calls: [
+      { id: 'c1', type: 'function', function: { name: 'screenshot', arguments: '{}' } },
+      { id: 'c2', type: 'function', function: { name: 'read_file', arguments: '{}' } },
+    ] },
     {
       role: 'tool',
       tool_call_id: 'c1',
@@ -32,13 +35,27 @@ function msgsWithShot() {
 }
 
 describe('tool 消息 content 的线路投影', () => {
-  it('openai 兼容：数组 content 被压成字符串，图片变成占位', () => {
-    const req = protocols.buildChatRequest(provider('openai'), { model: 'm', messages: msgsWithShot(), stream: true });
-    const tool = req.body.messages.find((m) => m.role === 'tool' && m.tool_call_id === 'c1');
-    expect(typeof tool.content).toBe('string');
+  it('openai 兼容：回执仍是字符串，图移到整批回执之后的多模态消息里', () => {
+    const messages = msgsWithShot();
+    const req = protocols.buildChatRequest(provider('openai'), { model: 'm', messages, stream: true });
+    expect(req.body.messages.map(m => m.role)).toEqual(['user', 'assistant', 'tool', 'tool', 'user']);
+    const [, , tool, second, attachment] = req.body.messages;
     expect(tool.content).toContain('已截图');
-    expect(tool.content).toContain('[图片]');
-    expect(JSON.stringify(tool)).not.toContain('image_url');
+    expect(tool.content).toContain('附件');
+    expect(JSON.stringify(tool)).not.toContain(IMG);
+    expect(second.content).toBe('普通文本结果');
+    expect(attachment.content[0].text).toContain('c1');
+    expect(attachment.content[1]).toEqual({ type: 'image_url', image_url: { url: IMG } });
+    expect(messages).toHaveLength(4);
+    expect(messages[2].content[1].image_url.url).toBe(IMG);
+  });
+
+  it('custom：附件进入 messages，但不改变 prompt 或重复序列化图片', () => {
+    const custom = { ...provider('custom'), custom: { body: { messages: '{{messages}}', prompt: '{{prompt}}' } } };
+    const req = protocols.buildChatRequest(custom, { model: 'm', messages: msgsWithShot(), stream: true });
+    expect(req.body.prompt).toBe('截个图');
+    expect(req.body.messages.filter(m => m.role === 'tool').every(m => typeof m.content === 'string')).toBe(true);
+    expect(req.body.messages.at(-1).content[1].image_url.url).toBe(IMG);
   });
 
   it('openai 兼容：本来就是字符串的 tool 结果原样不动（含空串）', () => {

@@ -1,0 +1,53 @@
+<script setup>
+import KDropdown from '../../../ui/KDropdown.vue';
+import {computed, ref} from 'vue';
+import {confirmDialog} from '../../../stores/confirm';
+import {errFull} from '../../../utils/errText';
+import {aiApi} from '../../../api';
+import {toast} from '../../../stores/toast';
+const props=defineProps({skills:Array, refresh:Function, remove:Function});
+const q=ref(''), src=ref(''), edit=ref(false), error=ref(''), busy=ref(false);
+const draft=ref({name:'',description:'',content:'',filename:''});
+const rows=computed(()=>props.skills.filter(s=>(!src.value || (s.source||'内置')===src.value) && [s.name,s.description,s.parent,s.source_dir].join(' ').toLowerCase().includes(q.value.trim().toLowerCase())));
+function open(){draft.value={name:'',description:'',content:'',filename:''};error.value='';edit.value=true;}
+async function file(ev){
+  const f=ev.target.files[0];ev.target.value='';if(!f)return;
+  if(f.size>200*1024){error.value='文件不能超过 200 KB';return;}
+  if(draft.value.content.trim() && !await confirmDialog('读取文件会替换当前未保存的草稿。',{okText:'读取文件'})) return;
+  try {const content=await f.text();if(!content.trim())throw Error('文件内容为空');draft.value={name:'',description:'',content,filename:f.name};error.value='';}
+  catch(e){error.value=errFull(e);}
+}
+async function save(){
+  busy.value=true;error.value='';
+  try {
+    const body={...draft.value,name:draft.value.name.trim(),description:draft.value.description.trim()};
+    try{await aiApi.importSkill(body);}catch(e){
+      if(e?.response?.status!==409 || !e.response.data?.data?.exists)throw e;
+      if(!await confirmDialog('同名技能已存在。替换 SKILL.md 不会删除附带资源。',{okText:'替换'}))return;
+      await aiApi.importSkill({...body,overwrite:true});
+    }
+    edit.value=false;await props.refresh();toast('技能已保存','success');
+  } catch(e){error.value=errFull(e,'保存技能失败');}
+  finally{busy.value=false;}
+}
+</script>
+<template>
+  <div class="manage-workspace">
+    <header class="manage-line"><div class="stretch"><h3>{{edit?'新建或导入技能':'技能库'}}</h3><p>{{edit?'可以从 SKILL.md 读取名称与说明。':'查看已发现的技能，管理本地自定义指令。'}}</p></div><button class="k-btn" v-if="edit" :disabled="busy" @click="edit=false">返回技能库</button><button v-else class="k-btn primary" @click="open">新建或导入</button></header>
+    <form v-if="edit" class="manage-form" @submit.prevent="save">
+      <label>载入 Markdown（可选）<input type="file" accept=".md,.markdown,text/markdown,text/plain" @change="file" :disabled="busy"></label>
+      <label>技能标识<input class="k-input" v-model="draft.name" placeholder="例如 code-review，可留空"></label>
+      <label>用途与适用场景<input class="k-input" v-model="draft.description" placeholder="留空时使用 YAML 说明"></label>
+      <label>SKILL.md 正文<textarea class="k-input" rows="10" spellcheck="false" v-model="draft.content" /></label>
+      <p v-if="error" class="bad" role="alert">{{error}}</p><button class="k-btn primary" :disabled="busy || !draft.content.trim()">{{busy?'保存中…':'保存为 SKILL.md'}}</button>
+    </form>
+    <template v-else>
+      <div class="manage-line filters"><input class="k-input" type="search" aria-label="搜索技能" placeholder="搜索名称、说明或目录" v-model="q"><KDropdown v-model="src" :items="[{value:'',label:'全部来源'},...Array.from(new Set(skills.map(s=>s.source||'内置')),value=>({value,label:value}))]" aria-label="技能来源" width="160px" allow-empty /><small>{{rows.length}} / {{skills.length}} 项</small></div>
+      <p v-if="!rows.length" class="manage-empty">{{skills.length?'没有匹配的技能':'暂无技能，可在此创建，或放进 ~/.agents/skills。'}}</p>
+      <div v-else><details class="manage-record" v-for="s in rows" :key="s.key||s.name">
+        <summary><b>{{s.name}}</b><small>{{s.source||'内置'}} · {{s.standard?'标准格式':'兼容格式'}}<template v-if="s.parent"> · {{s.parent}} 的子技能</template><template v-else-if="s.children?.length"> · {{s.children.length}} 个子技能</template></small></summary>
+        <div class="manage-detail"><p>{{s.description||'未提供用途说明'}}</p><code v-if="s.source_dir && s.source!=='内置'">{{s.source_dir}}</code><small v-for="note in s.diagnostics" :key="note">{{note}}</small><button class="k-btn sm bad" v-if="s.source==='自定义'" @click="remove(s)">移除技能</button><small v-else>此来源只读</small></div>
+      </details></div>
+    </template>
+  </div>
+</template>

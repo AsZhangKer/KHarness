@@ -33,6 +33,8 @@ const scheduledStore = require('../utils/scheduled-store');   // 定时/自动�
 const sidebar = require('../utils/sidebar');
 const mcp = require('../utils/mcp');
 const selfguard = require('../utils/selfguard');
+const khDbRead = require('../utils/kh-db-read');
+const APPROVED_DB_READ = Symbol('one approved KH database read');
 const toolgate = require('../utils/toolgate');
 const lanbridge = require('../utils/lanbridge');   // 局域网手机审批/回答桥
 const aibroadcast = require('../utils/aibroadcast');   // 一轮生成的实时广播（两端同步）
@@ -252,7 +254,8 @@ function decodeConsoleOutput(buf) {
 router.get('/shell', wrap(async (req, res) => {
   const current = getShellSetting();
   const candidates = shellprobe.agentShellCandidates();
-  ok(res, { platform: process.platform, current, candidates, is_set: !!current });
+  const mode = db.prepare("SELECT value FROM settings WHERE key = 'agent_shell_custom'").get();
+  ok(res, { platform: process.platform, current, candidates, is_set: !!current, custom: mode ? mode.value === '1' : null });
 }));
 
 router.put('/shell', wrap(async (req, res) => {
@@ -264,7 +267,12 @@ router.put('/shell', wrap(async (req, res) => {
   const resolved = shellprobe.resolveShellInput(raw);
   if (!resolved.ok) return fail(res, 400, resolved.message);
   const shell = resolved.path;
-  db.prepare("INSERT INTO settings (key, value) VALUES ('agent_shell', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP").run(shell);
+  const custom = !!shell && req.body?.custom === true;
+  const save = db.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP");
+  db.transaction(() => {
+    save.run('agent_shell', shell);
+    save.run('agent_shell_custom', custom ? '1' : '0');
+  })();
   ok(res, { shell }, shell ? `默认 Shell 已设为 ${shell}` : '已恢复系统默认 Shell');
 }));
 
@@ -497,7 +505,7 @@ const DANGEROUS_CMD = new RegExp([
 //   default 默认：仅当操作越出工作目录、涉系统关键设置、或为危险命令时审批
 //   exempt 免除：除高权限操作外全部自动放行
 //   fullsend FULL-SEND：任何操作一律自动放行（**含全屏截取**）、黑名单/高priv/Computer Use 门/项目根边界全部跳过；
-//            唯一还挡着的是上面那堵「KHarness 自己的数据」隐身墙 —— 它护的是主库里的真实密钥，不是权限
+//            仍保留私有数据防护、专用数据库查询逐次审批和高危结束进程的单独闸门。
 function decideApproval2(chatId, name, args, cwd, projectRoot, bypass, cuPre) {
   const mode = effectiveApprovalMode(chatId);
   // 这条会话在远端：路径判定必须换成 posix（一次 SQLite 查表，微秒级）
@@ -510,6 +518,13 @@ function decideApproval2(chatId, name, args, cwd, projectRoot, bypass, cuPre) {
   for (const p of subj.paths) {
     const priv = privatepaths.guardPrivatePath(p, { chatId });
     if (priv) return { need: false, level: null, reason: null, isHigh: false, denied: priv };
+  }
+
+  // 专用查询始终单次审批，优先于免除模式、白名单与自动放行。
+  if (name === 'kh_db_read') {
+    if (perms.evaluate(subj).verdict === 'deny') return { denied: '权限黑名单禁止查询 KHarness 数据库。' };
+    return { need: true, level: 'red', isHigh: true, onceOnly: true,
+      reason: '只读查询 KHarness 数据库，返回数据将交给当前模型，可能包含私人记录。请核对表和字段；本次批准不会记住。' };
   }
 
   // FULL-SEND：隐身墙之上不再有任何闸门 —— 黑名单、高priv、Computer Use 门、MCP 破坏性、严格/默认审批全跳
@@ -597,8 +612,8 @@ function decideApproval2(chatId, name, args, cwd, projectRoot, bypass, cuPre) {
 }
 
 // 收集一次工具调用的判定对象：命令原文 + 全部涉及路径（绝对化）+ 参数文本
-// remote=true 时路径按 posix 绝对化（远程会话的 cwd 是 /home/user 这种远端路径，
-// 用 path.resolve 会得出 D:\home\user，越界判定立刻全错 → 每次操作都弹审批）
+// remote=true 时路径按 posix 绝对化（远程会话的 cwd 是 /home/example 这种远端路径，
+// 用 path.resolve 会得出 D:\home\ker，越界判定立刻全错 → 每次操作都弹审批）
 function collectToolSubjects(name, args, cwd, remote = false) {
   const paths = [];
   const keywords = [];
@@ -615,6 +630,13 @@ function collectToolSubjects(name, args, cwd, remote = false) {
     command = String(args?.command || '');
     // 命令里出现的绝对路径（含 Windows 盘符路径）；/c、/y 等开关已由 permissions 模块排除
     for (const p of perms.extractPaths(command)) pushPath(p);
+    if (!remote) {
+      // 普通 Shell 不作为数据库查询入口。也认明确传入的相对数据库文件参数。
+      for (const token of perms.splitArgs(command)) {
+        const target = token.replace(/^-[-\w]+=/, '');
+        if (/(?:^|[\\/])kh\.db(?:$|[-.])/i.test(target)) pushPath(target);
+      }
+    }
     keywords.push(command);
   } else {
     pushPath(args?.path);
@@ -808,7 +830,7 @@ function noteTextAttempt(row) {
   return false;
 }
 
-function waitApproval(id, deniedList, onExpire) {
+function waitApproval(id, deniedList, onExpire, { onceOnly = false } = {}) {
   return new Promise((resolve) => {
     // 等待时长可在「设置 → 常规」改；到点按拒绝处理，不让一轮对话永远挂在那儿
     const waitMs = numSetting('approval_timeout_seconds', 180, 30, 3600) * 1000;
@@ -823,12 +845,9 @@ function waitApproval(id, deniedList, onExpire) {
       if (r.timeout) { try { onExpire && onExpire(); } catch (e) { /* 流已断开 */ } }
     };
     timer = setTimeout(() => settle({ allow: false, timeout: true }), waitMs);
-    pendingApprovals.set(id, (allow) => {
-      if (!pendingApprovals.has(id)) return;
-      pendingApprovals.delete(id);
-      if (timer) clearTimeout(timer);
-      resolve({ allow });
-    });
+    const approve = allow => settle({ allow });
+    approve.onceOnly = onceOnly;
+    pendingApprovals.set(id, approve);
     deniedList.push(() => settle({ allow: false, timeout: true }));
   });
 }
@@ -867,7 +886,8 @@ router.post('/chat/approve', wrap((req, res) => {
   const id = String(req.body?.id || '');
   const resolver = pendingApprovals.get(id);
   if (!resolver) return fail(res, 404, '审批请求不存在或已过期');
-  if (req.body?.allow && req.body?.always && req.body?.target) {
+  const remember = !!(!resolver.onceOnly && req.body?.allow && req.body?.always && req.body?.target);
+  if (remember) {
     const chatId = parseInt(req.body.chat_id);
     if (Number.isInteger(chatId)) {
       const t = req.body.target;
@@ -878,7 +898,7 @@ router.post('/chat/approve', wrap((req, res) => {
   }
   resolver(!!req.body?.allow);
   notifyMobileResolved('approval', id, { allow: !!req.body?.allow });
-  ok(res, null, req.body?.allow ? (req.body?.always ? '已批准，后续同目标不再询问' : '已批准') : '已拒绝');
+  ok(res, null, req.body?.allow ? (remember ? '已批准，后续同目标不再询问' : '已批准') : '已拒绝');
 }));
 
 // ---------- 正在运行的工具句柄（供「超时」按钮定位到本会话当前命令） ----------
@@ -903,7 +923,10 @@ const pressingChats = new Set();
  * 它跑完照旧落库（虽然现在有 userMsgExists 这道闸）、照旧重写锚点/高水位，
  * 下一发还攥着撤回前那份 upstreamMsgs —— 表现就是他报的「撤回之后上下文被污染、百分比不对」。
  */
-const liveTurns = new Map(); // chatId -> { abort, done: Promise }
+const liveTurns = new Map(); // chatId -> { abort, done: Promise, runId }
+router.get('/active-turns', wrap((req, res) => {
+  ok(res, { runs:[...liveTurns.entries()].map(([chat_id, turn]) => ({ chat_id, run_id:turn.runId })) });
+}));
 
 /**
  * 「正在跑的压缩」的中止器：手动 / 自动压缩都登记在这里，`/chat/press/cancel` 按 chatId 取消。
@@ -1980,27 +2003,52 @@ function listSkills() {
   return all;
 }
 
-/**
- * 用户消息里的 @技能名 —— 只在这一次回合把技能正文交给模型（不进 /skills-load 的常驻列表，
- * 下一轮它自己就没有了）。判据是「@ 后面那一整段正好等于某个技能名」：
- * token 里不许出现 / \ 这类分隔符，所以 @src/a.ts 这种文件引用不会被误当技能，两边不打架。
- * 同名冲突时按名字表命中就是技能（默认口径：技能优先），要引用同名文件请写带路径的那一种写法。
- */
-function skillMentionsIn(text, skills) {
+/** 裸 @ 同名时由当前目录的文件占先；@$ 明确选择技能，不访问文件系统。 */
+async function skillMentionsIn(text, skills, fileExists = async () => false) {
   const s = String(text || '');
   if (!s.includes('@') || !Array.isArray(skills) || !skills.length) return [];
-  const byName = new Map(skills.map((x) => [String(x.name || '').toLowerCase(), x]));
+  const byName = new Map(skills.map(x => [String(x.name || '').toLowerCase(), x]));
   const out = [];
-  // Consume the complete unquoted mention before testing it as a skill name.
-  // A file path or @tool:name must never activate a skill with the same prefix.
-  for (const m of s.matchAll(/(?:^|[\s(（\[{【「『])@([^\s@)）\]}】」』，。、；!?！？'"`<>]+)/g)) {
-    const hit = byName.get(String(m[1] || '').toLowerCase());
-    if (hit && !out.includes(hit)) out.push(hit);
+  const checked = new Map();
+  for (const m of s.matchAll(/(?:^|[\s(（\[{【「『，。；：、!?！？])@(?:"(?:""|[^"\r\n])*"?|tool:[^\s@]+|(\$?)([^\s@$)）\]}】」』，。、；：!?！？'"`<>]+))/g)) {
+    const name = m[2];
+    if (!name || /[\\/:]/.test(name)) continue;
+    const hit = byName.get(name.toLowerCase());
+    if (!hit || out.includes(hit)) continue;
+    if (!m[1]) {
+      if (!checked.has(name)) checked.set(name, await fileExists(name));
+      if (checked.get(name)) continue;
+    }
+    out.push(hit);
   }
   return out;
 }
 
+async function cwdEntryExists(name, cwd, remoteHost) {
+  try {
+    if (remoteHost) await remoteUtil.sftp.stat(remoteHost, remoteexec.rj(cwd, name));
+    else await fsp.lstat(path.join(cwd, name));
+    return true;
+  } catch (e) {
+    // 无法确定文件是否存在时，不意外注入技能；显式 @$ 仍然可用。
+    return !['ENOENT', 'NO_SUCH_FILE', 2].includes(e?.code);
+  }
+}
+
 const AGENT_TOOLS = [
+  {
+    type: 'function',
+    function: {
+      name: 'kh_db_read',
+      description: '只读查询 KHarness 自己的数据库。任何审批模式都要用户当次批准，数据会回喂给模型。空参数列出表；只填 table 查看字段；table + columns 读取指定字段。不能执行 SQL 或修改数据库。',
+      parameters: {
+        type: 'object', properties: {
+          ...Object.fromEntries(Object.entries(TOOL_SCHEMAS.kh_db_read).map(([key, field]) =>
+            [key, { type: field.type, description: field.desc }])),
+        },
+      },
+    },
+  },
   {
     type: 'function',
     function: {
@@ -2251,6 +2299,7 @@ const chatSenders = new Map();       // chatId -> send(evt)
 subagent.setHost({
   defaultCwd: AGENT_DEFAULT_CWD,
   execTool: (...a) => execTool(...a),
+  toolResultContent: (result, text, chatId) => buildUpstreamContent('tool', feedTextWithShot(result, text, chatId).text).content,
   redact: (s) => redactSecrets(s),
   resolveToolName: (n) => resolveToolName(n),
   builtinToolDefs: (names) => AGENT_TOOLS.filter(t => names.has(t.function?.name)),
@@ -3060,7 +3109,7 @@ async function execToolInner(rawName, args, cwd, holder = { child: null }, proje
   // 只读模式：禁止一切修改/执行类工具，仅允许查看（read/list/grep/glob/web_fetch/load_skill 与只读扩展工具）
   // 内置浏览器同理：开页面/读结构算查看，点击/输入/按键算改动（可能提交表单），只读模式下拦掉
   const MUTATE_TOOLS = new Set(['run_command', 'run_background', 'write_file', 'edit_file', 'delete_file', 'delete_dir', 'create_dir', 'rename_file',
-    'browser_click', 'browser_type', 'browser_press', 'browser_select']);
+    'browser_click', 'browser_type', 'browser_press', 'browser_select', 'browser_lock', 'browser_unlock']);
   // Computer Use 的改动类动作并入只读模式禁用集（点击/输入/按键/滚动/关窗/启动/拖拽/激活）
   for (const n of cuse.CU_MUTATE) MUTATE_TOOLS.add(n);
   if (readonlyMode && MUTATE_TOOLS.has(name)) {
@@ -3089,10 +3138,22 @@ async function execToolInner(rawName, args, cwd, holder = { child: null }, proje
     const r = await remoteexec.execRemoteTool(hostRow, name, args, cwd, { projectRoot, chatId, holder });
     if (r !== undefined) return r;
   }
+  // 能识别到的数据库文件参数，即使在没有审批界面的入口也不能直接执行。
+  if (name === 'run_command' || name === 'run_background') {
+    for (const target of collectToolSubjects(name, args, cwd).paths) {
+      if (privatepaths.isDatabasePath(target)) return { error: khDbRead.NO_APPROVAL, denied: true };
+      const real = await fsp.realpath(target).catch(() => target);
+      if (privatepaths.isDatabasePath(real)) return { error: khDbRead.NO_APPROVAL, denied: true };
+    }
+  }
   // 文件类工具：先过路径安全防护
   if (FILE_TARGET_TOOLS.has(name)) {
     const guard = await guardTargetPath(name === 'grep' || name === 'glob' ? (args?.path || '.') : args?.path, cwd, projectRoot, chatId);
     if (guard) return guard;
+    if (name === 'rename_file' && (args?.new_path || args?.to)) {
+      const dest = await guardTargetPath(args.new_path || args.to, cwd, projectRoot, chatId);
+      if (dest) return dest;
+    }
   }
   try {
     // Plan 模式的计划任务工具。不注册进 toolgate：它的开关是「这个会话开没开 Plan」，
@@ -3101,6 +3162,10 @@ async function execToolInner(rawName, args, cwd, holder = { child: null }, proje
     // 开关型扩展工具（外部 API 接口 + 后台任务/记忆/ask_user）：未启用时明确告知模型，避免它反复尝试
     if (toolgate.isGateTool(name)) return await toolgate.run(name, args, Object.assign({ chatId, cwd }, ctx));
     switch (name) {
+      case 'kh_db_read': {
+        if (!ctx[APPROVED_DB_READ]) return { error: khDbRead.NO_APPROVAL, denied: true };
+        return { output: JSON.stringify(khDbRead.readDatabase(args)) };
+      }
       case 'scheduled_task': {
         const action = String(args?.action || '').toLowerCase();
         if (readonlyMode && ['create', 'update', 'delete'].includes(action)) {
@@ -3512,7 +3577,7 @@ function agentSystemPrompt(cwd, opts = {}) {
       ? `${s.name}（入口，含 ${s.children.length} 个子技能：${s.children.join('、')}；先 load 它，再按它里面的指引取子技能）`
       : s.name));
     lines.push(skills.length
-      ? `- 可用技能（${tops.length} 个入口 / 共 ${skills.length} 个）：${parts.join('；')}。技能详情不在此展开；执行对应专项任务（部署/重启/git/数据库等）前，先调用 load_skill(name) 获取完整说明再行动。用户消息中的 @技能名 表示用户要求你加载该技能。`
+      ? `- 可用技能（${tops.length} 个入口 / 共 ${skills.length} 个）：${parts.join('；')}。技能详情不在此展开；执行对应专项任务（部署/重启/git/数据库等）前，先调用 load_skill(name) 获取完整说明再行动。用户可用 @$技能名 明确加载技能；裸 @名称 优先引用当前工作目录下同名文件。`
       : '- 当前无可用技能');
   }
   // /skills-load：用户在界面上为本会话勾选的技能，正文直接注入（无需模型再调 load_skill）
@@ -3528,7 +3593,7 @@ function agentSystemPrompt(cwd, opts = {}) {
   if (Array.isArray(onceSkills) && onceSkills.length) {
     for (const s of onceSkills.slice(0, 6)) {
       if (!s || !s.body) continue;
-      lines.push(`\n<<本轮由主人 @${s.name} 临时加载的技能（只在这一轮生效，必须遵循）>>\n${String(s.body).substring(0, SKILL_INJECT_MAX)}`);
+      lines.push(`\n<<本轮由主人点名 ${s.name} 临时加载的技能（只在这一轮生效，必须遵循）>>\n${String(s.body).substring(0, SKILL_INJECT_MAX)}`);
     }
   }
   // AGENTS.md 长期记忆（哈希校验热加载；全局兜底 + 项目/目录覆盖叠加）
@@ -5195,7 +5260,7 @@ function insideRoot(dir, root) {
  * 所以在任何 resolve / 比较之前先还原成盘符路径。
  *
  * 只认「/ + 单个字母 + 斜杠或结尾」：/d/test、/c/Users、/mnt/d/test。
- * /dev/null、/tmp/x、/home/user 的第二个字符都不是斜杠，不会被误当盘符。
+ * /dev/null、/tmp/x、/home/example 的第二个字符都不是斜杠，不会被误当盘符。
  */
 function msysToWinPath(p) {
   if (process.platform !== 'win32') return p;
@@ -5393,29 +5458,16 @@ function normalizeInputPath(p) {
   return path.resolve(s);
 }
 
-// 路径相等判断：Windows 文件系统不区分大小写
-function samePath(a, b) {
-  if (process.platform === 'win32') return a.toLowerCase() === b.toLowerCase();
-  return a === b;
-}
-
-function validateProjectRoot(root, excludeId = 0) {
+function validateProjectRoot(root) {
   let st;
   try { st = fs.statSync(root); } catch (e) { return `目录不存在：${root}`; }
   if (!st.isDirectory()) return `不是目录：${root}`;
   try { fs.accessSync(root, fs.constants.W_OK); } catch (e) { return `目录没有写权限：${root}`; }
-  const all = db.prepare('SELECT id, root_path FROM projects WHERE id != ?').all(excludeId);
-  for (const row of all) {
-    if (samePath(path.resolve(row.root_path), root)) {
-      return `该目录已被其他项目使用（${row.root_path}）`;
-    }
-  }
   return null;
 }
 
 // 远程项目根目录校验：一个字节都不碰本地 fs —— 用 SFTP 看它存不存在、是不是目录。
-// 重名判断按「同一台主机内」比，跨主机的 /srv/app 互不冲突。
-async function validateRemoteRoot(host, root, excludeId = 0) {
+async function validateRemoteRoot(host, root) {
   if (!root || root === '/') return `远端项目目录要写成绝对路径（如 /srv/${host.name}）`;
   if (root.length > 300) return '远端路径过长';
   try {
@@ -5423,10 +5475,6 @@ async function validateRemoteRoot(host, root, excludeId = 0) {
     if (st.type !== 'dir') return `远端目标不是目录：${root}`;
   } catch (e) {
     return `远端目录不存在或读不到：${root}（${e.message}）`;
-  }
-  const dup = db.prepare('SELECT id, root_path FROM projects WHERE remote_id = ? AND id != ?').all(host.id, excludeId);
-  for (const row of dup) {
-    if (row.root_path === root) return `该远端目录已被其他项目使用（${root}）`;
   }
   return null;
 }
@@ -5467,7 +5515,7 @@ router.put('/projects/:id', wrap(async (req, res) => {
     let root = row.root_path;
     if (req.body?.root_path !== undefined) {
       root = remoteUtil.posixPath(req.body.root_path);
-      const err = await validateRemoteRoot(host, root, id);
+      const err = await validateRemoteRoot(host, root);
       if (err) return fail(res, 400, err);
     }
     db.prepare('UPDATE projects SET name = ?, root_path = ? WHERE id = ?').run(name, root, id);
@@ -5489,7 +5537,7 @@ router.put('/projects/:id', wrap(async (req, res) => {
   if (req.body?.root_path !== undefined) {
     if (!String(req.body.root_path || '').trim()) return fail(res, 400, '请提供项目工作目录');
     root = normalizeInputPath(req.body.root_path);
-    const err = validateProjectRoot(root, id);
+    const err = validateProjectRoot(root);
     if (err) return fail(res, 400, err);
   }
   db.prepare('UPDATE projects SET name = ?, root_path = ? WHERE id = ?').run(name, root, id);
@@ -6243,6 +6291,15 @@ router.get('/status', wrap((req, res) => {
 // 含图消息转为 vision content 数组，token 失效则用占位文本，保证上下文始终可用
 function buildUpstreamContent(role, content) {
   if (role === 'assistant') return { role, content };
+  if (role === 'user' && content.includes('[[source:')) {
+    content = content.replace(/\[\[source:([^\]\r\n]{1,8192})\]\]/g, (_marker, encoded) => {
+      try {
+        const source = decodeURIComponent(encoded);
+        if (!source || /[\x00-\x1f]/.test(source)) return '[源文件路径无效]';
+        return `[本机文本文件引用，未附正文；需要内容时通过 read_file 并遵循路径审批：${JSON.stringify(redactSecrets(source))}]`;
+      } catch { return '[源文件路径无效]'; }
+    });
+  }
   if (role === 'user' && content.includes('[[paste:')) content = content.replace(paste.MARKER, (_marker, id, index) => pasteDocs.describe(id, index));
   const matches = [...content.matchAll(/\[\[img:([a-f0-9]+)\]\]/g)];
   if (matches.length === 0) return { role, content };
@@ -6364,7 +6421,7 @@ router.post('/chat', (req, res) => {
   let cwd = null;
   const bodyCwd = typeof req.body?.cwd === 'string' ? req.body.cwd.trim() : '';
   // 远程会话的 cwd 是「远端路径」，上面那套本机 fs.statSync / path.resolve 校验一条都不能用：
-  // Windows 上 '/home/user' 会被看成 'D:\home\user' → 判不存在 → 掉回本机默认目录（装机版里就是
+  // Windows 上 '/home/example' 会被看成 'D:\home\ker' → 判不存在 → 掉回本机默认目录（装机版里就是
   // resources/server），于是每条远端命令前置的 cd 都失败，整轮工具调用全废（真机踩过）。
   const turnRemoteId = chatRow?.remote_id || chatRow?.project_remote_id || project?.remote_id || null;
   if (turnRemoteId) {
@@ -6640,7 +6697,7 @@ const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, ro
       {
         let finish;
         const done = new Promise((r) => { finish = r; });
-        liveTurns.set(Number(chatId), { abort: onAbort, done, finish, interject: interjectTurn });
+        liveTurns.set(Number(chatId), { abort: onAbort, done, finish, interject: interjectTurn, runId });
       }
       touchChatStmt.run(chatId);
       if (requestedApprovalMode) setChatApprovalMode(chatId, requestedApprovalMode);
@@ -6839,7 +6896,7 @@ const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, ro
             // 用户点「停止」（AbortError）、超时、目标站 DNS 失败，退直连也救不了。
             if (dispatcher && !directOnly && proxylayer.isProxyConnectError(e)) {
               directOnly = true;
-              send({ t: 'note', message: `[${row.display_name}] 代理 ${row.proxy_host}:${row.proxy_port || 7890} 连不上，本次改走直连重试…` });
+              send({ t: 'note', message: `[${row.display_name}] 模型代理 ${row.proxy_host}:${row.proxy_port || 7890} 连不上，本次改用全局网络设置重试…` });
               continue;
             }
             // 连接级失败（复用的 keep-alive socket 被对面掐了、半死连接、ECONNRESET）：
@@ -7370,7 +7427,7 @@ const runAgent = async (msgs, rows) => {
         const loadedSkillObjs = (chatId ? getLoadedSkills(chatId) : [])
           .map(n => listSkills().find(s => s.name === n)).filter(Boolean);
         // @技能名：只活在**这一轮**的那份（库里的消息原样不动，下一轮上文里就没它了）
-        const onceSkillObjs = skillMentionsIn(content, listSkills());
+        const onceSkillObjs = await skillMentionsIn(content, listSkills(), name => cwdEntryExists(name, cwd, remoteHost));
         const promptOpts = { projectRoot: project ? project.root_path : null, planMode, agentsFiles, readonlyMode, loadedSkills: loadedSkillObjs, onceSkills: onceSkillObjs, remote: remoteHost };
         const upstreamMsgs = [{ role: 'system', content: agentSystemPrompt(cwd, promptOpts) }, ...msgs];
         // 上游消息里「上文基底」占 1..baseLen（0 是 system），其后才是本轮新增的问答与工具往返。
@@ -7476,7 +7533,7 @@ const runAgent = async (msgs, rows) => {
         const remindUncommitted = async () => {
           if (!labs.uncommittedTip || uncommittedChecked) return;
           uncommittedChecked = true;
-          // 远程会话要去那台机器上问 git（本机对 /home/user 跑 git 只会静默失败，等于这个开关对远程无效）
+          // 远程会话要去那台机器上问 git（本机对 /home/example 跑 git 只会静默失败，等于这个开关对远程无效）
           const tipHost = remoteHostFor(chatId);
           const st = tipHost ? await gitRunRemote(tipHost, cwd, ['status', '--porcelain']) : await gitRun(cwd || process.cwd(), ['status', '--porcelain']);
           if (!st.ok) return;   // 不是仓库或 git 不可用：不打扰
@@ -8031,7 +8088,7 @@ const runAgent = async (msgs, rows) => {
                 const decisionPromise = waitApproval(approvalId, onAbort.deniedList, () => {
                   send({ t: 'approval_expired', id: approvalId });
                   notifyMobileResolved('approval', approvalId, { expired: true });
-                });
+                }, { onceOnly: dec.onceOnly });
                 // 局域网手机桥：把审批推给手机。手机回复时经 pendingApprovals 的 resolver 写入决定，
                 // 与电脑端竞争、先到先得（手机批准/拒绝后，电脑端那张卡自动退场，不会 404）。
                 if (lanbridge.enabled()) {
@@ -8071,7 +8128,8 @@ const runAgent = async (msgs, rows) => {
               }
               // 前台命令开始执行：通知前端点亮「判定超时」按钮（结束时置 null）
               if (name === 'run_command') send({ t: 'cmd_running', command: String(args.command || '').substring(0, 200) });
-              result = await execTool(name, args, cwd, toolHolder, project ? project.root_path : null, readonlyMode, effectiveApprovalMode(chatId), chatId, { ...askCtx, approveSoftSelfKill: true });
+              result = await execTool(name, args, cwd, toolHolder, project ? project.root_path : null, readonlyMode, effectiveApprovalMode(chatId), chatId, { ...askCtx, approveSoftSelfKill: true,
+                [APPROVED_DB_READ]: name === 'kh_db_read' && dec.onceOnly === true });
               if (name === 'run_command') send({ t: 'cmd_running', command: null });
               // 计划工具改完表立刻推给右侧「计划」面板（正文标签那条老兜底路径同样这么推）
               if (plantools.PLAN_NAMES.has(name) && !result.error) send({ t: 'tasks', tasks: getTasks(chatId) });
@@ -9332,7 +9390,7 @@ module.exports._internal = {
   anchorRealTokens, anchorBodyTokens, setContextAnchor, clearContextAnchor, outputReserveTokens,
   // 工具往返入库 + pruner（第一百一十五轮）
   appendChatPart, appendToolResultPart, loadChatParts, pruneToolParts, replayTurnParts,
-  readFileWindow, READ_FILE_MAX_LINES, execTool,
+  readFileWindow, READ_FILE_MAX_LINES, execTool, skillMentionsIn, cwdEntryExists, decideApproval2,
   COMPRESS_KEEP_FLOOR, COMPRESS_KEEP_TOKENS, compressKeepCount, compressChat, IMAGE_TOKEN_ESTIMATE,
   upstreamTimeoutRetryMax, isUpstreamTimeout,
   resolveThinkingVariant,

@@ -2,7 +2,7 @@
 //
 // 原来这个判断在 9 个地方各抄了一遍（聊天、压缩、跑分、拉模型列表、ping、侧栏、子智能体、监工、托管），
 // 要加「全局禁用代理」这个开关就得改 9 处，很容易漏 —— 漏掉的那条路会偷偷继续走代理。
-// 现在统一收在这里，并且多一个能力：**代理连不上时自动退回直连**（见 isProxyConnectError）。
+// 现在统一收在这里，并且多一个能力：**模型代理连不上时退回全局网络策略**（见 isProxyConnectError）。
 const { db } = require('../database');
 const netclient = require('./netclient');
 
@@ -21,7 +21,7 @@ let cachedDisabled = null;
 let cachedAt = 0;
 
 /**
- * 「禁用全局代理设定」开关（设置 → 常规）。读一次缓存 5 秒：
+ * 「禁用模型代理」开关（设置 → 网络）。读一次缓存 5 秒：
  * 每条消息都要判一次，而这是同一张表里的同一个值，没必要每条请求都查。
  */
 function proxyGloballyDisabled() {
@@ -35,7 +35,7 @@ function proxyGloballyDisabled() {
 
 function cacheBust() { cachedAt = 0; cachedDisabled = null; }
 
-/** 该提供商这次请求该用哪个 dispatcher；返回 undefined = 直连（直连走 netclient 那套全局 Agent） */
+/** 该提供商这次请求该用哪个 dispatcher；返回 undefined = 使用 netclient 全局网络策略（可能走全局系统代理） */
 function proxyFor(row) {
   if (!row || !row.proxy_enabled || !row.proxy_host) return undefined;
   if (proxyGloballyDisabled()) return undefined;
@@ -60,7 +60,7 @@ function isProxyConnectError(e) {
 }
 
 /**
- * 一次性的「走代理，代理连不上就直连」请求：拉模型列表 / ping 这类单发请求用它。
+ * 一次性的「走模型代理，失败后退回全局网络策略」请求：拉模型列表 / ping 这类单发请求用它。
  * 聊天主循环不走这里 —— 它有自己的重试循环，且直连决定要一直保持（见 routes/ai.js fetchUpstream 的 directOnly）。
  * onFallback 在真的退回直连时回调一次，调用方拿去给 UI 发提示。
  *

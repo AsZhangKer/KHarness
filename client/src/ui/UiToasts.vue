@@ -12,8 +12,8 @@
         @click="onClick(item)"
         @keydown.enter.prevent="onClick(item)"
       >
-        <i :class="icon(item.type)"></i>
-        <span>{{ item.message }}</span>
+        <i class="toast-status" :class="icon(item.type)" aria-hidden="true"></i>
+        <span class="toast-message">{{ item.message }}</span>
         <button v-if="copyBody(item)" class="toast-x" type="button" title="关闭" @click.stop="remove(item.id)">
           <i class="fas fa-xmark"></i>
         </button>
@@ -97,12 +97,17 @@ function remove(id) {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  width: max-content;
   max-width: min(360px, calc(100vw - 32px));
+  align-items: flex-end;
 }
 .toast {
-  display: flex;
-  align-items: flex-start;
+  display: grid;
+  /* 图标和关闭键独立占位，短提示按正文自然宽度排版。 */
+  grid-template-columns: 14px minmax(0, 1fr);
+  align-items: start;
   gap: 8px;
+  --toast-line: 18px;
   text-align: left;
   background: var(--bg-elev);
   border: 1px solid var(--border);
@@ -111,26 +116,37 @@ function remove(id) {
   color: var(--text);
   box-shadow: var(--shadow);
   font: inherit;
-  width: 100%;
+  box-sizing: border-box;
+  width: max-content;
+  max-width: 100%;
 }
-.toast.clickable { cursor: copy; }
+.toast.clickable { grid-template-columns: 14px minmax(0, 1fr) 14px; cursor: copy; }
 .toast.clickable:hover { border-color: var(--accent); }
-.toast.success i { color: var(--ok); }
-.toast.error i { color: var(--danger); }
-.toast.warn i { color: var(--warn); }
-.toast.info i { color: var(--accent); }
-.toast span {
-  flex: 1;
-  word-break: break-word;
+.toast.success > .toast-status { color: var(--ok); }
+.toast.error > .toast-status { color: var(--danger); }
+.toast.warn > .toast-status { color: var(--warn); }
+.toast.info > .toast-status { color: var(--accent); }
+.toast-status,.toast-x {
+  display:grid;
+  place-items:center;
+  height:var(--toast-line);
+  font-size:12px;
+  line-height:1;
+}
+.toast-message {
+  min-width: 0;
+  white-space: normal;
+  word-break: normal;
+  overflow-wrap: anywhere;
   font-size: 12px;
+  line-height: var(--toast-line);
 }
 .toast-x {
   border: 0;
   background: transparent;
   color: var(--text-3, var(--text-2));
   cursor: pointer;
-  font-size: 11px;
-  padding: 0 2px;
+  padding: 0;
 }
 .toast-x:hover { color: var(--text); }
 .toast-enter-active,

@@ -23,13 +23,14 @@ const DEAD_BELOW = 8;    // 死区向下延伸 = 把手高度的 8 倍
 
 /**
  * @param collapsed  ref：栏是不是被收起来了
+ * @param enabled    返回是否允许悬浮展开；关闭时立即收起临时栏
  * @param side       'left' | 'right'
  * @param hostEl     栏本体（aside）的 ref，用来取「自己的外沿」
  * @param toggleEl   把手的 ref
  * @param widthOf    展开态占多宽（判断「指针已经离开探出来的栏体」）
  * @returns { peek }  ref：true = 临时展开中，调用方把它并进显示状态里
  */
-export function useEdgePeek({ collapsed, side, hostEl, toggleEl, widthOf }) {
+export function useEdgePeek({ collapsed, side, hostEl, toggleEl, widthOf, enabled = () => true }) {
   const peek = ref(false);
   const dead = ref(null);
 
@@ -47,11 +48,11 @@ export function useEdgePeek({ collapsed, side, hostEl, toggleEl, widthOf }) {
   }
 
   function onMove(e) {
-    if (!collapsed.value) { if (peek.value) peek.value = false; return; }
+    if (!collapsed.value || !enabled()) { if (peek.value) peek.value = false; return; }
     const x = e.clientX;
     const y = e.clientY;
     const host = hostEl.value && hostEl.value.getBoundingClientRect();
-    if (!host || !host.width) return;
+    if (!host || !host.width || y < host.top || y > host.bottom) { peek.value = false; return; }
     if (peek.value) {
       // 已经探出来了：只有整块栏都出去了才收回去。
       // 死区只管「开门」这一件事 —— 不然鼠标在探出的栏里往上挪去点把手，
@@ -82,7 +83,7 @@ export function useEdgePeek({ collapsed, side, hostEl, toggleEl, widthOf }) {
   }
 
   // 只在收起时挂监听：展开态这条逻辑一点用都没有，别白跑 mousemove
-  watch(collapsed, (v) => {
+  watch(() => collapsed.value && enabled(), (v) => {
     peek.value = false;
     if (v) nextTick(snapDead);
     bind(v);

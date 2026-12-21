@@ -37,16 +37,17 @@
     </header>
 
     <div class="bc-bar">
-      <button class="icon-btn sm" type="button" :disabled="!st.canBack" @click="go(-1)"><i class="fas fa-arrow-left"></i></button>
-      <button class="icon-btn sm" type="button" :disabled="!st.canForward" @click="go(1)"><i class="fas fa-arrow-right"></i></button>
-      <button class="icon-btn sm" type="button" @click="reload()"><i class="fas fa-rotate-right"></i></button>
+      <button class="icon-btn sm" type="button" :disabled="locked || actionHold || !st.canBack" @click="go(-1)"><i class="fas fa-arrow-left"></i></button>
+      <button class="icon-btn sm" type="button" :disabled="locked || actionHold || !st.canForward" @click="go(1)"><i class="fas fa-arrow-right"></i></button>
+      <button class="icon-btn sm" type="button" :disabled="locked || actionHold" @click="reload()"><i class="fas fa-rotate-right"></i></button>
       <!-- 关闭 = 回到默认空白页。「收起」只是藏起这一栏、网页还活着，之前没有真正的关闭入口 -->
-      <button class="icon-btn sm" type="button" title="清除页面" @click="closePage"><i class="fas fa-file-circle-xmark"></i></button>
-      <input class="k-input mono addr" v-model="addrInput" placeholder="输入网址" @keydown="imeEnter" />
+      <button class="icon-btn sm" type="button" title="清除页面" :disabled="locked || actionHold" @click="closePage"><i class="fas fa-file-circle-xmark"></i></button>
+      <input class="k-input mono addr" v-model="addrInput" :disabled="locked || actionHold" placeholder="输入网址" @keydown="imeEnter" />
       <!-- UA：一颗键管两种形态，图标就是当前形态（AI 的 browser_useragent 工具改的是同一个值） -->
       <button
         class="icon-btn sm ua-btn"
         type="button"
+        :disabled="locked || actionHold"
         :class="{ on: uaMode === 'mobile' }"
         :title="uaMode === 'mobile' ? '手机版 UA（点击切换）' : '电脑版 UA（点击切换）'"
         :aria-pressed="uaMode === 'mobile' ? 'true' : 'false'"
@@ -59,6 +60,7 @@
       <button
         class="icon-btn sm detach-btn"
         type="button"
+        :disabled="actionHold"
         :title="isWin ? '还原到右侧浏览器栏' : '独立窗口'"
         @click="isWin ? attachToSidebar() : detachToWindow()"
       >
@@ -66,18 +68,10 @@
       </button>
     </div>
 
-    <!--
-      真正的页面不在这里：它是主进程里的一个 BrowserView，被摆在这块「洞」的位置上。
-      为什么不用 <webview>：guest 视口要靠渲染进程同步元素尺寸，实测 Electron 33
-      在应用里怎么调都停在默认 300×150（页面只画出一条 150px 的带子）；
-      BrowserView 由主进程 setBounds 直接给边界，视口/截图/CDP 输入都对得上。
-
-      独立窗口模式下这块洞四周各让出 10px：原生视图永远盖在网页上面，DOM 抓手做在它
-      底下就点不到，让出来才有地方放边（见下面 .bg-*）。
-    -->
+    <!-- 只裁剪画面，不改变网页布局或 AI 坐标。 -->
     <div ref="holeEl" class="bc-hole">
-      <!-- 空白页占位：原生视图此时是隐藏的（见 syncBounds 里 blankPage 那条分支），
-           所以这块 DOM 不会被网页盖住。以前关了页面只剩一片白，看不出「这栏活着但没内容」。 -->
+      <BrowserSurface :src="blankPage ? '' : frameUrl" :size="frameSize" :sidebar="!isWin" :mobile="uaMode === 'mobile'"
+        :locked="locked || actionHold" :send="sendUserInput" />
       <div v-if="blankPage" class="bc-blank">
         <i class="fas fa-globe"></i>
         <div class="bc-blank-t">空白页</div>
@@ -98,6 +92,8 @@
 
     <footer class="bc-foot">
       <span class="muted ellip" :title="st.url">{{ st.title || st.url || '空白页' }}</span>
+      <button v-if="manualLock" class="bc-lock" type="button" @click="setUserLock(false).catch(e => flash(e.message))">解锁用户操作</button>
+      <span v-else-if="locked || actionHold" class="bc-lock">AI 接管中</span>
       <span v-if="st.errors.length" class="errs" :title="st.errors.join('\n')"><i class="fas fa-triangle-exclamation"></i> {{ st.errors.length }}</span>
       <span v-if="!viewportOk" class="errs" title="视口刷新失败，请收起后重新展开。">视口未就绪</span>
       <span class="muted">{{ online ? '在线' : '未连接' }} · 队列 {{ queued }}</span>
@@ -121,6 +117,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import BusyIcon from '../../ui/BusyIcon.vue';
+import BrowserSurface from './BrowserSurface.vue';
 import { txt } from '../../copy';
 import { aiApi } from '../../api';
 import { browserStore as store } from '../../stores/browser';
@@ -141,6 +138,36 @@ const holeEl = ref(null);
 const colEl = ref(null);
 const addrInput = ref('');
 const overlay = ref('');
+const locked = ref(false);
+const manualLock = ref(false);
+const frameUrl = ref('');
+const frameSize = ref({ width: 1280, height: 720 });
+let frameRevision = 0, frameTimer;
+function clearFrame() {
+  if (frameUrl.value) URL.revokeObjectURL(frameUrl.value);
+  frameUrl.value = '';
+}
+async function drawFrame() {
+  if (shown.value && viewReady && !blankPage.value) {
+    try {
+      const frame = await bv({ op: 'frame', after: frameRevision });
+      if (!stopped && frame.bytes && shown.value) {
+        const bytes = frame.bytes instanceof Uint8Array ? frame.bytes : new Uint8Array(frame.bytes.data || frame.bytes);
+        const next = URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' }));
+        clearFrame();
+        frameUrl.value = next;
+        frameSize.value = frame.size;
+        frameRevision = frame.revision;
+      }
+    } catch { /* 切窗和关闭期间忽略旧帧 */ }
+  }
+  if (!stopped) frameTimer = setTimeout(drawFrame, 65);
+}
+function sendUserInput(msg) {
+  if (!actionHold.value && !locked.value) bv(msg).catch(() => {});
+}
+async function setUserLock(value) { applyState(await bv({ op: 'set-user-lock', locked: value })); }
+
 const online = ref(false);
 const queued = ref(0);
 const viewportOk = ref(true);
@@ -153,7 +180,7 @@ let statusTimer = null;
 let ro = null;
 let offEvents = null;
 let idleWaiters = [];
-let viewReady = false;   // 主进程那边那个 BrowserView 建好了没
+let viewReady = false;   // 主进程里的离屏网页已就绪
 let activeSignal = null;
 let heldBounds = null;
 let heldNativeBounds = null;
@@ -196,7 +223,7 @@ async function setUaMode(mode, { reload = true, silent = false } = {}) {
   const changed = next !== uaMode.value;
   await prefs.save({ browserUa: next });
   try {
-    await bv({ op: 'ua', ua: UA_PRESET[next], reload: reload && changed ? true : false });
+    await bv({ op: 'ua', ua: UA_PRESET[next], mobile: next === 'mobile', reload: reload && changed ? true : false });
   } catch (e) {
     // 视图还没建（用户从没开过这栏）：设置已经存下，下次 ensureView 会带上
   }
@@ -218,7 +245,9 @@ function holeBounds() {
   if (!el) return null;
   const r = el.getBoundingClientRect();
   if (r.width < 40 || r.height < 40) return null;
-  return { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) };
+  const surface = el.querySelector('.viewport');
+  const height = !isWin && uaMode.value === 'desktop' ? (surface?.clientHeight || r.height) : r.height;
+  return { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(height) };
 }
 
 /**
@@ -251,7 +280,7 @@ async function ensureView() {
     // 建视图时就带上 UA：第一次导航之前设才算数
     // 洞量不到尺寸也照样要 create —— 主进程那边可能已经有一个视图活在独立窗口里，
     // 这一步真正的目的是把它认领回来（create 对已存在的视图就是返回现状）
-    applyState(await bv({ op: 'create', bounds: bounds || undefined, ua: uaText() }));
+    applyState(await bv({ op: 'create', bounds: bounds || undefined, ua: uaText(), mobile: uaMode.value === 'mobile' }));
     // 量不到洞就先别宣布「已就绪」：以前这里先置 viewReady 再抛错，
     // 于是第二个动作改走下面那条 `bounds: null` 的分支 → 真把视图设成 0×0，用户正看着的页面被抹掉
     if (!bounds && !isWin) {
@@ -259,6 +288,7 @@ async function ensureView() {
       throw new Error(txt('chat.browser.noHole', { w: r.w, h: r.h }));
     }
     viewReady = true;
+    frameRevision = 0; clearFrame();
   } else if (bounds && !heldNativeBounds) {
     // 动作已经锁定原生边界时，导航只需聚焦，不重复设尺寸。
     await bv({ op: 'bounds', bounds });
@@ -269,6 +299,7 @@ async function ensureView() {
 
 /** 右键这一栏：独立 / 还原两个动作互斥，所以菜单里只出现当前能做的那一条 */
 function openCtx(e) {
+  if (locked.value || actionHold.value) return;
   ctx.value = { x: Math.min(e.clientX, window.innerWidth - 200), y: Math.min(e.clientY, window.innerHeight - 60) };
 }
 
@@ -287,25 +318,11 @@ async function attachToSidebar() {
   } catch (e) { flash(e.message); }
 }
 
-/**
- * 把原生视图的位置/可见性对齐这一栏的状态。
- * 收起时即使自己不知道有没有视图也要发 hide：主进程那边可能还留着
- * 上一次页面加载留下的视图（渲染层重载后这边是全新的，viewReady 已经丢了），
- * 不发就会一直悬浮在界面上。
- *
- * 不用在这儿分辨「视图是不是在别的窗口」：主进程按 IPC 的发送方判，
- * 不是宿主窗口发来的 bounds/show/hide 一律忽略（侧栏和独立窗口同时活着的那几秒尤其需要）。
- */
+/** 空白或收起时停画，独立窗口改变尺寸时同步离屏视口。 */
 async function syncBounds() {
-  // 自动布局仅在动作之间更新，不能把在途动作的视图移走或设成 0×0。
   if (stopped || actionHold.value) return;
   if (!shown.value) { await bv({ op: 'hide' }).catch(() => {}); return; }
   if (!viewReady) return;
-  // 空白页：把原生视图藏起来，让那块 DOM 空状态露出来。视图本体留着（下次导航直接show回来），
-  // 否则用户点「关闭」之后看到的还是一整块白，和「网页挂死」长得一模一样。
-  // 但模型正要用这一栏时不能藏（actionHold）：藏起来视图就是 0×0，
-  // 而就位检查量不到 0×0 会判定「没准备好」而把动作拦下 —— 于是第一个动作（导航）永远执行不了，
-  // 每 150ms 重来一次直到 5 秒超时（他 2026-10-11 撞的就是这条死循环）。
   if (blankPage.value && !actionHold.value) { await bv({ op: 'hide' }).catch(() => {}); return; }
   const bounds = holeBounds();
   if (!bounds) return;
@@ -314,11 +331,13 @@ async function syncBounds() {
 
 function applyState(s) {
   if (!s) return;
+  if (typeof s.locked === 'boolean') locked.value = s.locked;
+  if (typeof s.manualLock === 'boolean') manualLock.value = s.manualLock;
   if (typeof s.url === 'string') st.url = s.url;
   if (typeof s.title === 'string') st.title = s.title;
   if (s.canBack !== undefined) st.canBack = !!s.canBack;
   if (s.canForward !== undefined) st.canForward = !!s.canForward;
-  addrInput.value = st.url && st.url !== 'about:blank' ? st.url : '';
+  if (typeof s.url === 'string' && s.type !== 'lock') addrInput.value = st.url && st.url !== 'about:blank' ? st.url : '';
 }
 
 function guestId() { return 'bview'; }
@@ -726,9 +745,11 @@ async function pick(ref, sel) {
 }
 
 const ACTIONS = {
+  async browser_lock() { await setUserLock(true); return ok('已锁定用户网页输入；AI 操作不受影响。'); },
+  async browser_unlock() { await setUserLock(false); return ok('已解除手动锁；当前操作结束后用户可继续操作。'); },
   async browser_open(a) {
     const url = await nav(a.url);
-    return ok(`已打开 ${url}\n标题：${st.title || '（无）'}\n页面就在${st.detached ? '「浏览器」的独立窗口' : '右侧「浏览器」栏'}，用户可以直接上手点。`);
+    return ok(`已打开 ${url}\n标题：${st.title || '（无）'}\n页面就在${st.detached ? '「浏览器」的独立窗口' : '右侧「浏览器」栏'}，当前 AI 操作结束且未手动锁定时，用户可以直接操作。`);
   },
   async browser_navigate(a) {
     const url = await nav(a.url);
@@ -788,6 +809,13 @@ const ACTIONS = {
       + '\n（要点它所在的那块区域，先用 browser_snapshot 找它附近的 ref）');
   },
   async browser_click(a) {
+    if (a.x !== undefined || a.y !== undefined) {
+      const b = await guestBox();
+      if (!Number.isFinite(a.x) || !Number.isFinite(a.y) || a.x < 0 || a.y < 0 || a.x >= b.iw || a.y >= b.ih)
+        return bad(`x、y 应同时提供，且必须在完整视口 ${b.iw}×${b.ih} 内。`);
+      await clickAt(Math.floor(a.x), Math.floor(a.y));
+      return ok(`已点击完整视口坐标 (${a.x}, ${a.y})`);
+    }
     const loc = await locate(a.ref, a.selector, a.index);
     if (loc.error) return bad(loc.error);
     const href0 = String(await execJsSafe('location.href').catch(() => st.url));
@@ -897,7 +925,7 @@ Object.assign(ACTIONS, {
     checkAction();
   const r = await withinBrowserDeadline(() => window.khDesktop.screenshot(guestId(), false), 9000, '页面截图超时。');
     if (r && r.error) return bad(r.error);
-    return shotResult('视口', b, r);
+    return shotResult(isWin ? '视口' : uaMode.value === 'mobile' ? '完整竖屏视口' : '完整横屏视口', b, r);
   },
   /* 整页截取：主进程走 CDP captureBeyondViewport，把滚动区外一次渲出来拍全。
      返回里带上 file，服务端按路径把 PNG 作为图片回喂给多模态模型（模型自己看页面比读文本快得多）。 */
@@ -1076,6 +1104,7 @@ function startGrip(edge, ev) {
 onMounted(() => {
   if (st.supported) {
     runLoop();
+    drawFrame();
     if (window.khDesktop.onBview) offEvents = window.khDesktop.onBview(onBviewEvent);
     if (typeof ResizeObserver !== 'undefined' && colEl.value) {
       // 这一栏或整页布局变了 → 把原生视图挪到新的洞位
@@ -1115,6 +1144,8 @@ watch(blankPage, async () => {
 onBeforeUnmount(() => {
   stopped = true;
   pollController.abort();
+  clearTimeout(frameTimer);
+  clearFrame();
   if (activeActionId !== null) {
     aiApi.browserReport({ id: activeActionId, result: bad('浏览器面板已关闭，操作结果未能确认。') }).catch(() => {});
   }
@@ -1126,15 +1157,14 @@ onBeforeUnmount(() => {
   // 离开聊天页就把视图收掉，免得原生层浮在别的页面上。
   // 两种情况不能销毁：独立窗口那一扇（视图是跟主窗口共享的，销毁等于把用户的页面杀了）、
   // 以及侧栏因为「已独立」而被卸载的这一瞬间（视图正活在另一扇窗里）。
-  if (!isWin && viewReady && !st.detached) bv({ op: 'destroy' }).catch(() => {});
+  if (!isWin && !st.detached) bv({ op: 'destroy' }).catch(() => {});
   viewReady = false;
 });
 </script>
 
 <style scoped>
 /*
- * 布局全部用绝对定位；页面本体是主进程的 BrowserView，摆在 .bc-hole 这块位置上面。
- * 这块洞只负责占位与量尺寸（holeBounds()），不渲染任何网页内容。
+ * .bc-hole 负责承载网页画面。浏览器实际渲染尺寸由主进程维护。
  */
 .browser-col {
   position: relative;
@@ -1187,7 +1217,8 @@ onBeforeUnmount(() => {
   border-bottom: 1px solid var(--border-soft);
 }
 .bc-bar .addr { flex: 1; min-width: 0; padding: 4px 8px; font-size: 12px; }
-/* 主进程的 BrowserView 浮在这块洞上：头部 46 + 地址栏 48，底栏 28 */
+/* 头部 46 + 地址栏 48，底栏 28 */
+.bc-lock { white-space:nowrap; flex:none; font-size:11px; color:var(--warn); }
 .bc-hole { position: absolute; top: 94px; right: 0; bottom: 28px; left: 0; background: #fff; }
 /* 空白页占位（原生视图此时被藏着，这块才露得出来） */
 .bc-blank {

@@ -5,7 +5,7 @@
       <i class="fas" :class="collapsed ? 'fa-chevron-right' : 'fa-chevron-left'"></i>
     </button>
     <!-- 收起时栏内内容整体让位，只剩这颗把手（和右栏 .dock / .dock-inner 同一套做法） -->
-    <div v-show="!collapsed || peek" class="rail-inner">
+    <div v-show="!collapsed || peek || drawerOpen" class="rail-inner">
       <div class="brand">
         <img src="/icon.png" alt="" />
         <strong>KHarness</strong>
@@ -90,7 +90,7 @@
           class="proj-head"
           :class="{ 'drop-above': dropTarget === 'p' + p.id && dropPos === 'above', 'drop-below': dropTarget === 'p' + p.id && dropPos === 'below' }"
           type="button"
-          draggable="true"
+          :draggable="!debugLog.state.copyUnlocked"
           @dragstart="onDragStart('project', p.id, $event)"
           @dragover="onDragOver('project', p.id, $event)"
           @drop.prevent="onDrop('project')"
@@ -99,7 +99,7 @@
           @contextmenu.prevent="$emit('menu', { kind: 'project', item: p, x: $event.clientX, y: $event.clientY })"
         >
           <i class="fas" :class="p.open ? 'fa-chevron-down' : 'fa-chevron-right'"></i>
-          <i class="fas fa-folder"></i>
+          <i class="fa-regular fa-folder-open rail-tree-icon" aria-hidden="true"></i>
           <span class="name" :title="p.name">{{ p.name }}</span>
           <span class="row-x" title="删除项目" @click.stop="$emit('remove-project', p)">
             <i class="fas fa-xmark"></i>
@@ -113,7 +113,7 @@
               class="chat-row"
               :class="{ active: c.id === activeChatId, pinned: c.pinned, 'drop-above': dropTarget === 'c' + c.id && dropPos === 'above', 'drop-below': dropTarget === 'c' + c.id && dropPos === 'below' }"
               type="button"
-              draggable="true"
+              :draggable="!debugLog.state.copyUnlocked"
               @dragstart="onDragStart('chat', c.id, $event)"
               @dragover="onDragOver('chat', c.id, $event)"
               @drop.prevent="onDrop('chat')"
@@ -153,7 +153,7 @@
           @contextmenu.prevent="$emit('menu', { kind: 'host', item: h, x: $event.clientX, y: $event.clientY })"
         >
           <i class="fas" :class="h.open ? 'fa-chevron-down' : 'fa-chevron-right'"></i>
-          <i class="fas fa-server"></i>
+          <ServerOutlineIcon class="rail-tree-icon" />
           <span class="name" :title="h.username + '@' + h.host + ':' + h.port">{{ h.name }}</span>
           <BusyIcon v-if="h.testing" :size="12" class="state" title="正在测试连接" />
           <i v-else-if="h.last_error" class="fas fa-triangle-exclamation state bad" :title="'上次连接失败：' + h.last_error"></i>
@@ -173,7 +173,7 @@
               @contextmenu.prevent="$emit('menu', { kind: 'project', item: rp, x: $event.clientX, y: $event.clientY })"
             >
               <i class="fas" :class="rp.open ? 'fa-chevron-down' : 'fa-chevron-right'"></i>
-              <i class="fas fa-folder-tree"></i>
+              <i class="fa-regular fa-folder-open rail-tree-icon" aria-hidden="true"></i>
               <span class="name" :title="rp.root_path">{{ rp.name }}</span>
               <span class="row-x" title="删除项目" @click.stop="$emit('remove-project', rp)">
                 <i class="fas fa-xmark"></i>
@@ -259,8 +259,8 @@
       </button>
       <!-- 这里叫「选项」不叫「设置」：系统里另有一页就叫「设置」（系统 → 设置），
            两个入口同名会让人以为点进去是同一个地方。路由和事件名照旧不动。 -->
-      <button class="action" type="button" @click="$emit('open-settings')">
-        选项 <i class="fas fa-gear"></i>
+      <button class="action options-action" type="button" @click="$emit('open-settings')">
+        <i class="fas fa-gear" aria-hidden="true"></i><span>选项</span>
       </button>
     </div>
     </div>
@@ -268,12 +268,17 @@
 </template>
 
 <script setup>
+import ServerOutlineIcon from '../../ui/ServerOutlineIcon.vue';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import BusyIcon from '../../ui/BusyIcon.vue';
 import { useSlidingPill } from '../../ui/useSlidingPill';
 import { useEdgePeek } from '../../ui/useEdgePeek';
+import { useCollapsedPanel } from '../../ui/useCollapsedPanel';
+import { uiPrefs } from '../../stores/prefs';
+import { debugLog } from '../../stores/debuglog';
 
 const props = defineProps({
+  drawerOpen: Boolean,
   projects: { type: Array, default: () => [] },
   chats: { type: Array, default: () => [] },
   hosts: { type: Array, default: () => [] },
@@ -360,13 +365,14 @@ watch(
 );
 
 /* ---- 收起 / 展开整条左栏：把手在右边缘，箭头方向和右栏相反 ---- */
-const collapsed = ref(false);
+const collapsed = useCollapsedPanel('rail');
 const railEl = ref(null);
 const toggleEl = ref(null);
 // 收起时鼠标贴屏幕左边临时探出来；把手那一条通道刻意排除在外（见 useEdgePeek 注释）
 const { peek } = useEdgePeek({
   collapsed,
   side: 'left',
+  enabled: () => uiPrefs.state.sidebarHoverExpand,
   hostEl: railEl,
   toggleEl,
   widthOf: () => props.railW || 260,
@@ -760,7 +766,7 @@ function onDragEnd() {
 .state { font-size: 10px; width: 12px; text-align: center; }
 .state.ok { color: var(--ok); }
 .state.bad { color: var(--danger); }
-.proj-head .fa-server { color: var(--text-2); width: 14px; text-align: center; }
+.proj-head .rail-tree-icon { color: var(--text-2); width: 14px; flex: none; text-align: center; }
 .spin {
   color: var(--ok);
   font-size: 10px;

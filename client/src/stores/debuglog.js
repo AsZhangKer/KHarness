@@ -15,6 +15,7 @@ const MAX = 2000;
 const state = reactive({
   dev: false,        // 版本号结尾带 d 才算开发版（App.vue 拉 app-info 时定，判据只有一处）
   version: '',
+  copyUnlocked: false, // 临时调试开关，不写入磁盘；重载页面后恢复默认
   open: false,
   connected: false,
   paused: false,     // 暂停跟随：想看上面某一行时不能被新日志顶走
@@ -173,6 +174,11 @@ export function readAppInfoForDev() {
     .catch(() => false);
 }
 
+function setCopyUnlocked(enabled) {
+  state.copyUnlocked = !!enabled && state.dev;
+  document.documentElement.toggleAttribute('data-copy-unlocked', state.copyUnlocked);
+}
+
 export const debugLog = {
   state,
   visible,
@@ -182,8 +188,10 @@ export const debugLog = {
   clear,
   textOf,
   pushLocal,
+  setCopyUnlocked,
   setDev: (flag, version) => {
     state.dev = !!flag;
+    if (!state.dev) setCopyUnlocked(false);
     if (version) state.version = version;
     // 只有开发版才挂性能采样（正式版一个字都不多跑）。动态 import：perfwatch 反过来要往这里报行，
     // 静态互相引用会变成循环依赖，模块初始化顺序就不好看了。

@@ -22,12 +22,12 @@ describe('1.5.52 标题栏、思考 Markdown 与 API 中转界面接线', () => 
     expect(rail).not.toContain('NewUI');
   });
 
-  it('思考内容 Markdown 解析默认开，开关接入服务端设置和界面', () => {
+  it('思考内容格式化默认开，开关接入服务端设置和界面', () => {
     expect(defaults).toContain("reason_markdown: '1'");
     expect(settingsRoute).toContain('reason_markdown: boolSetting');
     expect(prefs).toContain('reasonMarkdown: true');
     expect(prefs).toContain("reasonMarkdown: 'reason_markdown'");
-    expect(settings).toContain('思考内容 Markdown 解析');
+    expect(settings).toContain('思考内容格式化');
     expect(msg).toContain("v-if=\"prefs.reasonMarkdown\"");
     expect(msg).toContain('class="reason-md md"');
     expect(msg).toContain('v-rich-markdown');

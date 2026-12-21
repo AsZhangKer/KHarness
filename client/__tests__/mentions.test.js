@@ -22,6 +22,16 @@ describe('@ 引用', () => {
     expect(ctx.dir).toBe('my dir/');
     expect(insertMention(folder.text, ctx, { name: 'notes.md' }).text).toBe('@"my dir/notes.md" ');
   });
+  it('技能候选插入 @$，同名文件与带 $ 的字面路径仍可引用', () => {
+    const input = '请看 @$de';
+    const token = mentionAt(input, input.length);
+    expect(token).toMatchObject({ skill: true, q: 'de', dir: '' });
+    const result = insertMention(input, token, { name: 'demo', skill: true });
+    expect(result.text).toBe('请看 @$demo ');
+    expect(readMentions(result.text)[0]).toMatchObject({ skill: true, value: '$demo' });
+    expect(insertMention('@demo', mentionAt('@demo', 5), { name: 'demo' }).text).toBe('@demo ');
+    expect(readMentions('@"$demo"')[0]).toMatchObject({ skill: false, value: '$demo' });
+  });
   it('工具名完整保留，包括比旧限制更长的名字，不误识别邮箱', () => {
     const name = 'mcp_example_' + 'long-tool_name'.repeat(25);
     const input = 'a@example.com @tool:old_name';

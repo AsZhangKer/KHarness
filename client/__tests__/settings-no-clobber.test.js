@@ -26,25 +26,15 @@ describe('数字项没读到就不许提交', () => {
     expect(s).toMatch(/const upstreamReady = ref\(false\)/);
   });
 
-  it('保存只带「确实有值」的项，一个都没有就不发请求', () => {
-    expect(save).toMatch(/const payload = \{\};/);
-    expect(save).toMatch(/val !== null && val !== undefined && String\(val\)\.trim\(\) !== ''/);
-    expect(save).toMatch(/if \(!Object\.keys\(payload\)\.length\)/);
-    // 老写法一律不许回来
-    expect(save).not.toMatch(/Number\(defaultContext\.value\) \|\| 0/);
-    expect(save).not.toMatch(/Number\(compressThreshold\.value\) \|\| 80/);
+  it('失焦只提交当前修改项，空值和没有变化的值不提交', () => {
+    expect(save).toContain("String(val).trim() === ''");
+    expect(save).toContain('loadedUpstream.get(key) === String(value)');
+    expect(save).toContain('const payload = { [key]: value };');
+    expect(s).toContain(`@focusout="saveUpstream('default_context_limit', defaultContext)"`);
   });
-
-  it('没读到之前那颗保存键是灰的（不让人对着空框点保存）', () => {
-    expect(s).toMatch(/:disabled="!upstreamReady"/);
-    expect(s).toMatch(/upstreamReady\.value = true;/);
-  });
-
-  it('空着的输入框要说清楚「空 = 不提交」，不是「空 = 0」', () => {
-    const ph = s.match(/:placeholder="txt\('settings\.unsetPlaceholder'\)"/g) || [];
-    expect(ph.length).toBeGreaterThanOrEqual(5);
-    // 三处 localStorage 镜像写入都必须带「值是 null 就不写」的护栏（写在守卫里才算过，光看有 setItem 不算）
-    const guarded = s.match(/if \(\w+\.value !== null\) localStorage\.setItem\('nu_(cmd_timeout|ctx|rl)'/g) || [];
-    expect(guarded.length).toBe(3);
+  it('没读到之前输入框禁用，并且没有整卡保存按钮', () => {
+    expect(s).toContain(':disabled="!upstreamReady"');
+    expect(s).toContain('upstreamReady.value = true;');
+    expect(s).not.toContain('@click="saveUpstream"');
   });
 });

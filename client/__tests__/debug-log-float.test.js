@@ -167,6 +167,23 @@ describe('日志悬浮窗', () => {
 });
 
 describe('调试默认隐藏（按版本号连点五次才开启）', () => {
+  it('解锁复制只在调试已开启时生效，并能恢复默认选择策略', () => {
+    const root = document.documentElement;
+    debugLog.setDev(false);
+    debugLog.setCopyUnlocked(true);
+    expect(root.hasAttribute('data-copy-unlocked')).toBe(false);
+    debugLog.setDev(true);
+    debugLog.setCopyUnlocked(true);
+    expect(debugLog.state.copyUnlocked).toBe(true);
+    expect(root.hasAttribute('data-copy-unlocked')).toBe(true);
+    debugLog.setCopyUnlocked(false);
+    expect(root.hasAttribute('data-copy-unlocked')).toBe(false);
+    debugLog.setCopyUnlocked(true);
+    debugLog.setDev(false);
+    expect(debugLog.state.copyUnlocked).toBe(false);
+    expect(root.hasAttribute('data-copy-unlocked')).toBe(false);
+  });
+
   it('开发版与正式版启动时都不自动开启，只记下版本号', async () => {
     Object.assign(debugLog.state, { dev: false });
     expect(await readAppInfoForDev()).toBe(true);

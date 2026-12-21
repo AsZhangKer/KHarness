@@ -1,4 +1,6 @@
 <template>
+  <FloatingAssistantPage v-if="MODE === 'floating'" />
+  <template v-else>
   <ThemeBackdrop />
   <!-- 独立浏览器窗口（URL 带 ?kh=browser）：整页只有这一栏，没有左栏 / 自绘顶栏 / 挂件 -->
   <template v-if="BARE">
@@ -21,6 +23,7 @@
     <LogFloat />
   </div>
   </template>
+  </template>
 </template>
 
 <script setup>
@@ -38,13 +41,17 @@ import { readAppInfoForDev } from './stores/debuglog';
 
 // 浏览器独立窗口用的是同一份前端 + URL 上多一个 ?kh=browser（主进程 loadURL 时带上）。
 // 异步组件：只有那一扇窗会去拉这个 chunk，正常启动不为它多付一字节。
-const BARE = new URLSearchParams(window.location.search).has('kh');
+const MODE = new URLSearchParams(window.location.search).get('kh');
+const BARE = MODE === 'browser';
+const FloatingAssistantPage = defineAsyncComponent(() => import('./features/chat/FloatingAssistantPage.vue'));
 const BrowserWindowPage = defineAsyncComponent(() => import('./features/chat/BrowserWindowPage.vue'));
 
 // 界面偏好（提示音、折叠方式、压缩保留条数…）开屏拉一次，深处组件直接用，不再各自读 localStorage
 // 「调试」板块的显不显示也在这里一次定死：判据就是关于页那串版本号结不结尾带 d
 onMounted(() => {
+  if (MODE === 'floating') return;
   uiPrefs.load();
+  if (!BARE && window.khDesktop?.publishFloating) import('./features/chat/floating-state').then(m => m.startFloatingState());
   readAppInfoForDev();
 });
 </script>

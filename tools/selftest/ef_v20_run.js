@@ -3,13 +3,13 @@ const { execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const CHROME = 'C:/Program Files/Google/Chrome/Application/chrome.exe';
-const DIST = 'D:/projects/kharness/client/dist/';
+const DIST = path.resolve(__dirname, '../../client/dist') + path.sep;
 fs.copyFileSync(path.join(__dirname, 'ef_probe_v20.html'), DIST + '_p20' + Date.now() + '.html');
 const file = fs.readdirSync(DIST).filter((f) => /^_p20\d+\.html$/.test(f)).sort().pop();
 const URL = 'http://127.0.0.1:8421/' + file;
 let dom = '';
 try {
-  dom = execFileSync(CHROME, ['--headless=new', '--disable-gpu', '--user-data-dir=D:/tmp/ef_chrome_v5',
+  dom = execFileSync(CHROME, ['--headless=new', '--disable-gpu', '--user-data-dir=ef_chrome_v5',
     '--window-size=1460,980', '--virtual-time-budget=45000', '--dump-dom', URL], { maxBuffer: 40 * 1024 * 1024 }).toString();
 } catch (e) { console.log('CHROME FAIL', String(e.message).slice(0, 200)); }
 fs.writeFileSync(path.join(__dirname, 'ef_probe_v20_full.html'), dom);

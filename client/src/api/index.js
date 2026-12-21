@@ -36,6 +36,7 @@ function pick(res) {
 }
 
 export const aiApi = {
+  activeTurns: () => http.get('/ai/active-turns').then(pick),
   // status / providers / models
   getStatus: () => http.get('/ai/status').then(pick),
   getProviders: () => http.get('/ai/providers').then(pick),
@@ -236,7 +237,7 @@ export const aiApi = {
   createSecret: (b) => http.post('/ai/secrets', b).then(pick),
   deleteSecret: (id) => http.delete(`/ai/secrets/${id}`).then(pick),
   getShell: () => http.get('/ai/shell').then(pick),
-  setShell: (shell) => http.put('/ai/shell', { shell }).then(pick),
+  setShell: (shell, custom = false) => http.put('/ai/shell', { shell, custom }).then(pick),
   checkAgentsMd: (params) => http.get('/ai/agents-md', { params }).then(pick),
   // 编辑提示词文件：只认 scope=global 或 project_id（目录由服务端从库里取，前端不能指路径）
   agentsFile: (params) => http.get('/ai/agents-file', { params, timeout: 20000 }).then(pick),

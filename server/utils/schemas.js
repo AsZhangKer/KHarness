@@ -1,5 +1,12 @@
 // 工具参数 schema 单一来源：既用于入参校验，也用于向「文本协议」模型生成格式说明
 const TOOL_SCHEMAS = {
+  kh_db_read: {
+    table: { type: 'string', desc: '表名，留空列出表' },
+    columns: { type: 'string', desc: '逗号分隔的字段名，最多 12 个，不支持 *' },
+    match_column: { type: 'string', desc: '用于精确匹配的字段名' },
+    match_value: { type: 'string', desc: '精确匹配值，与 match_column 同时填写' },
+    limit: { type: 'integer', desc: '最多返回 1–50 行，默认 20' },
+  },
   run_command: { command: { type: 'string', required: true, desc: '要执行的 shell 命令' } },
   read_file: {
     path: { type: 'string', required: true, desc: '文件路径' },

@@ -76,7 +76,7 @@ const DONE = { id: 'sa-done-1', name: '查打包慢', status: 'done', running: f
 
 const HISTORY = [{
   tool: 'edit_file',
-  path: 'C:\\Users\\<用户名>\\project\\src\\long\\nested\\dir\\config.js',
+  path: 'C:\\Users\\Admin\\project\\src\\long\\nested\\dir\\config.js',
   undo_id: 'u1',
   undone: false,
   diff: [
@@ -101,9 +101,38 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
+it('旧偏好中的文件页不会出现在标签条或右键菜单，仍可切换其他页', async () => {
+  localStorage.setItem('kh.dock.tabs', JSON.stringify(['files', 'plan', 'usage']));
+  localStorage.setItem('kh.dock.tabs.cu_backfilled', '1');
+  const { host } = await mount(ChatDock, {});
+  const tabs = host.querySelector('.dock-tabs');
+  expect([...tabs.querySelectorAll('button')].map(b => b.title)).toEqual(['计划', '用量参数']);
+  tabs.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  await nextTick();
+  const menu = document.querySelector('.dock-tabs-menu');
+  expect(menu.textContent).not.toContain('文件');
+  expect(host.textContent).not.toMatch(/文件列表|工作区变更/);
+});
+
+it('计划、后台和子智能体直接使用 dock-body 的面板空间，用量区仍保留分卡', async () => {
+  localStorage.setItem('kh.dock.tabs', JSON.stringify(['plan', 'bg', 'agents', 'usage']));
+  const { host } = await mount(ChatDock, { tasks: [{ id: 1, status: 'pending', content: '测试任务' }] });
+  const panel = () => host.querySelector('.dock-body > .dock-panel.is-active');
+  expect(panel().querySelector(':scope > .task')).toBeTruthy();
+  for (const title of ['后台', '子智能体']) {
+    host.querySelector(`.dock-tabs button[title="${title}"]`).click();
+    await nextTick();
+    expect(panel().querySelector('h4').textContent).toContain(title);
+    expect(panel().querySelector(':scope > .card')).toBeNull();
+  }
+  host.querySelector('.dock-tabs button[title="用量参数"]').click();
+  await nextTick();
+  expect(panel().querySelector(':scope > .card')).toBeTruthy();
+});
+
 describe('右栏子智能体卡片', () => {
   it('一行一路：只有名称与一颗点，行内不再摆一排按钮', async () => {
-    const dock = await mount(ChatDock, { tasks: [], history: [], files: [], cwd: 'D:/w' });
+    const dock = await mount(ChatDock, { tasks: [], history: [] });
     await openAgentsTab(dock);
     const rows = dock.host.querySelectorAll('.ag-row');
     expect(rows.length).toBe(2);
@@ -116,7 +145,7 @@ describe('右栏子智能体卡片', () => {
   });
 
   it('红点=还在跑，绿点=已停下；名称与状态都写进 title（卡片上不占版面）', async () => {
-    const dock = await mount(ChatDock, { tasks: [], history: [], files: [], cwd: 'D:/w' });
+    const dock = await mount(ChatDock, { tasks: [], history: [] });
     await openAgentsTab(dock);
     const rows = dock.host.querySelectorAll('.ag-row');
     expect(rows[0].querySelector('.ag-dot').className).toContain('run');
@@ -127,7 +156,7 @@ describe('右栏子智能体卡片', () => {
   });
 
   it('点卡片 = 开步骤弹窗（emit open-agent 带 id）', async () => {
-    const dock = await mount(ChatDock, { tasks: [], history: [], files: [], cwd: 'D:/w' });
+    const dock = await mount(ChatDock, { tasks: [], history: [] });
     await openAgentsTab(dock);
     dock.host.querySelectorAll('.ag-row')[1].dispatchEvent(new MouseEvent('click', { bubbles: true }));
     await nextTick();
@@ -135,7 +164,7 @@ describe('右栏子智能体卡片', () => {
   });
 
   it('右键 = 停止 / 删除菜单；已停下的那行不给「停止」', async () => {
-    const dock = await mount(ChatDock, { tasks: [], history: [], files: [], cwd: 'D:/w' });
+    const dock = await mount(ChatDock, { tasks: [], history: [] });
     await openAgentsTab(dock);
     dock.host.querySelectorAll('.ag-row')[0].dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 30, clientY: 30 }));
     await nextTick();
@@ -154,7 +183,7 @@ describe('右栏子智能体卡片', () => {
   });
 
   it('菜单里删除走的是带 chat_id 的那颗键（别的会话的分身删不掉）', async () => {
-    const dock = await mount(ChatDock, { tasks: [], history: [], files: [], cwd: 'D:/w' });
+    const dock = await mount(ChatDock, { tasks: [], history: [] });
     await openAgentsTab(dock);
     dock.host.querySelectorAll('.ag-row')[1].dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 30, clientY: 30 }));
     await nextTick();
@@ -184,7 +213,7 @@ describe('右栏子智能体卡片', () => {
   });
 
   it('人工派发那张卡已经整个拿掉（没有名称框、任务框、下发按钮）', async () => {
-    const dock = await mount(ChatDock, { tasks: [], history: [], files: [], cwd: 'D:/w' });
+    const dock = await mount(ChatDock, { tasks: [], history: [] });
     await openAgentsTab(dock);
     expect(dock.body()).not.toContain('下发任务');
     expect(dock.body()).not.toContain('派发任务');
@@ -196,16 +225,16 @@ describe('右栏子智能体卡片', () => {
 describe('右栏修改历史卡片', () => {
   beforeEach(() => localStorage.setItem('kh.dock.tabs', JSON.stringify(['history'])));
   it('标题只有文件名，路径单独一行；两者都不换行', async () => {
-    const dock = await mount(ChatDock, { tasks: [], history: HISTORY, files: [], cwd: 'D:/w' });
+    const dock = await mount(ChatDock, { tasks: [], history: HISTORY });
     const name = dock.host.querySelector('.hist-name');
     const path = dock.host.querySelector('.hist-path');
     expect(name.textContent).toBe('config.js');
     expect(name.textContent).not.toContain('\\');
-    expect(path.textContent).toBe('C:\\Users\\<用户名>\\project\\src\\long\\nested\\dir\\config.js');
+    expect(path.textContent).toBe('C:\\Users\\Admin\\project\\src\\long\\nested\\dir\\config.js');
   });
 
   it('「展开」改成了「审阅」，行里没有撤销那颗键（撤销在弹窗里）', async () => {
-    const dock = await mount(ChatDock, { tasks: [], history: HISTORY, files: [], cwd: 'D:/w' });
+    const dock = await mount(ChatDock, { tasks: [], history: HISTORY });
     const btns = [...dock.host.querySelectorAll('.hist') ].map((r) => [...r.querySelectorAll('button')].map((b) => b.textContent.trim()));
     expect(btns[0]).toEqual(['审阅']);
     expect(dock.host.textContent).not.toContain('展开');
@@ -213,7 +242,7 @@ describe('右栏修改历史卡片', () => {
   });
 
   it('点审阅把这条改动交给父级开弹窗（消息流与侧栏共用同一扇）', async () => {
-    const dock = await mount(ChatDock, { tasks: [], history: HISTORY, files: [], cwd: 'D:/w' });
+    const dock = await mount(ChatDock, { tasks: [], history: HISTORY });
     const btn = [...dock.host.querySelectorAll('button')].find((b) => b.textContent.trim() === '审阅');
     btn.click();
     await nextTick();

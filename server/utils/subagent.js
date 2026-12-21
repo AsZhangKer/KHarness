@@ -397,7 +397,8 @@ async function drive(id) {
         const text = toolText(res);
         steps.push({ type: 'result', name: c.name, output: res?.output ? text : undefined, error: res?.error || undefined });
         saveSteps(id, steps);
-        messages.push({ role: 'tool', tool_call_id: c.id, content: text });
+        const content = host.toolResultContent ? host.toolResultContent(res, text, rec.parent_chat_id) : text;
+        messages.push({ role: 'tool', tool_call_id: c.id, content });
       }
     }
   } catch (e) {

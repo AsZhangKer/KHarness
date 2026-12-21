@@ -7,7 +7,7 @@
 1. 先起一个**自测实例**（绝不碰 8317 那个正式实例）：
 
 ```bash
-cd server && KH_DATA_DIR=D:/tmp/ef_selftest_data NODE_ENV=production PORT=8421 node index.js
+cd server && KH_DATA_DIR=./ef_selftest_data NODE_ENV=production PORT=8421 node index.js
 ```
 
 2. `npm run build --prefix client`（探针读的是 `client/dist`，源码改了没构建 = 白测）。

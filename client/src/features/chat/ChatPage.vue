@@ -1,7 +1,8 @@
 <template>
   <div
+    ref="chatLayoutEl"
     class="chat-page"
-    :class="{ immersive, dragging, 'rail-open': railOpen, 'dock-open': dockOpen }"
+    :class="{ immersive, dragging, 'drawer-layout': drawers, 'resizing-panel': panelDrag, 'rail-open': railOpen, 'dock-open': dockOpen }"
     :style="railStyle"
     @click="menu = null; titleMenu = false"
     @dragenter.prevent="onDragEnter"
@@ -17,10 +18,11 @@
       :active-chat-id="store.state.chatId"
       :busy-ids="busyChatIds"
       :rail-w="railW"
+      :drawer-open="railOpen"
       @create="createChoiceOpen = true"
       @new-project="onNewProject"
       @new-chat="onNewChat"
-      @open-mcp="$router.push({ path: '/settings', query: { tab: 'mcp' } })"
+      @open-mcp="$router.push({ path: '/settings', query: { tab: 'agent' } })"
       @open-skills="$router.push({ path: '/settings', query: { tab: 'skills' } })"
       @open-scheduled="$router.push('/scheduled')"
       @select-chat="openChat"
@@ -35,7 +37,7 @@
       @reorder="onReorder"
       @menu="onMenu"
     />
-    <div class="resizer" title="拖动调宽（双击恢复默认）" @mousedown.prevent="startDrag('rail', $event)" @dblclick.prevent="resetWidth('rail')"></div>
+    <div class="resizer" title="拖动调宽（双击恢复默认）" @pointerdown.prevent="startDrag('rail', $event)" @dblclick.prevent="resetWidth('rail')"></div>
 
     <section class="main">
       <!-- 顶栏 = 母本 ai/MESSAGE_BOX/聊天框顶栏与消息框.html 的 .ef-chat-head：
@@ -102,57 +104,38 @@
           ref="titleActionsEl"
           class="title-actions"
           :class="{ tight: barTight, expanded: barOpen }"
+          @keydown.esc="closeTitleToggles"
+          @focusout="onTitleTogglesFocusOut"
         >
           <button class="icon-btn narrow-only" type="button" title="会话栏" @click.stop="toggleDrawer('rail')">
             <i class="fas fa-bars-staggered"></i>
           </button>
-          <button class="toggle-btn" :class="{ on: store.state.agentMode }" type="button" title="Agent" @click="store.setModeFlag('agentMode', !store.state.agentMode)">
-            <i class="fas fa-screwdriver-wrench"></i><span>Agent</span>
-          </button>
-          <!-- 除 Agent 外其余开关平时折在这里：只有把鼠标送到最右那颗 ">" 上方那一小圈才展开 -->
-          <div class="ta-fold">
-            <div class="ta-fold-in">
-              <button class="toggle-btn" :class="{ on: store.state.planMode }" type="button" title="Plan" @click="store.setModeFlag('planMode', !store.state.planMode)">
-                <i class="fas fa-list-check"></i><span>Plan</span>
-              </button>
-              <button class="toggle-btn" :class="{ on: store.state.readonlyMode }" type="button" title="只读" @click="store.setModeFlag('readonlyMode', !store.state.readonlyMode)">
-                <i class="fas fa-eye"></i><span>只读</span>
-              </button>
-              <button
-                class="toggle-btn"
-                :class="{ on: sbState.open }"
-                type="button"
-                title="侧栏提问（只读旁路助手）"
-                @click="sb.toggle()"
-              >
-                <i class="fas fa-comment-dots"></i><span>提问</span>
-              </button>
-              <button class="toggle-btn" :class="{ on: immersive }" type="button" title="沉浸模式" @click="immersive = !immersive">
-                <i class="fas" :class="immersive ? 'fa-compress' : 'fa-expand'"></i><span>沉浸</span>
-              </button>
-            </div>
-          </div>
           <button class="icon-btn narrow-only" type="button" title="侧栏面板" @click.stop="toggleDrawer('dock')">
             <i class="fas fa-panel-right"></i>
           </button>
-          <!-- 手机审批/回答桥：末位常驻开关（不折进 ta-fold）。开着 = 手机能批准/回答/继续 -->
-          <button
-            class="toggle-btn"
-            :class="{ on: lanbridgeOn }"
-            type="button"
-            :title="lanbridgeOn ? (lanbridgeConnected ? '手机审批桥已连接' : '等待手机连接…') : '手机审批桥（局域网内用手机批准操作）'"
-            @click="toggleLanbridge"
+          <div
+            v-for="group in titleToggleGroups" v-show="group.items.length" :key="String(group.on)"
+            :class="group.on ? 'ta-active' : 'ta-fold'" :inert="!group.on && !barOpen"
           >
-            <i class="fas" :class="lanbridgeOn ? (lanbridgeConnected ? 'fa-mobile-screen-button' : 'fa-mobile-screen') : 'fa-mobile-screen'"></i><span>手机</span>
-          </button>
-          <!-- 热区用「padding + 等量负 margin」撑出来：命中范围比按钮大一圈，
-               但布局盒和原来一样大，不会把右边距撑开。按钮本身还是它自己的孩子，照常可点。 -->
-          <span class="ta-hot" @mouseenter="expandToggles">
+            <div class="ta-fold-in">
+              <button
+                v-for="item in group.items" :key="item.id"
+                class="toggle-btn" :class="{ on: item.on }" type="button"
+                :title="item.title" :aria-pressed="item.on" :data-title-toggle="item.id"
+                @click="item.toggle"
+              >
+                <i class="fas" :class="item.icon"></i><span>{{ item.label }}</span>
+              </button>
+            </div>
+          </div>
+          <span v-if="hasFoldedTitleToggles" class="ta-hot" @mouseenter="expandToggles">
             <button
+              ref="titleExpandEl"
               class="ta-expand"
               type="button"
-              :title="barOpen ? '悬停展开，离开即收起' : '悬停展开：Plan / 只读 / 提问 / 沉浸'"
-              @click="barOpen = !barOpen"
+              :aria-expanded="barOpen"
+              title="显示未开启的功能"
+              @click="openTitleToggles"
             >
               <i class="fas fa-chevron-right"></i>
             </button>
@@ -286,6 +269,7 @@
       </div>
 
       <ChatComposer
+        ref="composerEl"
         v-model="store.state.draft"
         :busy="store.state.busy"
         :cwd="store.state.cwd"
@@ -344,16 +328,14 @@
       <TerminalDock />
     </section>
 
-    <div class="resizer" title="拖动调宽（双击恢复默认）" @mousedown.prevent="startDrag('dock', $event)" @dblclick.prevent="resetWidth('dock')"></div>
+    <div class="resizer" title="拖动调宽（双击恢复默认）" @pointerdown.prevent="startDrag('dock', $event)" @dblclick.prevent="resetWidth('dock')"></div>
     <!-- 侧栏提问打开时暂时替掉右侧面板：两者都是「主对话旁边的东西」，并排放太挤 -->
     <SidebarAI v-if="sbState.open" :models="sidebarModels" />
     <ChatDock
       v-else
       :tasks="store.state.tasks"
       :history="history"
-      :files="files"
       :usage="store.state.usage"
-      :cwd="store.state.cwd"
       :plan-mode="store.state.planMode"
       :agent-mode="store.state.agentMode"
       :readonly-mode="store.state.readonlyMode"
@@ -367,8 +349,8 @@
       :context-limit="store.state.contextLimit"
       :context-configured="store.state.contextConfigured"
       :pressing="store.state.pressing"
-      :lab-git="!!labFlags.gitPreview"
       :dock-w="dockW"
+      :drawer-open="dockOpen"
       @undo="onUndo"
       @update-task="onUpdateTask"
       @press="store.pressChat"
@@ -376,7 +358,6 @@
       @set-context="store.setContext"
       @clear-insert="store.clearInserts"
       @remove-insert="store.removeInsert"
-      @git-action="onGitAction"
       @open-agent="openAgentSteps"
       @review="(h) => { reviewStep = h; }"
     />
@@ -522,7 +503,7 @@
           <span><strong>新建会话</strong><small>开始一段新的对话</small></span>
         </button>
         <button type="button" class="create-option" @click="chooseCreate('remote')">
-          <i class="fas fa-server" aria-hidden="true"></i>
+          <ServerOutlineIcon />
           <span><strong>远程连接</strong><small>添加 SSH 主机，用于远端项目和会话</small></span>
         </button>
       </div>
@@ -553,7 +534,7 @@
           ><i class="fas fa-folder-open"></i> 浏览…</button>
         </div>
         <div v-if="projForm.remote_id" class="muted hint-line">
-          <i class="fas fa-server"></i>
+          <ServerOutlineIcon />
           建在 {{ projHost ? `${projHost.name}（${projHost.username}@${projHost.host}）` : '所选连接' }} 上；
           该目录及之后的读写、命令都通过 SSH/SFTP 在这台机器上执行，创建时后端会真的去远端确认它存在。
         </div>
@@ -702,6 +683,7 @@
 </template>
 
 <script setup>
+import { droppedFileKind, pathMention } from '../../utils/dropped-files';
 import { MAX_PASTE_BYTES, MAX_PASTE_FILES, PASTE_ONLY } from '../../utils/paste-documents';
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
@@ -723,6 +705,8 @@ import KInput from '../../ui/KInput.vue';
 import KDropdown from '../../ui/KDropdown.vue';
 import { useBarOverflow, rowNeed } from '../../ui/useBarOverflow.js';
 import ChatRail from './ChatRail.vue';
+import ServerOutlineIcon from '../../ui/ServerOutlineIcon.vue';
+import { PANEL_WIDTHS, panelWidth, panelDrawers } from './chat-layout';
 import ChatMessage from './ChatMessage.vue';
 import ChatComposer from './ChatComposer.vue';
 import ChatDock from './ChatDock.vue';
@@ -779,8 +763,20 @@ const route = useRoute();
 const router = useRouter();
 const store = useChatStore();
 const streamEl = ref(null);
-const railW = ref(Number(localStorage.getItem('nu_rail_w')) || 260);
-const dockW = ref(Number(localStorage.getItem('nu_dock_w')) || 300);
+const railW = ref(panelWidth('rail', Number(localStorage.getItem('nu_rail_w'))));
+const dockW = ref(panelWidth('dock', Number(localStorage.getItem('nu_dock_w'))));
+const chatLayoutEl = ref(null);
+const layoutWidth = ref(window.innerWidth);
+const panelDrag = ref('');
+const drawers = computed(() => !panelDrag.value && panelDrawers(layoutWidth.value, browserStore.state.open && !browserStore.state.detached,
+  !!activeRemoteHost.value, railW.value, dockW.value));
+let layoutObserver;
+onMounted(() => {
+  if (typeof ResizeObserver === 'undefined' || !chatLayoutEl.value) return;
+  layoutObserver = new ResizeObserver(([entry]) => { layoutWidth.value = entry.contentRect.width; });
+  layoutObserver.observe(chatLayoutEl.value);
+});
+onUnmounted(() => layoutObserver?.disconnect());
 const immersive = ref(false);
 /**
  * 顶栏右侧那排开关（Agent / Plan / 只读 / 提问 / 沉浸）的窄屏降级：
@@ -814,23 +810,26 @@ watch(
 const railOpen = ref(false);
 const dockOpen = ref(false);
 
-/**
- * 顶栏开关的「平时收起」：只留 Agent 常驻，其余折在最右那颗 ">" 后面。
- *
- * 展开的判定范围刻意收得很小 —— 只有 ">" 上方和周围那一小圈（.ta-hot）算数。
- * 原来整条横栏都是触发区，结果想点 Agent 就顺手把一排开关撑出来，反而点不准。
- * 收起则放宽到「离开整条顶栏」：展开后在顶栏里怎么逛都保持展开，
- * 离开后留 260ms 缓冲（跨按钮那点空隙、顺手去点标题，都不该把刚展开的一排收掉）。
- *
- * 「在不在顶栏里」第三十三轮起改成量全局 mousemove 的纵坐标，不用 mouseenter/mouseleave。
- * 但**光靠事件在这个窗口里必然有洞**：窗口顶栏那一条是系统拖拽区（HTCAPTION），Blink 在里面
- * 一条鼠标事件都不发 —— 于是「把鼠标从 ">" 往上挪进窗口顶栏」「挪出窗口」这两种离开方式
- * 永远判不到，那一排就一直摊着（第三十六轮他报的就是这个）。所以现在两条腿走：
- *   1) 判据改成**上下双边**量 `.titlebar` 的矩形（原来只判下沿，往上出栏也算「还在栏里」）；
- *   2) 展开期间额外向主进程要**真实光标位置**（`kh:win / cursor`，不受 app-region 影响），
- *      浏览器里没有这条通道，就退回事件 + 「离开文档 / 窗口失焦」兜底。
- */
+// 开着的功能始终留在顶栏。只有未开启的功能跟随悬停热区展开或收起。
 const barOpen = ref(false);
+const titleExpandEl = ref(null);
+async function openTitleToggles(e) {
+  expandToggles();
+  if (e.detail === 0) {
+    await nextTick();
+    titleActionsEl.value?.querySelector('[data-title-toggle][aria-pressed="false"]')?.focus();
+  }
+}
+function closeTitleToggles(e) {
+  if (!barOpen.value) return;
+  e.stopPropagation();
+  keepTogglesOpen();
+  barOpen.value = false;
+  titleExpandEl.value?.focus();
+}
+function onTitleTogglesFocusOut(e) {
+  if (!titleActionsEl.value?.contains(e.relatedTarget)) collapseTogglesSoon();
+}
 let barCloseTimer = null;
 function expandToggles() {
   if (barCloseTimer) { clearTimeout(barCloseTimer); barCloseTimer = null; }
@@ -846,7 +845,12 @@ function collapseTogglesSoon() {
   // 每次 clearTimeout+setTimeout 就等于无限续期 —— 轮询 180ms < 260ms，计时器永远等不到点，
   // 那一排就再也不收（第三十七轮第一次修完他仍说没修好，真因就是这里）。
   if (barCloseTimer) return;
-  barCloseTimer = setTimeout(() => { barOpen.value = false; barCloseTimer = null; }, 260);
+  barCloseTimer = setTimeout(() => {
+    barCloseTimer = null;
+    // 键盘用户正在操作开关时，不因为鼠标在顶栏外而把焦点所在按钮藏掉。
+    if (titleActionsEl.value?.contains(document.activeElement) && document.activeElement?.matches(':focus-visible')) return;
+    barOpen.value = false;
+  }, 260);
 }
 
 let barBandBottom = 44;
@@ -901,6 +905,7 @@ onUnmounted(() => {
   window.removeEventListener('resize', measureBarBand);
   document.removeEventListener('mouseleave', onDocLeave);
   window.removeEventListener('blur', onDocLeave);
+  stopBarCursorWatch();
   if (barCloseTimer) { clearTimeout(barCloseTimer); barCloseTimer = null; }
 });
 
@@ -1075,37 +1080,47 @@ const railStyle = computed(() => ({
   '--dock-w': `${dockW.value}px`,
 }));
 
-const RAIL_W_DEFAULT = 260;
-const DOCK_W_DEFAULT = 300;
-
-/** 双击拖动条恢复默认宽度（与输入框上下拖动条的双击恢复同一口径） */
+let finishPanelDrag;
+const widthRef = which => which === 'rail' ? railW : dockW;
+function savePanelWidth(which) {
+  localStorage.setItem(`nu_${which}_w`, String(widthRef(which).value));
+}
 function resetWidth(which) {
-  if (which === 'rail') railW.value = RAIL_W_DEFAULT;
-  else dockW.value = DOCK_W_DEFAULT;
-  localStorage.setItem('nu_rail_w', String(railW.value));
-  localStorage.setItem('nu_dock_w', String(dockW.value));
+  widthRef(which).value = PANEL_WIDTHS[which].initial;
+  savePanelWidth(which);
 }
-
 function startDrag(which, ev) {
-  // 双击的第二下不再进拖拽：否则会先按鼠标位置改一次宽度，再被 reset 拉回来，视觉上抖一下
-  if (ev && ev.detail > 1) return;
-  const move = (e) => {
-    if (which === 'rail') railW.value = Math.min(360, Math.max(200, e.clientX));
-    else dockW.value = Math.min(400, Math.max(240, window.innerWidth - e.clientX));
+  if (ev.button !== 0 || ev.detail > 1 || drawers.value || !ev.isPrimary) return;
+  finishPanelDrag?.();
+  const handle = ev.currentTarget;
+  const value = widthRef(which);
+  const startX = ev.clientX;
+  const from = value.value;
+  const pointer = ev.pointerId;
+  panelDrag.value = which;
+  // Pointer capture keeps the drag on the handle even when crossing an adjacent view.
+  try { handle.setPointerCapture(pointer); } catch { /* window events still cover the DOM */ }
+  const move = e => { if (e.pointerId === pointer) value.value = panelWidth(which, from, e.clientX - startX); };
+  const end = e => {
+    if (e?.pointerId != null && e.pointerId !== pointer) return;
+    window.removeEventListener('pointermove', move);
+    window.removeEventListener('pointerup', end);
+    window.removeEventListener('pointercancel', end);
+    window.removeEventListener('blur', end);
+    handle.removeEventListener('lostpointercapture', end);
+    panelDrag.value = '';
+    finishPanelDrag = null;
+    if (value.value !== from) savePanelWidth(which);
   };
-  const up = () => {
-    localStorage.setItem('nu_rail_w', String(railW.value));
-    localStorage.setItem('nu_dock_w', String(dockW.value));
-    window.removeEventListener('mousemove', move);
-    window.removeEventListener('mouseup', up);
-    document.body.style.cursor = '';
-    document.body.style.userSelect = '';
-  };
-  document.body.style.cursor = 'col-resize';
-  document.body.style.userSelect = 'none';
-  window.addEventListener('mousemove', move);
-  window.addEventListener('mouseup', up);
+  finishPanelDrag = end;
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', end);
+  window.addEventListener('pointercancel', end);
+  window.addEventListener('blur', end);
+  handle.addEventListener('lostpointercapture', end);
 }
+onUnmounted(() => finishPanelDrag?.());
+
 const skillList = ref([]);
 /** 技能选择弹窗的筛选：外部技能一多（~/.agents/skills 常有十几个），19 条不筛就翻不到 */
 const skillQ = ref('');
@@ -1121,13 +1136,8 @@ function srcClass(s) {
 }
 const skillsChecked = ref([]);
 
-const files = computed(() => store.filesFromMessages());
 const busyChatIds = computed(() => Object.keys(store.state.busyChats || {}).map(Number));
 const history = computed(() => store.historyFromMessages());
-
-// 实验室开关：设置页写 localStorage，聊天页挂载时读一次（无 KeepAlive，切页即重读）
-let labFlags = {};
-try { labFlags = JSON.parse(localStorage.getItem('nu_labs') || '{}') || {}; } catch { labFlags = {}; }
 
 // 局域网手机审批/回答桥：顶栏那颗「手机」开关。状态从后端读（settings.lanbridge_enabled），
 // 开关即存即生效（settingsApi.update → 后端 sync() 立即启停，不用重启）。
@@ -1151,6 +1161,19 @@ async function toggleLanbridge() {
     toastErr(e, '切换失败');
   }
 }
+
+const titleToggles = computed(() => [
+  { id: 'agent', label: 'Agent', title: 'Agent', icon: 'fa-screwdriver-wrench', on: store.state.agentMode, toggle: () => store.setModeFlag('agentMode', !store.state.agentMode) },
+  { id: 'plan', label: 'Plan', title: 'Plan', icon: 'fa-list-check', on: store.state.planMode, toggle: () => store.setModeFlag('planMode', !store.state.planMode) },
+  { id: 'readonly', label: '只读', title: '只读', icon: 'fa-eye', on: store.state.readonlyMode, toggle: () => store.setModeFlag('readonlyMode', !store.state.readonlyMode) },
+  { id: 'question', label: '提问', title: '侧栏提问（只读旁路助手）', icon: 'fa-comment-dots', on: sbState.open, toggle: () => sb.toggle() },
+  { id: 'immersive', label: '沉浸', title: '沉浸模式', icon: immersive.value ? 'fa-compress' : 'fa-expand', on: immersive.value, toggle: () => { immersive.value = !immersive.value; } },
+  { id: 'phone', label: '手机', title: lanbridgeOn.value ? (lanbridgeConnected.value ? '手机审批桥已连接' : '等待手机连接…') : '手机审批桥（局域网内用手机批准操作）', icon: lanbridgeOn.value && lanbridgeConnected.value ? 'fa-mobile-screen-button' : 'fa-mobile-screen', on: lanbridgeOn.value, toggle: toggleLanbridge },
+]);
+const titleToggleGroups = computed(() => [true, false].map(on => ({
+  on, items: titleToggles.value.filter(item => !!item.on === on),
+})));
+const hasFoldedTitleToggles = computed(() => titleToggleGroups.value[1].items.length > 0);
 
 // 小鲸鱼互动挂件：全局单例，离开聊天页只隐藏不销毁
 let whale = null;
@@ -2045,10 +2068,28 @@ function onDragLeave(e) {
   }
 }
 
+const composerEl = ref(null);
 async function onDrop(e) {
   dragging.value = false;
   const files = [...(e.dataTransfer?.files || [])];
-  if (files.length) await uploadFiles(files);
+  if (!files.length) return;
+  if (!e.target.closest?.('.composer')) { await uploadFiles(files); return; }
+  const images = [], references = [];
+  let missing = false;
+  for (const file of files) {
+    const kind = droppedFileKind(file);
+    if (kind === 'image') { images.push(file); continue; }
+    let path;
+    try { path = window.khDesktop?.filePath?.(file); } catch { /* 模拟 File 没有源路径 */ }
+    if (!path) { missing = true; continue; }
+    if (kind === 'source') {
+      if (!attachments.value.some(a => a.kind === 'source' && a.path === path))
+        store.state.attachments.push({ kind:'source', name:file.name, path });
+    } else references.push(pathMention(path));
+  }
+  if (references.length) composerEl.value?.insertReferences(references.join(''));
+  if (missing) toast('无法获取源路径。请在桌面版拖放本机文件。', 'warn');
+  if (images.length) await uploadFiles(images);
 }
 
 async function uploadFiles(files) {
@@ -2276,6 +2317,7 @@ const composerModels = computed(() => {
 
 /* ---------------- 侧栏提问（只读旁路） ---------------- */
 const sbState = sb.state;
+watch(hasFoldedTitleToggles, hasFolded => { if (!hasFolded) barOpen.value = false; });
 const sidebarModels = computed(() => composerModels.value.map((m) => ({ value: m.id, label: m.display_name || m.model_id })));
 
 // 主会话换了目录 / 模型 / 会话，侧栏跟着走（侧栏里锁定了目录就不跟）
@@ -2432,55 +2474,33 @@ async function applySkills() {
 /* 窄屏专用按钮：宽屏隐藏 */
 .narrow-only { display: none !important; }
 .drawer-mask { display: none; }
-@media (max-width: 960px) {
-  .narrow-only { display: inline-flex !important; }
-  .resizer { display: none; }
-  /* 左右栏改成覆盖式抽屉，窄屏也能切会话 / 看面板（以前是直接隐藏，等于没法用） */
-  .chat-page :deep(.rail),
-  .chat-page :deep(aside.dock) {
-    position: fixed;
-    /* 顶边从自绘顶栏下面开始（--kh-bar-h 只在无框时有值），并且靠 top+bottom 定高，
-       再写 height:100vh 就会把整条抽屉推到屏幕外一截 */
-    top: var(--kh-bar-h, 0px);
-    bottom: 0;
-    z-index: 60;
-    box-shadow: var(--shadow);
-    transition: transform 0.18s var(--ease);
-  }
-  .chat-page :deep(.rail) {
-    left: 0;
-    width: var(--rail-w, 260px);
-    transform: translateX(-105%);
-  }
-  .chat-page :deep(aside.dock) {
-    right: 0;
-    width: var(--dock-w, 300px);
-    transform: translateX(105%);
-  }
-  .chat-page.rail-open :deep(.rail),
-  .chat-page.dock-open :deep(aside.dock) { transform: none; }
-  /* 窄屏左右栏本来就是抽屉，「收起成一颗把手」在这儿没意义：把手藏掉，
-     否则 .rail.collapsed 的 36px 会把抽屉压成一条缝 */
-  .chat-page :deep(.rail-toggle) { display: none; }
-  .chat-page :deep(.rail.collapsed) { width: var(--rail-w, 260px); }
-  /* 侧栏提问在窄屏也走覆盖式：它是 v-if 挂上来的，只需要浮起来不挤聊天区 */
-  .chat-page :deep(.sb) {
-    position: fixed;
-    top: var(--kh-bar-h, 0px);
-    right: 0;
-    bottom: 0;
-    z-index: 60;
-    box-shadow: var(--shadow);
-  }
-  .drawer-mask {
-    display: block;
-    position: fixed;
-    inset: 0;
-    z-index: 55;
-    background: var(--scrim);
-  }
-  .title-actions .toggle-btn span { display: none; }
+.chat-page.drawer-layout .narrow-only { display:inline-flex !important; }
+.chat-page.drawer-layout .resizer { display:none; }
+.chat-page.drawer-layout :deep(.rail),
+.chat-page.drawer-layout :deep(aside.dock),
+.chat-page.drawer-layout :deep(.sb) {
+  position:fixed; top:var(--kh-bar-h,0px); bottom:0; z-index:60;
+  box-shadow:var(--shadow); transition:transform .18s var(--ease);
 }
+.chat-page.drawer-layout :deep(.rail) {
+  left:0; width:min(var(--rail-w,260px),85vw); transform:translateX(-105%);
+}
+.chat-page.drawer-layout :deep(aside.dock),
+.chat-page.drawer-layout :deep(.sb) {
+  right:0; width:min(var(--dock-w,300px),85vw); transform:translateX(105%);
+}
+.chat-page.drawer-layout.rail-open :deep(.rail),
+.chat-page.drawer-layout.dock-open :deep(aside.dock),
+.chat-page.drawer-layout :deep(.sb) { transform:none; }
+.chat-page.drawer-layout :deep(.rail-toggle), .chat-page.drawer-layout :deep(.dock-toggle) { display:none; }
+.chat-page.drawer-layout .drawer-mask {
+  display:block; position:fixed; inset:0; z-index:55; background:var(--scrim);
+}
+.chat-page.drawer-layout .title-actions .toggle-btn span { display:none; }
+.chat-page.drawer-layout :deep(.browser-col.open) { width:min(420px, 45%, max(0px, calc(100% - 300px))); }
+.chat-page.resizing-panel { cursor:col-resize; user-select:none; }
+.chat-page.resizing-panel :deep(.rail),.chat-page.resizing-panel :deep(aside.dock) { transition:none; }
+.resizer { touch-action:none; }
 @media (max-width: 640px) {
   .stream { padding: 8px 12px 12px; }
   .composer { padding: 8px 10px 12px; }
@@ -2548,28 +2568,13 @@ async function applySkills() {
 .title-actions.tight .toggle-btn span {
   display: none;
 }
-/* 折起来的那一排：grid 的 0fr→1fr 是能动画的写法（width:auto 不行），
-   里面一层 overflow:hidden 负责把没展完的部分裁掉。 */
-.ta-fold {
-  display: grid;
-  grid-template-columns: 0fr;
-  opacity: 0;
-  visibility: hidden;
-  transition: grid-template-columns 0.22s var(--ease, ease), opacity 0.16s ease,
-    visibility 0s linear 0.22s;
-}
-.title-actions.expanded .ta-fold {
-  grid-template-columns: 1fr;
-  opacity: 1;
-  visibility: visible;
-  transition-delay: 0s;
-}
-.ta-fold-in {
-  display: flex;
-  gap: 6px;
-  min-width: 0;
-  overflow: hidden;
-}
+/* 未开启的功能放在可动画的列里；已开启组始终独立可见。 */
+.ta-fold { display:grid; grid-template-columns:0fr; opacity:0; visibility:hidden; margin-left:-6px;
+  transition:grid-template-columns .22s var(--ease, ease), opacity .16s ease, margin-left .22s var(--ease, ease), visibility 0s linear .22s; }
+.title-actions.expanded .ta-fold { grid-template-columns:1fr; opacity:1; visibility:visible; margin-left:0; transition-delay:0s; }
+.ta-fold-in { display:flex; gap:6px; min-width:0; }
+.ta-fold .ta-fold-in { overflow:hidden; }
+.ta-fold-in .toggle-btn { flex-shrink:0; }
 /* 展开热区：比 ">" 大一圈（上 16 / 左右各 9 / 下 18），靠负 margin 抵掉占位，布局不动 */
 .ta-hot {
   display: inline-flex;
@@ -2593,9 +2598,11 @@ async function applySkills() {
 .ta-expand i { transition: transform 0.22s var(--ease, ease); }
 .title-actions.expanded .ta-expand i { transform: rotate(180deg); }
 
-  html[data-motion='off'] .ta-fold,
-
-  html[data-motion='off'] .ta-expand i{ transition: none; }
+:global(html[data-motion='off']) .ta-fold,
+:global(html[data-motion='off']) .ta-expand i { transition: none; }
+@media (prefers-reduced-motion: reduce) {
+  .ta-fold, .ta-expand i { transition: none; }
+}
 
 .title {
   position: relative;
@@ -2628,7 +2635,7 @@ async function applySkills() {
   gap: 6px;
   align-items: flex-start;
 }
-.hint-line i { margin-top: 2px; }
+.hint-line :is(i,svg) { margin-top: 2px; flex-shrink:0; }
 /* 项目根目录那一行：输入框吃满宽度，「浏览…」贴在右下与输入框对齐（KInput 带标题，标题占掉一行） */
 .path-row {
   display: flex;
@@ -2919,7 +2926,7 @@ async function applySkills() {
   text-align: left;
 }
 .create-option:hover { background: var(--bg-hover); border-color: var(--border-strong); }
-.create-option > i { width: 22px; font-size: 17px; text-align: center; color: var(--text-2); }
+.create-option > :is(i,svg) { width: 22px; font-size: 17px; text-align: center; color: var(--text-2); }
 .create-option span { display: grid; gap: 2px; }
 .create-option strong { font-size: 13px; font-weight: 600; }
 .create-option small { font-size: 11px; color: var(--text-3); }

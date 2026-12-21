@@ -114,3 +114,21 @@
   outline: 2px solid var(--ring);
   outline-offset: 1px;
 }
+
+/* Surface and spacing already separate these regions. Keep focus rings, semantic
+   warnings, checkboxes and chart axes; remove only decorative chrome. */
+:root[data-ui-style='codex'] :is(
+  .kh-winbar, .shell-nav, .rail-inner, .dock-inner, .titlebar, .browser-col,
+  .chat-page .resizer, .msg, .user-body, .msg .step:not(.err), .msg .reason,
+  .dock-panel .card, .dock-panel .row, .dock-panel .bg-item, .dock-panel .task,
+  .rail .tree-label, .rail .foot, .dock .k-tabs, .page .k-tabs,
+  .page .pane-wrap > section.card[data-tab], .page .row, .page .sub-head,
+  .composer .box.ui-chat-input, .composer .model-more
+) { border-color:transparent; box-shadow:none; }
+:root[data-ui-style='codex'] :is(.page .k-input,.page .nu-input,.page .k-dd-trigger,.page .k-btn:not(.primary):not(.danger):not(.bad)) {
+  border-color:transparent;
+}
+:root[data-ui-style='codex'] .composer .box.ui-chat-input:focus-within { border-color:var(--codex-control-line); }
+:root[data-ui-style='codex'] .chat-page .resizer:hover,
+:root[data-ui-style='codex'] .chat-page.resizing-panel .resizer:hover { background:var(--codex-control-line); }
+:root[data-ui-style='codex'] .composer .bar :is(.k-dd-trigger,.model-more) { border-color:transparent; background:var(--codex-hover); }

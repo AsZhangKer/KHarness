@@ -50,6 +50,10 @@ function privateHit(abs, ctx = {}) {
     const seg0 = parts[0];
     const base = parts[parts.length - 1];
 
+    if (parts.length === 1 && norm(base).startsWith('kh.db')) {
+      return { abs: a, why: 'SQLite 主库及其临时/备份副本（模型密钥与全部对话）', database: true };
+    }
+
     // 数据目录整体私人时，唯一的例外：自定义技能与本会话的截图
     if (DATA_DIR_ISOLATED && root === DATA_DIR) {
       if (seg0 === 'skills') continue;
@@ -81,6 +85,10 @@ function privateHit(abs, ctx = {}) {
 function guardPrivatePath(abs, ctx = {}) {
   const hit = privateHit(abs, ctx);
   if (!hit) return null;
+  if (hit.database) {
+    return `不能直接访问数据库文件 ${hit.abs}。如需查询 KHarness 当前数据库，请用 kh_db_read，且每次须由用户批准。`
+      + '原始文件、临时文件和备份仍对普通工具永久隐身，用户批准普通文件或命令操作也不放开。';
+  }
   return `访问被拒绝：${hit.abs} 属于 KHarness 自己的运行数据 —— ${hit.why}。`
     + '这一层对模型永久隐身，不是权限不够：用户批准、换绝对路径、改用 grep/glob 或 run_command 都拿不到，请勿再试。'
     + '要搬数据请让用户走 设置 → 关于 → 导出/导入数据库；要查长期记忆用 memory_list / memory_read；'
@@ -92,4 +100,5 @@ function isPrivateEntry(abs, ctx = {}) {
   return privateHit(abs, ctx) !== null;
 }
 
-module.exports = { guardPrivatePath, isPrivateEntry, DATA_DIR, SERVER_DIR, DATA_DIR_ISOLATED };
+const isDatabasePath = abs => !!privateHit(abs)?.database;
+module.exports = { guardPrivatePath, isPrivateEntry, isDatabasePath, DATA_DIR, SERVER_DIR, DATA_DIR_ISOLATED };

@@ -91,16 +91,16 @@ describe('前端默认偏好', () => {
 });
 
 describe('右侧栏默认标签', () => {
-  it('默认显示计划任务/后台任务/电脑操作/子智能体/文件列表/用量信息，修改历史不默认摆出', async () => {
+  it('默认显示计划任务/后台任务/电脑操作/子智能体/用量信息，修改历史不默认摆出', async () => {
     vi.resetModules();
     const ChatDock = (await import('../src/features/chat/ChatDock.vue')).default;
     const host = document.createElement('div');
     document.body.appendChild(host);
-    const app = createApp({ render: () => h(ChatDock, { tasks: [], history: [], files: [] }) });
+    const app = createApp({ render: () => h(ChatDock, { tasks: [], history: [] }) });
     app.mount(host);
     for (let i = 0; i < 5; i++) { await nextTick(); await new Promise((r) => setTimeout(r, 10)); }
     const titles = [...host.querySelectorAll('.dock-tabs button')].map((b) => b.getAttribute('title'));
-    expect(titles).toEqual(['计划', '后台', '电脑', '子智能体', '文件', '用量参数']);
+    expect(titles).toEqual(['计划', '后台', '电脑', '子智能体', '用量参数']);
     app.unmount();
   });
 });

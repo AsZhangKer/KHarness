@@ -1,3 +1,4 @@
+import { updateFloatingPhase } from './floating-phase';
 // 会话工作台状态（从零实现，不复用旧 AiPlayground）
 import { reactive, computed, watch, ref } from 'vue';
 import { aiApi } from '../../api';
@@ -10,6 +11,7 @@ import { running } from '../../stores/running';
 import { soundDone, soundError, soundApproval, soundQuestion } from '../../utils/sound';
 import { logErr } from '../../utils/errlog';
 import { errReport, toastErr } from '../../utils/errText';
+import { sourceMarker } from '../../utils/dropped-files';
 import { isCollapsed, setCollapsed } from '../../utils/collapse';
 
 const recycle = recycleBin();
@@ -704,7 +706,7 @@ export function useChatStore() {
     state.subagents = { ...(subagentsByChat[id] || {}) };
     state.tasks = tasksByChat[id] || [];
 
-    const inflight = streams.get(id);
+    const inflight = streams.get(id) || peerTurns.get(String(id));
     const cached = state.msgBuf[id];
     if (inflight?.live && cached) {
       // 生成中：用本地缓冲，live 同一引用继续被流写入
@@ -990,6 +992,14 @@ export function useChatStore() {
    */
   function handleEvent(evt, reply, ctx) {
     const t = evt.t;
+    updateFloatingPhase(reply, evt);
+    if (t === 'usage' || t === 'compress' || t === 'done') {
+      const usage = t === 'done' ? { used:evt.context_used, limit:evt.context_limit } : evt;
+      const used = t === 'compress' && evt.phase === 'done' ? evt.after : (usage?.next ?? usage?.next_request ?? usage?.used);
+      if (used != null && Number.isFinite(Number(used))) reply._floatingUsed = Number(used);
+      if (Number(usage?.limit) > 0) reply._floatingLimit = Number(usage.limit);
+      if (Number(usage?.threshold) > 0) reply._floatingThreshold = Number(usage.threshold);
+    }
     const c = ctx || { chatId: state.chatId || null };
     // 判断「这条流是不是屏幕上那一场」必须在改 c.chatId 之前问，否则新建会话首轮自己就把自己踢掉了
     const here = () => c.chatId === (state.chatId || null);
@@ -1174,6 +1184,7 @@ export function useChatStore() {
       // 服务端可同时挂起多条审批：入队，队首渲染，target 用于「始终允许」建规则
       state.approvals = state.approvals.concat([{
         id: evt.id,
+        _floatingRun: c.runId,
         tool: evt.tool,
         args: evt.args,
         reason: evt.reason,
@@ -1191,6 +1202,7 @@ export function useChatStore() {
       // 提问按会话落桶：后台那条会话问的，不许顶掉正在看的这条会话的提问横幅
       state.questions[c.chatId || 'tmp'] = {
         id: evt.id,
+        _floatingRun: c.runId,
         question: evt.question,
         options: evt.options || [],
         chat_id: evt.chat_id || c.chatId,
@@ -1435,7 +1447,8 @@ export function useChatStore() {
       if (opts.attachments) state.attachments = [];
     }
     const images = attachments.filter(a => a.isImage && a.token).map(a => '[[img:' + a.token + ']]');
-    text = [text, ...images].filter(Boolean).join(String.fromCharCode(10));
+    const sources = attachments.filter(a=>a.kind==='source' && a.path).map(a=>sourceMarker(a.path));
+    text = [text, ...images, ...sources].filter(Boolean).join(String.fromCharCode(10));
     const preview = [text, ...documents.map((_, i) => '[[paste:' + '0'.repeat(32) + ':' + (i + 1) + ']]')].filter(Boolean).join(String.fromCharCode(10));
     if (!continueMode) pushMessage({ role: 'user', content: preview, prompt_bypass: bypassSystem ? 1 : 0 });
     const reply = { role: 'assistant', content: '', reasoning: '', steps: [], usage: null, model_name: '', unfinished: false };
@@ -1480,25 +1493,36 @@ export function useChatStore() {
       {
         onEvent: (evt) => { if (evt.t === 'chat' && evt.user_message_id) accepted = true; handleEvent(evt, live, ctx); },
         onError: (e) => {
+          updateFloatingPhase(live, { t:'error' });
           live.errorText = String(e.message || '请求失败');
           live.unfinished = true;
           // 进台账：这条往往是「初始报错」，后面任何一条红条点击复制时都该带得上它
           logErr({ kind: 'sse', where: '流式中断', summary: live.errorText, detail: String(e.stack || e.message || '') });
         },
         onAbort: () => {
+          updateFloatingPhase(live, { t:'stopped' });
           live.unfinished = true;
         },
-        onRunId: (rid) => rememberSelfRun(rid),
+        onRunId: (rid) => { ctx.runId = rid; rememberSelfRun(rid); },
       }
     );
     streams.set(runId, { abort: st.abort, live });
     await st.done;
+    flushStream(live);
+    if (!['done','stopped','error'].includes(live._floatingPhase)) {
+      live.unfinished = true;
+      updateFloatingPhase(live, { t:'error' });
+    }
     // 收尾按「迁移后的 key」清理：新会话首轮流里 chat 事件会把登记从 'tmp' 迁到真实 id，
     // 只删 runId 会让真实 id 的 busy 与流永久残留，导致后续发送全被塞进队列（撤回重发卡死）
     const finalKey = live._busyKey || runId;
     if (streams.get(finalKey)?.live === live || streams.get(finalKey)?.abort === st.abort) streams.delete(finalKey);
     if (finalKey !== runId && streams.get(runId)?.live === live) streams.delete(runId);
     if ((finalKey || 'tmp') === (state.chatId || 'tmp')) state.runningCmd = null;
+    if (ctx.runId) {
+      state.approvals = state.approvals.filter(a => a._floatingRun !== ctx.runId);
+      if (state.questions[finalKey]?._floatingRun === ctx.runId) delete state.questions[finalKey];
+    }
     // 本轮什么都没产出（例如服务端拒绝继续、连接立刻失败）→ 撤掉空气泡，把错误挂到上一条回复。
     // 要在**这条流自己那份**消息数组里做：人可能已经切到别的会话，state.messages 是别人的列表
     const ownerArr = state.msgBuf[finalKey] || state.msgBuf[runId] || state.messages;
@@ -1531,8 +1555,9 @@ export function useChatStore() {
     }
     if (busyId || finalKey) {
       const next = { ...state.busyChats };
-      delete next[busyId];
-      if (finalKey) delete next[finalKey];
+      for (const key of [busyId, finalKey]) {
+        if (!streams.has(key) && !peerTurns.has(String(key))) delete next[key];
+      }
       state.busyChats = next;
       // 这一场收工：把那一桶钉住（正常结束 done 已经钉过，settlePerf 自己会跳过；
       // 手动停止 / 断流没有 done 帧，就靠这里拿本场生成时长收尾）
@@ -1549,7 +1574,7 @@ export function useChatStore() {
   function stop() {
     // 仅停当前会话的流
     const key = state.chatId || 'tmp';
-    const cur = streams.get(key) || streams.get('tmp');
+    const cur = streams.get(key);
     cur?.abort();
     // 光断 SSE 不够：服务端要收到明确指令才 abort 上游（工具跑着的时候它根本不看 SSE 断没断）
     if (state.chatId) aiApi.stopChat(state.chatId).catch(() => { /* 已经结束，忽略 */ });
@@ -1776,8 +1801,9 @@ export function useChatStore() {
     return res;
   }
 
-  async function decideApproval(allow) {
-    const p = currentApprovals.value[0] || state.approvals[0];
+  async function decideApproval(allow, expectedId) {
+    const p = expectedId === undefined ? (currentApprovals.value[0] || state.approvals[0])
+      : state.approvals.find(x => String(x.id) === expectedId);
     if (!p?.id) return;
     const always = allow === 'always';
     const okFlag = always || allow === true;
@@ -1791,7 +1817,7 @@ export function useChatStore() {
         allow: okFlag,
         always,
         target: p.target || undefined,
-        chat_id: p.chat_id || state.chatId,
+        chat_id: p.chat_id || (expectedId === undefined ? state.chatId : undefined),
       }, true);
     } catch (e) {
       if (e?.response?.status === 404) toast('该审批已超时或已结束，操作按拒绝处理', 'warn', 3000);
@@ -1799,11 +1825,13 @@ export function useChatStore() {
     }
   }
 
-  async function answerQuestion({ text, option, cancelled }) {
-    const key = state.chatId || 'tmp';
+  async function answerQuestion({ text, option, cancelled }, expectedId) {
+    const key = expectedId === undefined ? (state.chatId || 'tmp')
+      : Object.keys(state.questions).find(k => String(state.questions[k]?.id) === expectedId);
+    if (key == null) return;
     const q = state.questions[key];
     if (!q?.id) return;
-    const body = { id: q.id, chat_id: q.chat_id || state.chatId };
+    const body = { id: q.id, chat_id: q.chat_id || (expectedId === undefined ? state.chatId : undefined) };
     if (cancelled) body.cancel = true;
     else body.answer = String(text || option || '').trim();
     delete state.questions[key];
@@ -1985,17 +2013,6 @@ export function useChatStore() {
     await refreshTasks(state.chatId);
   }
 
-  function filesFromMessages() {
-    const set = new Set();
-    for (const m of state.messages) {
-      for (const s of m.steps || []) {
-        const p = s.path || s.args?.path || s.args?.new_path;
-        if (p) set.add(p);
-      }
-    }
-    return [...set];
-  }
-
   function historyFromMessages() {
     const list = [];
     for (const m of state.messages) {
@@ -2037,10 +2054,38 @@ export function useChatStore() {
     selfRuns.push(id);
     if (selfRuns.length > 60) selfRuns.shift();
   };
-  let peerLive = null;
-  let peerCtx = null;
-  /** run_id → 这一轮的气泡。同一轮被推到多次（重连/重复广播）时复用，不再新建第二个 */
-  const peerByRun = new Map();
+  const peerTurns = new Map(); // chat → { rid, live, messages }; never share one reply across chats
+  let reconnectTimer;
+  const liveMatches = (key, evt) => peerTurns.has(key) && (!evt.run_id || peerTurns.get(key).rid === evt.run_id);
+  function closePeer(key, outcome, rid) {
+    const entry = peerTurns.get(key);
+    if (!entry || (rid && entry.rid !== rid)) return;
+    flushStream(entry.live);
+    updateFloatingPhase(entry.live, { t:outcome });
+    if (outcome === 'error') entry.live.unfinished = true;
+    if (!entry.live.content && !entry.live.reasoning && !entry.live.steps?.length) {
+      const at = entry.messages.indexOf(entry.live);
+      if (at >= 0) entry.messages.splice(at,1);
+    }
+    peerTurns.delete(key);
+    state.approvals = state.approvals.filter(a => String(a.chat_id) !== key || a._floatingRun !== entry.rid);
+    if (state.questions[key]?._floatingRun === entry.rid) delete state.questions[key];
+    const next = { ...state.busyChats };
+    if (!streams.has(Number(key))) delete next[key];
+    state.busyChats = next;
+  }
+  async function reconcilePeerTurns() {
+    const known = [...peerTurns.entries()];
+    if (!known.length) return;
+    try {
+      const { runs } = await aiApi.activeTurns();
+      for (const [key, entry] of known) {
+        if (peerTurns.get(key) === entry && !(runs || []).some(r => String(r.chat_id) === key && r.run_id === entry.rid)) {
+          closePeer(key, 'error', entry.rid);
+        }
+      }
+    } catch { /* 后端暂时不可达；重连时再对账 */ }
+  }
 
   function ensurePeerStream() {
     if (peerStream || typeof EventSource === 'undefined') return;
@@ -2051,6 +2096,7 @@ export function useChatStore() {
       // 全局审批事件不带 chat_id（chat_id=0），别把它一并丢掉
       if (!p || !p.evt) return;
       if (!p.chat_id && p.evt.t !== 'approval') return;
+      const key = String(p.chat_id || 'tmp');
       if (p.from === 'desktop') return;                                  // 自己发起的
       if (p.run_id && selfRuns.includes(p.run_id)) return;               // 自己这轮的回声
       const t = p.evt.t;
@@ -2062,6 +2108,7 @@ export function useChatStore() {
         return;
       }
       if (t === 'chat_deleted') {
+        closePeer(key, 'stopped');
         if (Number(p.chat_id) === Number(state.chatId)) {
           // 正开着被删掉：清空并把「这条没了」交给页面去回到列表
           state.messages = [];
@@ -2071,10 +2118,9 @@ export function useChatStore() {
         return;
       }
       if (t === 'stopped') {
+        closePeer(key, 'stopped');
         if (Number(p.chat_id) === Number(state.chatId)) {
           // 别的端按了停止：这一轮在服务端已经中止，本地别再把「重度中」挂着
-          peerLive = null;
-          peerCtx = null;
           const next = { ...state.busyChats };
           delete next[String(state.chatId)];
           state.busyChats = next;
@@ -2084,6 +2130,7 @@ export function useChatStore() {
         return;
       }
       if (t === 'retract') {
+        closePeer(key, 'stopped');
         if (Number(p.chat_id) === Number(state.chatId)) {
           // 另一端撤回了提问：本地把那条及其之后一并抹掉，再按服务端结果校正
           const mid = Number(p.evt.message_id) || 0;
@@ -2095,8 +2142,6 @@ export function useChatStore() {
           // 否则撤掉提问之后，屏幕上还剩一张 AI 气泡在继续产出（看着像「撤回没生效」）
           const own = streams.get(Number(p.chat_id));
           if (own) { try { own.abort(); } catch (e) { /* 已经停了 */ } streams.delete(Number(p.chat_id)); }
-          peerLive = null;
-          peerCtx = null;
           const busyNext = { ...state.busyChats };
           delete busyNext[String(state.chatId)];
           state.busyChats = busyNext;
@@ -2104,7 +2149,7 @@ export function useChatStore() {
         }
         return;
       }
-      if (t === 'approval') {
+      if (t === 'approval' && p.evt.scope === 'global') {
         // 另一端（手机）改了全局审批等级：头顶那排按钮直接跟着走
         if (p.evt.scope === 'global' && p.evt.mode) {
           state.approvalGlobal = p.evt.mode;
@@ -2121,56 +2166,43 @@ export function useChatStore() {
         return;
       }
 
-      if (Number(p.chat_id) !== Number(state.chatId)) return;             // 不是屏幕上这条
-      // 对端发起的那一轮：本地没有「自己点发送」那一刻，用户气泡得从 chat 帧的 user_content 补出来，
-      // 否则屏幕上只有 AI 在自言自语（他报的「发消息用户侧气泡不同步」）。
-      if (t === 'chat' && typeof p.evt.user_content === 'string' && p.evt.user_content) {
-        // 去重按 user_message_id 而不是「最后一条是不是同内容」：
-        // 流式过程中 AI 已经吐了半句时最后一条是 assistant，旧写法会再插一条同样的提问
-        //（看着像「发出去了两遍」，还会把消息序打乱）。
-        const uid = Number(p.evt.user_message_id) || 0;
-        const exists = uid > 0
-          ? state.messages.some((m) => Number(m.id) === uid)
-          : (state.messages[state.messages.length - 1] || {}).content === p.evt.user_content;
-        if (!exists) pushMessage({ role: 'user', content: p.evt.user_content, id: uid || null, prompt_bypass: p.evt.user_prompt_bypass ? 1 : 0 });
-      }
       const rid = String(p.run_id || '');
-      if (!peerLive && rid && peerByRun.has(rid)) peerLive = peerByRun.get(rid);   // 同一轮的重播
-      if (!peerLive) {
-        // 第一帧就建一张「AI 正在说话」的卡片，并把这轮挂进 busyChats ——
-        // 界面那个「就绪」就是读 busyChats 的，不设它状态永远不动
-        peerLive = {
-          role: 'assistant', content: '', reasoning: '', steps: [],
-          usage: null, model_name: '', unfinished: false,
-          _buf: [], _bufQueued: false,
-        };
-        pushMessage(peerLive);
-        // 必须从响应式数组里取回代理引用：直接改推进去的那个原始对象不会触发渲染
-        // （Vue 只代理从 state 拿到的路径）。这个坑仓库里早有注释，我在这里又踩了一次 ——
-        // 表现就是「AI 气泡建出来了，但一直是空的」。
-        peerLive = state.messages[state.messages.length - 1];
-        if (rid) peerByRun.set(rid, peerLive);
-        peerCtx = { chatId: state.chatId };
-        state.busyChats = { ...state.busyChats, [String(state.chatId || 'tmp')]: true };
-        state.lastEventAt = Date.now();
+      const current = Number(p.chat_id) === Number(state.chatId);
+      const pendingEvent = ['approval','question','approval_resolved','approval_expired','question_resolved','question_expired'].includes(t);
+      if (pendingEvent && !liveMatches(key, p)) {
+        // 独立的裁决/提问帧不应创建一条假运行；也不能把别的会话待办丢掉。
+        handleEvent(p.evt, { steps:[] }, { chatId:Number(p.chat_id) || null, runId:rid });
+        return;
       }
-      try { handleEvent(p.evt, peerLive, peerCtx); } catch (err) { console.warn('[peer-stream] 帧处理失败', p.evt && p.evt.t, err); }
-      if (t === 'done' || t === 'error' || t === 'end') {
-        // 这一轮什么都没产出（比如刚建气泡就被撤回/停掉）：把空气泡从列表里摘掉，
-        // 否则多来几次屏幕上就堆一串只有「AI」两个字的空壳
-        if (peerLive && !peerLive.content && !peerLive.reasoning && !(peerLive.steps || []).length) {
-          const i = state.messages.indexOf(state.messages.find((m) => m === peerLive));
-          if (i >= 0) state.messages.splice(i, 1);
+      let entry = peerTurns.get(key);
+      if (entry && rid && entry.rid !== rid) {
+        if (t !== 'chat') return;
+        closePeer(key, 'error'); entry = null;
+      }
+      if (!entry) {
+        if (!rid || ['usage','heartbeat','end','done','error','compress'].includes(t)) return;
+        const messages = current ? state.messages : (state.msgBuf[key] ||= []);
+        const text = p.evt.user_content;
+        const uid = Number(p.evt.user_message_id) || 0;
+        if (t === 'chat' && text && !messages.some(m => uid ? m.id === uid : m.role === 'user' && m.content === text)) {
+          messages.push({ role:'user', content:text, id:uid || null, prompt_bypass:p.evt.user_prompt_bypass ? 1 : 0 });
         }
-        if (rid) peerByRun.delete(rid);
-        peerLive = null; peerCtx = null;
-        const next = { ...state.busyChats };
-        delete next[String(state.chatId || 'tmp')];
-        state.busyChats = next;
+        messages.push({ role:'assistant', content:'', reasoning:'', steps:[], model_name:'', unfinished:false });
+        entry = { rid, live:messages.at(-1), messages };
+        peerTurns.set(key, entry);
+        state.busyChats = { ...state.busyChats, [key]:true };
+        if (current) state.lastEventAt = Date.now();
       }
+      try { handleEvent(p.evt, entry.live, { chatId:Number(p.chat_id), runId:rid }); }
+      catch (err) { console.warn('[peer-stream] 帧处理失败', t, err); }
+      if (['done','error','end'].includes(t)) closePeer(key, t === 'error' ? 'error' : (p.evt.cancelled ? 'stopped' : 'end'), rid);
     };
-    // EventSource 断线自己会重连，这里不用管
-    peerStream.onerror = () => {};
+    peerStream.onopen = () => { clearTimeout(reconnectTimer); void reconcilePeerTurns(); };
+    peerStream.onerror = () => {
+      if (!peerTurns.size) return;
+      clearTimeout(reconnectTimer);
+      reconnectTimer = setTimeout(() => void reconcilePeerTurns(), 2500);
+    };
   }
 
   // 应用一启动就订阅（幂等）：不必等用户点进某条会话
@@ -2231,7 +2263,6 @@ export function useChatStore() {
     cancelPress,
     setContext,
     updateTask,
-    filesFromMessages,
     historyFromMessages,
   };
   return _storeInstance;

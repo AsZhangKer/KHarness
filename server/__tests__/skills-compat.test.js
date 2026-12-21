@@ -105,7 +105,7 @@ describe('技能来源', () => {
 
   it('listSkills 给每项都打上 source 与 source_dir', () => {
     // listSkills 依赖真实目录，这里只校验源码里确实赋了这两个字段
-    const fnSrc = SRC.slice(SRC.indexOf('function listSkills('), SRC.indexOf('function skillMentionsIn('));
+    const fnSrc = SRC.slice(SRC.indexOf('function listSkills('), SRC.indexOf('async function skillMentionsIn('));
     expect(fnSrc).toContain('s.source = src.label');
     expect(fnSrc).toContain('s.source_dir = src.dir');
   });
@@ -118,7 +118,7 @@ describe('技能来源', () => {
  */
 describe('父子技能识别', () => {
   it('listSkills 的源码里用「子目录名 == 顶层技能名」做判据', () => {
-    const fn = SRC.slice(SRC.indexOf('function listSkills('), SRC.indexOf('function skillMentionsIn('));
+    const fn = SRC.slice(SRC.indexOf('function listSkills('), SRC.indexOf('async function skillMentionsIn('));
     expect(fn).toContain('byNameLower');
     expect(fn).toContain('child.parent = s.name');
     // 不能用「子目录里有 SKILL.md」判：包里的子目录放的是 REFERENCE.md

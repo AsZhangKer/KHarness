@@ -1,6 +1,7 @@
 const express = require('express');
 const fs = require('fs');
 const path = require('path');
+const os = require('node:os');
 const { db } = require('../database');
 const { ok, fail, wrap } = require('../utils/respond');
 
@@ -23,7 +24,8 @@ router.get('/', wrap((req, res) => {
  */
 router.get('/app-info', wrap((req, res) => {
   const b = require('../utils/build').resolve();
-  ok(res, { version: b.version, display: b.display, packaged: b.packaged, platform: process.platform, node: process.version });
+  ok(res, { version: b.version, display: b.display, packaged: b.packaged, builtAt: b.builtAt, platform: process.platform,
+    os: `${os.version()} (${os.arch()})`, node: process.version });
 }));
 
 // 设置 → 关于 连点版本号五次后调用：只在本进程内存里临时放行调试通道，下次启动恢复隐藏。
@@ -99,8 +101,10 @@ const SETTING_KEYS = {
   reasoning_default_open: boolSetting,
   long_reply_collapse: boolSetting,
   tool_call_collapse: boolSetting,
+  sidebar_hover_expand: boolSetting,
   // 全局代理总闸：打开后所有提供商即使勾了「代理」也走直连（判定点见 utils/proxy.js）
   proxy_disabled: boolSetting,
+  system_proxy_url: require('../utils/system-proxy').normalizeProxy,
   // 内置浏览器 UA 形态：只有这两种，工具与界面开关共用
   browser_ua_mode: v => (['desktop', 'mobile'].includes(String(v || '').trim()) ? String(v).trim() : null),
   /* 开屏加载动画开关。它不只被前端读：server/index.js 在返回 index.html 那一刻就要拿它决定
@@ -109,6 +113,12 @@ const SETTING_KEYS = {
   paste_as_document: boolSetting,
   reason_markdown: boolSetting,
   material_enabled: boolSetting,
+  floating_enabled: boolSetting,
+  floating_style: v => ['window', 'ball'].includes(v) ? v : null,
+  floating_visibility: v => ['always', 'minimized', 'background'].includes(v) ? v : null,
+  floating_ball_top: boolSetting,
+  floating_ball_size: v => /^\d+$/.test(String(v)) && Number(v) >= 48 && Number(v) <= 144 ? String(Number(v)) : null,
+  floating_opacity: v => /^\d+$/.test(String(v)) && Number(v) >= 30 && Number(v) <= 100 ? String(Number(v)) : null,
   material_mode: v => ['acrylic', 'clear'].includes(v) ? v : null,
   material_transparency: v => /^\d+$/.test(String(v)) && Number(v) <= 65 ? String(Number(v)) : null,
   material_blur: v => /^\d+$/.test(String(v)) && Number(v) <= 32 ? String(Number(v)) : null,
@@ -184,6 +194,7 @@ router.put('/', wrap((req, res) => {
   tx();
   // 代理总闸是缓存着读的（每条请求都要判一次），改完立刻失效，不然要等 5 秒才生效
   if (updates.includes('proxy_disabled')) require('../utils/proxy').cacheBust();
+  if (updates.includes('system_proxy_url')) require('../utils/system-proxy').applyStoredProxy();
   // 上游响应超时：undici 的超时是建 Agent 时定的，改完得重建连接池才生效（旧连接自然用完）
   if (updates.includes('upstream_timeout_sec')) {
     try { require('../utils/netclient').setUpstreamTimeoutMs(Number(req.body.upstream_timeout_sec) * 1000); } catch (e) { /* 连接层不可用不影响保存 */ }

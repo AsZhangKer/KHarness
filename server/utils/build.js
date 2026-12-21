@@ -33,6 +33,7 @@ function resolve() {
     : process.env.KH_APP_PACKAGED === '1';
   return {
     version: base,
+    builtAt: typeof fromFile?.builtAt === 'string' ? fromFile.builtAt : null,
     packaged,
     // 开发版版本号结尾带 d（v1.3.5d）：界面上看到的那串字就是判据本身，不搞两套真相
     display: base ? (packaged ? `v${base}` : `v${base}d`) : '',

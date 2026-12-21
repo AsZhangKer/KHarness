@@ -2,7 +2,7 @@
 // 以及内置浏览器那两个必须走主进程的口子（CDP 输入与截图）。
 // 走 IPC 而不是把 KH_SHUTDOWN_TOKEN 塞进页面 —— 那是主进程与后端之间的秘密；
 // CDP 也不在渲染进程直给，主进程那边有方法白名单。
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 // 主进程建窗口时定的那套框（frame:false 才走自绘顶栏）。用 additionalArguments 传，
 // 而不是让页面去 invoke 一把才知道 —— 挂 CSS 类要在首帧前定下来，晚一帧就闪一下系统栏样式。
@@ -23,6 +23,14 @@ window.addEventListener('blur', syncTerminalFocus);
 
 contextBridge.exposeInMainWorld('khDesktop', {
   isDesktop: true,
+  publishFloating: frame => ipcRenderer.send('kh:floating-publish', frame),
+  onFloatingDecision: callback => {
+    const handle = (_event, payload) => callback(payload);
+    ipcRenderer.on('kh:floating-decision', handle);
+    return () => ipcRenderer.removeListener('kh:floating-decision', handle);
+  },
+  filePath: file => webUtils.getPathForFile(file),
+  openLocalPath: (path, reveal) => ipcRenderer.invoke('kh:open-local-path', { path, reveal }),
   platform: process.platform,
   frameless: FRAMELESS,
   restartApp: () => ipcRenderer.invoke('kh:restart'),

@@ -654,3 +654,18 @@ textarea.k-input,
     animation: none !important;
   }
 
+
+/* 流式尾部文字由浅到实；只应用于当前新文字，不反复淡化已读正文。 */
+.stream-tail {
+  mask-image:linear-gradient(90deg,#000 42%,rgb(0 0 0 / 24%) 100%);
+  mask-size:250% 100%;
+  mask-position:left;
+  animation:stream-tail-in 220ms var(--ease) both;
+}
+@keyframes stream-tail-in {
+  from { opacity:.48; mask-position:right; }
+  to { opacity:1; mask-position:left; }
+}
+@media(prefers-reduced-motion:reduce) { .stream-tail { animation:none; } }
+
+.md .reply-path { color:var(--link, var(--text)); text-decoration:underline dotted; text-underline-offset:3px; cursor:pointer; overflow-wrap:anywhere; }

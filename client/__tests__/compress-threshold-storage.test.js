@@ -49,7 +49,7 @@ describe('阈值这条设置：显示 / 存储 / 调取 三段都锁住', () => 
 
   it('保存后按提交项逐条读回比对，对不上就点名（旧后端会静默丢掉新键）', () => {
     expect(save).toMatch(/const st = await settingsApi\.getAll\(\);/);
-    expect(save).toMatch(/String\(st\?\.\[k\]\) !== String\(payload\[k\]\)/);
+    expect(save).toMatch(/String\(st\?\.\[key\]\) !== String\(payload\[key\]\)/);
     expect(save).toMatch(/txt\('settings\.notStored'/);
     // 不许退回「PUT 完就直接说已保存」
     expect(save).not.toMatch(/await settingsApi\.update\(payload\);\s*\}\s*catch \(e\) \{\s*return toastErr\(e, '上游设置保存失败'\);\s*\}\s*if \(shell\.value\)/);

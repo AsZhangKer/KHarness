@@ -166,18 +166,17 @@
 :root[data-ui-style='quiet'] :is(.k-input, .k-dd-trigger, .page .nu-input) { background: var(--bg-input); }
 :root[data-ui-style='quiet'] :is(.k-input, .k-dd-trigger, .page .nu-input):hover { background: var(--bg-hover); }
 :root[data-ui-style='quiet'] :is(.k-input, .k-dd-trigger, .page .nu-input):focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
-:root[data-ui-style='quiet'] :is(.k-tab-bar, .nav-pill, .tree-pill) { display: none; }
 :root[data-ui-style='quiet'] .k-tabs { border-color: var(--border-soft); }
 :root[data-ui-style='quiet'] .k-tabs .k-tab { color: var(--text-2); }
-:root[data-ui-style='quiet'] .k-tabs .k-tab.active {
-  color: var(--text);
-  box-shadow: inset 0 -2px var(--accent);
-}
+:root[data-ui-style='quiet'] .k-tabs .k-tab.active { color: var(--text); }
+:root[data-ui-style='quiet'] .k-tab-bar { background: var(--bg-active); box-shadow: none; }
 :root[data-ui-style='quiet'] :is(.nav-link, .chat-row).active {
   border-radius: 8px;
-  background: var(--bg-active);
   color: var(--text);
-  box-shadow: inset 2px 0 var(--accent);
+}
+:root[data-ui-style='quiet'] :is(.nav-pill,.tree-pill) {
+  background:var(--bg-active);
+  box-shadow:inset 2px 0 var(--accent);
 }
 :root[data-ui-style='quiet'] :is(.k-tab, .nav-link, .chat-row):focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
 :root[data-ui-style='quiet'] :is(.page, .chat-page, .logfloat) { font-variant-numeric: tabular-nums; }
@@ -220,7 +219,7 @@
 :root[data-ui-style='quiet'] :is(.k-check, .k-input, .k-dd-trigger):focus-visible { outline: 2px solid var(--control-focus); outline-offset: 2px; }
 :root[data-ui-style='quiet'] :is(input.k-input, textarea.k-input)::placeholder,
 :root[data-ui-style='quiet'] .composer textarea::placeholder { color: var(--text-2); opacity: 1; }
-:root[data-ui-style='quiet'] [data-tab='appearance'] .field.line { min-height: 24px; gap: 8px; }
+:root[data-ui-style='quiet'] [data-tab='interface'] .field.line { min-height: 24px; gap: 8px; }
 
 /* Keep command and mention rows legible even when both sidebars are open. */
 :root[data-ui-style='quiet'] .composer .cmd-pop {
