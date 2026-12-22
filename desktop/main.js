@@ -27,6 +27,7 @@ const materialPlatform = { platform: process.platform, release: release() };
 const { stopOwnedServer, terminateTree } = require('./server-shutdown');
 const { createTrayController } = require('./tray');
 const { floatingAssistant } = require('./floating-assistant');
+const { statLocalReplyTarget } = require('./reply-paths');
 
 /**
  * 打包后（app.isPackaged）三样东西都在asar外的 resources 目录里，随包的 Node 运行时也在：
@@ -1255,15 +1256,20 @@ if (!gotLock) {
     });
 
     ipcMain.handle('kh:bview', async (e, msg = {}) => handleBview(msg, e.sender));
+    const isMainFrame = e => !!win && e.sender === win.webContents && e.senderFrame === win.webContents.mainFrame;
+    ipcMain.handle('kh:check-reply-paths', async (e, msg = {}) => {
+      if (!isMainFrame(e) || !Array.isArray(msg?.paths)) return [];
+      const candidates = [...new Set(msg.paths.slice(0, 64))].filter(p => typeof p === 'string');
+      const states = await Promise.all(candidates.map(p => statLocalReplyTarget(p, msg.cwd)));
+      return candidates.filter((_, i) => states[i]);
+    });
     ipcMain.handle('kh:open-local-path', async (e, msg = {}) => {
-      if (!win || e.sender !== win.webContents || e.senderFrame !== win.webContents.mainFrame) return { error: '仅主窗口可打开本机路径' };
-      const target = typeof msg.path === 'string' ? msg.path : '';
-      // No shell command, URL, UNC share or device path. Never launch a program/script from a reply.
-      if (!path.isAbsolute(target) || /^[\\/]{2}/.test(target) || /[\x00-\x1f]/.test(target)) return { error: '仅支持有效的本机绝对路径' };
+      if (!isMainFrame(e)) return { error: '仅主窗口可打开本机路径' };
       try {
-        const real = await fs.promises.realpath(target);
-        if (/^[\\/]{2}/.test(real)) return { error: '不支持网络或设备路径' };
-        const stat = await fs.promises.stat(real);
+        // Resolve and check again: a path may have changed since the reply was rendered.
+        const found = await statLocalReplyTarget(msg?.path, msg?.cwd);
+        if (!found) return { error: '本机路径不存在或不可访问' };
+        const { real, stat } = found;
         if (msg.reveal === true) { shell.showItemInFolder(real); return { ok: true }; }
         if (/\.(?:app|workflow)$/i.test(real) || (!stat.isDirectory() && (process.platform !== 'win32' && (stat.mode & 0o111)
           || /\.(?:exe|com|bat|cmd|ps1|vbs|js|jse|wsf|wsh|msi|msp|scr|lnk|url|desktop|sh|command|reg|hta|cpl|jar|pif)$/i.test(real)))) {

@@ -1,17 +1,11 @@
 /**
- * KHarness 自己的运行数据对模型隐身。
+ * 隔离 KHarness 的运行数据，避免模型读取密钥、对话、截图、日志和已删除文件的原件。
  *
- * 为什么要这一层：普通读操作在默认模式下不审批（routes/ai.js 的 READ_ONLY），越界读顶多弹一行
- * 「read_file D:\...\kh.db」的审批 —— 用户顺手就批了。而那里躺着模型密钥、全部对话、屏幕截图、
- * 被删文件的原件。实测读数（_tmp_kh53/guard_canary.js）：自由会话里批准后 kh.db 备份、.env、日志、
- * 截图全部读得到，grep 一次能捞齐，list_dir 能列全。
+ * 读工具在越出工作目录时需要审批，但用户可能顺手批准。这里让私有文件不出现在读、列举和搜索
+ * 的结果中，并在错误信息中说明重试或换路径无效。
  *
- * 所以这里不是「再要一次批准」，而是让这些东西在模型的世界里压根不存在：读不到、列不出、搜不着，
- * 并且报错文案要写清「重试和绕路都没用」，否则模型会换条路径再来一遍。
- *
- * 两套跑法都要挡：装机版数据在 %APPDATA%\KHarness（整个目录都是私人数据，只放开 skills/ 与本会话截图）；
- * 仓库跑法数据就在 server/ 下，那里同时是主人的代码目录，所以只能按文件名精准挡，
- * 不能把 server/ 整片封掉（他天天让 AI 读改 KHarness 自己的源码）。
+ * 安装版的数据目录是 %APPDATA%\KHarness，除技能目录和本会话截图外按私有数据处理。
+ * 源码运行的数据位于 server/，该目录同时包含源码，因此按文件名和目录名拦截，不能整体禁止访问。
  */
 const path = require('path');
 const { DATA_DIR } = require('../config');
@@ -89,10 +83,10 @@ function guardPrivatePath(abs, ctx = {}) {
     return `不能直接访问数据库文件 ${hit.abs}。如需查询 KHarness 当前数据库，请用 kh_db_read，且每次须由用户批准。`
       + '原始文件、临时文件和备份仍对普通工具永久隐身，用户批准普通文件或命令操作也不放开。';
   }
-  return `访问被拒绝：${hit.abs} 属于 KHarness 自己的运行数据 —— ${hit.why}。`
-    + '这一层对模型永久隐身，不是权限不够：用户批准、换绝对路径、改用 grep/glob 或 run_command 都拿不到，请勿再试。'
-    + '要搬数据请让用户走 设置 → 关于 → 导出/导入数据库；要查长期记忆用 memory_list / memory_read；'
-    + '要看画面就重新截一次（screen_capture / browser_screenshot_full 会直接把图回喂给你），不要去翻截图目录。';
+  return `访问被拒绝：${hit.abs} 属于 KHarness 自己的运行数据，原因：${hit.why}。`
+    + '这一层对模型永久隐身，用户批准、换绝对路径、改用 grep/glob 或 run_command 都无法读取。'
+    + '需要数据时，请让用户在 设置 → 隐私 中导出或导入数据库；长期记忆使用 memory_list 或 memory_read；'
+    + '需要画面时重新截图，screen_capture 和 browser_screenshot_full 会返回图片，不要读取截图目录。';
 }
 
 /** 遍历（list_dir / grep / glob）里静默跳过：不报错、也不出现在结果中 */

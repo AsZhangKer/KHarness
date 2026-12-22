@@ -153,7 +153,7 @@ async function runTask(id, { source = 'manual' } = {}) {
       agent: true,
       plan_mode: false,
       readonly: false,
-      approval_mode: 'exempt',
+      // Keep the execution session's approval mode, or inherit the global default for a new session.
       thinking_level: thinkingLevel,
     };
     if (useChat) payload.chat_id = useChat;

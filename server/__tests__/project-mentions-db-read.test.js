@@ -40,6 +40,24 @@ describe('项目、点名与 KH 数据访问', () => {
     const edited=await json(`/projects/${c.data.id}`,{root_path:workspace},'PUT');
     expect(edited.data.root_path).toBe(workspace);
   });
+  it('取消项目技能常驻只影响该项目下的会话；自由会话只影响自己', async () => {
+    const create = db.prepare('INSERT INTO ai_chats(user_id, project_id, loaded_skills) VALUES(1, ?, ?)');
+    const names = JSON.stringify(['stop-slop', 'other']);
+    const workspace = fs.mkdtempSync(path.join(dir, 'skills-'));
+    const p = await json('/projects', {name:'技能项目', root_path:workspace});
+    const q = await json('/projects', {name:'其他项目', root_path:workspace});
+    const main = Number(create.run(p.data.id, names).lastInsertRowid);
+    const sibling = Number(create.run(p.data.id, names).lastInsertRowid);
+    const other = Number(create.run(q.data.id, names).lastInsertRowid);
+    const free = Number(create.run(null, names).lastInsertRowid);
+    const load = id => JSON.parse(db.prepare('SELECT loaded_skills FROM ai_chats WHERE id=?').get(id).loaded_skills);
+    expect((await json(`/chats/${main}/skills/unload`, {name:'stop-slop'})).data).toEqual({removed:2, loaded:['other'], scope:'project'});
+    expect(load(sibling)).toEqual(['other']);
+    expect(load(other)).toEqual(['stop-slop', 'other']);
+    expect(load(free)).toEqual(['stop-slop', 'other']);
+    expect((await json(`/chats/${free}/skills/unload`, {name:'stop-slop'})).data).toEqual({removed:1, loaded:['other'], scope:'chat'});
+    expect(load(other)).toEqual(['stop-slop', 'other']);
+  });
   it('文件和技能重名时文件优先；显式技能不看文件', async () => {
     fs.writeFileSync(path.join(dir,'demo'),'fixture');
     const skills=[{name:'demo'},{name:'solo'},{name:'tool'}];
@@ -49,7 +67,7 @@ describe('项目、点名与 KH 数据访问', () => {
     expect(await match('@$demo')).toEqual([skills[0]]);
     expect(await match('@demo/path @demo\\path @tool:foo @"nested @tool"')).toEqual([]);
   });
-  it.each(['default','strict','exempt','fullsend'])('%s 及自动放行都需要每次批准', async mode => {
+  it.each(['default','strict','auto','exempt','fullsend'])('%s 及自动放行都需要每次批准', async mode => {
     setMode(mode);
     expect(decideApproval2(null,'kh_db_read',{table:'settings'},dir,null,true)).toMatchObject({need:true,isHigh:true,onceOnly:true,level:'red'});
     expect(await execTool('kh_db_read',{table:'settings'},dir,{},null,false,mode,null,{approveSoftSelfKill:true})).toMatchObject({denied:true});

@@ -1641,7 +1641,7 @@ export function useChatStore() {
           toast(`${label}：${state[key] ? '开' : '关'}`, 'success');
           return true;
         }
-        if (['strict', 'default', 'exempt', 'fullsend'].includes(flag)) {
+        if (APPROVAL_MODES.includes(flag)) {
           const before = state.approvalMode;
           await setApprovalMode(flag);
           // FULL-SEND 那条确认框被点了「取消」时值不会变，别 toast 成功
@@ -1649,7 +1649,7 @@ export function useChatStore() {
           toast(`本会话审批模式：${approvalLabels[flag]}`, 'success');
           return true;
         }
-        return toast('用法：/mode [plan|agent|readonly] [on|off|toggle]，或 /mode strict|default|exempt|fullsend', 'warn'), true;
+        return toast('用法：/mode [plan|agent|readonly] [on|off|toggle]，或 /mode default|strict|auto|exempt|fullsend', 'warn'), true;
       }
       case 'insert':
         if (args === '--clear') {
@@ -1662,6 +1662,18 @@ export function useChatStore() {
       case 'skills-load':
         state.skillsPicker = true;
         return true;
+      case 'unload-skill': {
+        const skill = args.replace(/^@?\$/, '');
+        if (!skill) return toast('用法：/unload-skill <技能名称>', 'warn'), true;
+        const chatId = state.chatId;
+        if (!chatId) return toast('请先选择会话', 'warn'), true;
+        const result = await aiApi.unloadChatSkill(chatId, skill);
+        if (state.chatId === chatId) state.loadedSkills = result.loaded;
+        else await refreshSidecar(state.chatId);
+        const scope = result.scope === 'project' ? '当前项目' : '当前会话';
+        toast(result.removed ? `已取消「${skill}」在${scope}的常驻` : `「${skill}」未在${scope}常驻`, result.removed ? 'success' : 'info');
+        return true;
+      }
       case 'press':
         await pressChat();
         return true;
@@ -1677,7 +1689,7 @@ export function useChatStore() {
         return true;
       case 'help':
       case '?':
-        toast('命令：model / pool / mode / dir / insert / skills-load / press / context / exit / help', 'info', 6000);
+        toast('命令：model / pool / mode / dir / insert / skills-load / unload-skill / press / context / exit / help', 'info', 6000);
         return true;
       default:
         toast(`未知命令：/${name}（输入 /help 查看）`, 'warn');

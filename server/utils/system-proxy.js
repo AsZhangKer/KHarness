@@ -1,6 +1,6 @@
 const { isIP } = require('node:net');
 
-// Store one atomic value for both settings panels. No credentials, paths or DNS names.
+// 校验全局系统代理地址。只接受 http(s)、IP 和端口，不接受凭据、路径或域名。
 function normalizeProxy(value) {
   if (typeof value !== 'string') return null;
   const text = value.trim();
@@ -14,7 +14,7 @@ function applyStoredProxy() {
   const { db } = require('../database');
   const url = normalizeProxy(db.prepare("SELECT value FROM settings WHERE key = 'system_proxy_url'").get()?.value || '') || '';
   require('./netclient').setSystemProxy(url);
-  // The desktop parent owns Chromium sessions; the daemon owns the HTTP dispatcher.
+  // 桌面进程管理 Chromium 会话，后端管理 HTTP 请求分发。
   if (process.connected && typeof process.send === 'function') {
     process.send({ type: 'kh:system-proxy', url }, () => {});
   }

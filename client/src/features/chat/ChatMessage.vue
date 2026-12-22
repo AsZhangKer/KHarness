@@ -63,7 +63,7 @@
           <div
             v-if="prefs.reasonMarkdown"
             class="reason-md md"
-            @click="onMdClick"
+            @mousedown="stopReplyPathSelection" @click="onMdClick"
             v-rich-markdown
             v-html="renderMarkdownCached(item.text)"
           ></div>
@@ -205,7 +205,7 @@
           <div
             class="body md ef-bubble"
             :class="{ clamped: prefs.longCollapse && !textOpen[i] && isLongText(item.text) }"
-            @click="onMdClick"
+            @mousedown="stopReplyPathSelection" @click="onMdClick"
             v-rich-markdown
             v-stream-tail="liveReady(i) ? liveSrc : null"
             v-html="caret(renderMarkdownCached(liveReady(i) ? liveSrc : item.text), caretAt('text', i))"
@@ -219,7 +219,7 @@
         </div>
         </template>
       </template>
-      <div v-if="!timeline.length" class="body md ef-bubble" @click="onMdClick" v-rich-markdown v-html="renderMarkdownCached(content)"></div>
+      <div v-if="!timeline.length" class="body md ef-bubble" @mousedown="stopReplyPathSelection" @click="onMdClick" v-rich-markdown v-html="renderMarkdownCached(content)"></div>
       <ChatPhase v-if="busy && timeline.length" :phase="phase" />
     </template>
     <div v-else class="body user-body ef-bubble ef-bubble--self">
@@ -273,7 +273,7 @@ import { withCaret } from '../../utils/caret';
 import { streamReveal } from '../../utils/stream-reveal';
 import { renderMermaid } from '../../utils/mermaid';
 import { renderMath } from '../../utils/math';
-import { decorateReplyLinks, replyPathOf } from '../../utils/reply-links';
+import { decorateReplyLinks, replyPathOf, stopReplyPathSelection } from '../../utils/reply-links';
 import { decodeSource } from '../../utils/dropped-files';
 import { PASTE_MARKER } from '../../utils/paste-documents';
 import { readMentions } from '../../utils/mentions';
@@ -615,7 +615,12 @@ function argsLine(item) {
 }
 
 // v-html may change after a throttled stream tick. Run only on the actual Markdown node.
-const drawRichMarkdown = (el) => { decorateReplyLinks(el); renderMath(el); renderMermaid(el); };
+const checkReplyPaths = (paths, cwd) => window.khDesktop.checkReplyPaths(paths, cwd);
+const drawRichMarkdown = (el) => {
+  decorateReplyLinks(el, { cwd: props.cwd, check: !props.remote && window.khDesktop?.checkReplyPaths ? checkReplyPaths : undefined });
+  renderMath(el);
+  renderMermaid(el);
+};
 const vRichMarkdown = { mounted: drawRichMarkdown, updated: drawRichMarkdown };
 const vStreamTail = { mounted: (el, binding) => streamReveal(el,binding.value),
   updated: (el, binding) => streamReveal(el,binding.value) };
@@ -787,7 +792,7 @@ async function onMdClick(e) {
     if (props.remote) return toast('远端会话的路径不能在本机打开。', 'warn');
     if (!window.khDesktop?.openLocalPath) return toast('请在桌面版打开本机路径。', 'warn');
     try {
-      const result = await window.khDesktop.openLocalPath(joinPath(props.cwd, path), e.shiftKey);
+      const result = await window.khDesktop.openLocalPath(path, e.shiftKey, props.cwd);
       if (!result?.ok) toast(result?.error || '无法打开路径', 'warn');
     } catch (err) { toast(err.message || '无法打开路径', 'warn'); }
     return;

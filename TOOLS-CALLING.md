@@ -1,108 +1,85 @@
-# 工具调用规范（给不会调工具的 AI 参考）
+# 工具调用说明
 
-> 本文件由当前运行的 AI Agent 根据实际调用经验整理，供其他 AI / 开发者参考。
+本文说明 KHarness 的 Agent 工具调用方式、内置工具和扩展工具开关。工具名与参数以 `server/utils/schemas.js` 和各注册模块为准。
 
-## 一、核心机制
+## 调用通道
 
-**不是靠关键词触发，而是靠「结构化工具调用（tool call）」协议。**
+KHarness 支持原生函数调用和文本 JSON 协议两种通道，由请求格式和模型配置决定。宿主收到调用后校验工具名、解析参数、执行工具，再把结果作为新消息回传给模型。
 
-模型在回复里输出一个符合 JSON 格式的结构化调用块，宿主程序识别并代为执行，再把执行结果作为新消息喂回给模型。
-
-### 最小示例
+原生通道下，请求携带 `tools`，模型返回 `tool_calls`。文本协议下，请求不携带 `tools`，模型输出下列 JSON 调用，宿主提取并执行：
 
 ```json
 {
   "tool": "run_command",
   "arguments": {
-    "command": "git -C D:\\projects\\my-project status --short"
+    "command": "git status --short"
   }
 }
 ```
 
-宿主收到后：
-1. 校验 `tool` 名是否在可用清单里
-2. 校验 `arguments` 是否符合该工具的 schema
-3. 在宿主进程里真正执行
-4. 把 stdout / 结果作为一条新消息喂回给模型
+宿主依次检查工具是否已启用、参数是否符合 schema、当前审批策略是否允许执行，然后运行工具并回传结果。模型用 Markdown 代码块模拟调用时，宿主把它当作普通文本，不会执行。
 
-## 二、可用工具清单
+## 内置工具
 
-| 工具 | 关键参数 | 用途 |
-|---|---|---|
-| `run_command` | `command` | 前台执行 shell 命令并等结束；单次超时（默认 360s，设置项 `cmd_timeout_seconds`，0=不限）到点**终止整棵进程树**并回喂已收集输出 |
-| `read_file` | `path` | 读文本文件，自动识别 UTF-8/GBK |
-| `list_dir` | `path` | 列目录 |
-| `glob` | `pattern`（通配符） | 按文件名递归查找，支持 `**/*.vue`；只回路径、上限 500 条、自动排除噪音目录 |
-| `grep` | `pattern`（正则） | 按内容正则递归搜文件，返回「文件:行号: 行」；自动跳过 `node_modules`/`.git` 与二进制 |
-| `edit_file` | `path` + `old_text` + `new_text` | 精确替换唯一匹配的片段（改已有文件首选） |
-| `write_file` | `path` + `content` | **覆盖式写入**：新建文件或整体重写；改已有文件请用 `edit_file` |
-| `delete_file` | `path` | 删除文件（严格模式入回收站；任何模式都留快照，可撤销） |
-| `delete_dir` | `path` | 删除目录（先做整树快照，可撤销恢复；快照超限则拒绝删除） |
+| 工具 | 主要参数 | 用途 |
+| --- | --- | --- |
+| `run_command` | `command`、`cwd` | 在前台执行 shell 命令。超时后终止进程树并回传已收集的输出，时长由 `cmd_timeout_seconds` 控制，0 表示不限 |
+| `read_file` | `path`、`offset`、`limit` | 读取文本文件，自动识别 UTF-8 和 GBK |
+| `write_file` | `path`、`content` | 整体写入，用于新建文件或完整重写 |
+| `edit_file` | `path`、`old_text`、`new_text` | 替换唯一匹配的文本，修改已有文件时优先使用 |
+| `list_dir` | `path` | 列出目录内容 |
+| `glob` | `pattern`、`path` | 按通配符递归查找文件并返回路径 |
+| `grep` | `pattern`、`path`、`include` | 按正则表达式搜索文本，返回文件、行号和匹配行 |
+| `web_fetch` | `url`、`offset`、`limit` | 抓取网页或接口并转为文本，长内容分页返回 |
+| `load_skill` | `name`、`file` | 加载技能说明和技能目录内的资源 |
+| `use_skill` | `name`、`file` | 使用技能，行为与加载说明一致 |
 | `create_dir` | `path` | 创建目录 |
-| `rename_file` | `path` + `new_path` | 重命名/移动 |
-| `web_fetch` | `url` (+`offset`/`limit`) | 抓网页/接口内容转纯文本；很长时分页返回，续取把结尾给的 `offset` 原样传回来 |
-| `load_skill` | `name` | 加载某个技能的完整说明（按需拉取） |
+| `rename_file` | `path`、`new_path` | 重命名或移动文件 |
+| `delete_file` | `path` | 删除文件。严格模式下移入回收站，其他模式保留快照 |
+| `delete_dir` | `path` | 删除目录。先创建快照，超出容量限制时拒绝执行 |
+| `scheduled_task` | `action` 等 | 管理定时任务，支持列出、查看、新建、修改和删除 |
 
-> `search_files` / `find_files` 已改名为 `grep` / `glob`。旧名仍可直接调用（内部按别名解析），但不再出现在工具清单里。
+`grep` 曾用名 `search_files`，`glob` 曾用名 `find_files`，旧名仍可解析。文件修改类工具会返回 `undo_id`，界面可在操作记录旁撤销。快照保存在数据目录的 `.kh-undo/`，并记入 `undo_ops` 表，重启后仍可撤销。
 
-### 开关型扩展工具（设置 → 工具（按需启用），默认关闭）
+## 扩展工具
 
-启用后才注入工具清单；未启用时调用会拿到明确的「未启用」提示。
+扩展工具通过 `server/utils/toolgate.js` 注册，开关和调用次数保存在 `ai_tools` 表，可在「设置 → Tools」中配置。未启用的工具不会出现在模型工具列表中，直接调用会返回未启用提示。
 
-| 分组 | 工具 | 说明 |
-|---|---|---|
-| 后台任务 | `run_background` / `background_status` / `background_list` / `background_kill` | 异步起长任务（不阻塞对话），输出落临时文件；status 查单个、list 查全部、kill 按 handle 终止整棵树。任务不跨服务重启 |
-| 长期记忆 | `memory_write` / `memory_read` / `memory_list` | 跨会话跨项目；name 用 kebab-case，单条 ≤4000 字，同名覆盖 |
-| 交互 | `ask_user` | 需要用户拍板时正式提问，前端覆盖发送框给选项 + 自由输入 + 取消；**没有超时**，用户没答就一直挂着（点「取消」或这一轮结束才放行） |
-| 外部接口 | `web_search`、`github_repo`、`whois_query`、`weather_city`、`image_ocr`、B站三件套… | 见第五轮记录；按次计费，本地有结果缓存 |
+| 分组 | 工具 | 用途 |
+| --- | --- | --- |
+| 后台任务 | `run_background`、`wait_background`、`background_status`、`background_list`、`background_kill` | 异步执行长任务、等待任务、查询状态或终止所属进程树 |
+| 长期记忆 | `memory_write`、`memory_read`、`memory_list` | 跨会话保存偏好、环境事实和约定，名称使用 kebab-case，单条最多 4000 字 |
+| 交互 | `ask_user` | 在需要用户决定时展示选项和输入框，可取消，无固定超时 |
+| 子智能体 | `agent_run`、`agent_wait`、`wait_subagent`、`agent_kill`、`agent_list`、`agent_delete` | 派发只读调查任务并收集结论 |
+| 外部接口 | `web_search`、`github_repo`、`whois_query`、`bili_video`、`mc_version`、`mc_mods` 等 | 查询外部信息，按接口计费或使用缓存 |
+| Computer Use | `cu_*` | 查看屏幕、控制鼠标和键盘，仅 Windows；开关位于「设置 → 实验室」 |
+| 数据库检查 | `kh_db_read` | 只读查询 KHarness 数据库，每次调用单独审批 |
 
-> 以上 6 个修改类工具（`write_file` / `edit_file` / `delete_file` / `delete_dir` / `create_dir` / `rename_file`）
-> 的结果都会带 `undo_id`，前端在操作旁渲染「撤销」按钮；快照落盘在 `.kh-undo/` 并记入 `undo_ops` 表，
-> 因此**重启服务后历史步骤依然可撤销**（原始字节丢失时接口会明确返回"无法恢复"）。
+MCP 服务器的工具在「设置 → Agent」页面管理，启用后按服务器和工具配置加入可用列表。模型上下文协议的消息格式和开发说明见 [MCP.md](MCP.md)。
 
-## 三、调用规则
+## 调用规则
 
-1. **必须真正调用工具，禁止用文字假装** —— 用 markdown 代码块"模拟"调用会被宿主当成纯文本，等于没调
-2. **相对路径基于工作目录**，绝对路径用 `D:\...`
-3. **改已有文件优先 `edit_file`**（`old_text` 必须唯一匹配，否则报错），新建才用 `write_file`
-4. **找文件用 `glob`、搜内容用 `grep`**，别在 shell 里手敲 `grep`/`findstr`/`ls`
-5. **预计要跑很久的命令用 `run_background`**（装依赖、大仓构建、watch、起服务）；前台命令会等它结束，超时会杀进程树
-6. **命令输出很长时用 `head`/`tail`/`Select-Object` 截段**，别把整份日志读进上下文；网页正文同理 —— `web_fetch` / `browser_text` 是分页返回的，先读一段，只想知道某句话在不在就用 `browser_find`，只想看有哪些控件就用 `browser_snapshot`，别为了找一句把整篇灌进来
-7. **执行前先想清楚必要性**，绝不执行毁灭性命令；改代码前先读文件确认现状
-8. **有歧义先问用户** —— 分叉大、选错代价高的用 `ask_user`，一般偏好自己定并说明假设
-9. **不主动 `npm run build` / 重启服务**（除非用户明确要求）
-10. 用户在工具中断点预埋的指示会以 `[工具结果回喂时插入提示词_用户输入]` 开头出现（一批工具结果回喂完就插），优先级高于你自己的计划
+1. 需要执行操作时调用工具。用文字描述操作不会触发执行。
+2. 相对路径基于当前会话工作目录。以 `/` 或 `\` 开头的输入可能被解析为命令别名，按界面提示处理。
+3. 修改已有文件使用 `edit_file`，并保证 `old_text` 唯一匹配。新建文件或完整重写使用 `write_file`。
+4. 搜索文件用 `glob`，搜索内容用 `grep`。大目录中避免使用 shell 命令枚举。
+5. 安装依赖、构建、启动服务和监听文件等长任务使用 `run_background`，随后通过状态工具或 `wait_background` 获取结果。
+6. 输出较长时使用分页、行范围或尾部参数，避免把整份日志读入上下文。
+7. 改动前读取现状，删除前确认目标。不同实现代价较高时向用户确认。
+8. 多次调用相同工具时检查是否陷入重复循环。工具开关和审批规则会按会话状态生效。
 
-## 四、两条调用通道（宿主自动选择）
+## 协议适配
 
-| 通道 | 触发条件 | 表现 |
-|---|---|---|
-| **原生 function calling** | 默认（`tool_style = auto/native`） | 请求带 `tools` 参数，模型返回 `tool_calls` |
-| **文本 JSON 协议** | 上游拒绝 `tools`（HTTP 400 含 tool 字样）、或模型连续把调用写成正文、或管理页手动设为 `text` | 请求不带 `tools`，系统提示追加协议说明，模型输出 ```json {"tool":"…","arguments":{…}}```，宿主抽取执行，结果以 `[工具执行结果]` 用户消息回喂 |
+提供商支持三种上游协议，转换逻辑位于 `server/utils/protocols.js`。内部消息统一为 OpenAI 格式，模型侧只需要处理原生函数调用或文本 JSON 调用。
 
-排查「某模型死活不会用工具」：
-- 管理模型 → 编辑 → **Agent 工具调用方式** 看当前体征；改成「强制文本协议」即可绕过它不实现 function calling 的问题。
-- 原生通道下如果模型只是**用文字描述**要做什么（"我先读取文件…"）却没发调用，宿主**不再追问、也不自动切协议** —— 那句话就是本轮终态，原样回给你（第三十六轮按主人要求改的）。这类模型要救，去「管理模型 → Agent 工具调用方式」显式设成文本协议。
-- 文本协议下抽取调用时只接受**已知工具名**，避免把给用户看的示例代码当成调用执行。
+| 协议 | 工具调用 | 思考参数 | 用量 |
+| --- | --- | --- | --- |
+| `openai` | 支持原生 `tools` 和多种思考方言 | 按模型配置轮换方言 | 返回标准 `usage` |
+| `anthropic` | 转换 `input_schema`、`tool_use` 和 `tool_result` | 使用 `thinking` 预算，开启时按协议设置温度 | 解析 `cache_read_input_tokens` 等字段 |
+| `custom` | 取决于上游是否兼容 OpenAI `tools` | 按 `reasoning_path` 取值 | 按 `usage_*_path` 取值 |
 
-## 五、提供商协议（openai / anthropic / custom）与工具调用
+自定义协议需要配置 `chat_url`、`method`、`headers`、`body`、`content_path`、`stream_content_path`、`list_url` 和 `list_path`。可选字段包括 `reasoning_path`、`stream_reasoning_path`、`error_path`、`usage_prompt_path`、`usage_completion_path` 和 `done_value`。
 
-提供商级别可选三种上游协议（管理模型 → 提供商 → 新增/编辑 → **上游接口协议**），翻译全在 `server/utils/protocols.js`，
-宿主内部始终按 OpenAI 形状收发，所以对**模型而言工具调用协议只有一条通道**（原生 tool_calls 或文本 JSON），不必为每种上游写不同实现：
+`body` 和 `headers` 支持 `{{model}}`、`{{messages}}`、`{{prompt}}`、`{{system}}`、`{{stream}}`、`{{temperature}}`、`{{max_tokens}}`、`{{tools}}`、`{{key}}` 和 `{{base}}`。将值写为 `"{{messages}}"` 时保留数组类型；变量为空时删除该键。路径表达式支持 `$.choices[0].delta.content` 形式。
 
-| 协议 | tools | thinking | usage | 备注 |
-|---|---|---|---|---|
-| `openai`（默认） | ✅ | ✅ 7 种方言自动轮转 | ✅ | 与改造前行为完全一致 |
-| `anthropic` | ✅（自动转 `input_schema`，`tool_use`/`tool_result` 双向映射） | ✅ 只认 `thinking:{type,budget_tokens}`，开启时强制 `temperature=1`，故不参与方言轮转 | ✅（含 `cache_read_input_tokens` → `cached_tokens`） | 上游必填 `max_tokens`：提供商表单留空=8192、最小 512、填 0=不发 |
-| `custom` | ⚠️ 取决于上游自己是否兼容 OpenAI `tools` | ⚠️ 按你填的 `reasoning_path` 取 | ⚠️ 按你填的 `usage_*_path` 记 | 传参/取值全靠模板，宿主不自动探测；宿主只归一化正文/思考/用量 |
-
-自定义协议要点（给要接非标准网关的人）：
-- 必填 8 项：`chat_url / method / headers / body / content_path / stream_content_path / list_url / list_path`；可空 6 项：`reasoning_path / stream_reasoning_path / error_path / usage_prompt_path / usage_completion_path / done_value`
-- body / headers 里可用变量：`{{model}} {{messages}} {{prompt}} {{system}} {{stream}} {{temperature}} {{max_tokens}} {{tools}} {{key}} {{base}}`
-  值恰好写成 `"{{messages}}"` 时是**整体替换**（保留数组类型），变量没值则该键整个删掉
-- 路径只支持极简 JSONPath：`$.choices[0].delta.content`
-- 不确定怎么填就先点「填入 OpenAI 模板」，再把字段改成上游实际的形状；切协议后若模型不再发工具调用，把 **Agent 工具调用方式** 改成「强制文本协议」
-
-## 六、给"不会调工具的 AI"的最短说明
-
-> 你不需要写 shell 代码块、不需要写 JSON 示例让宿主解析——你只需要在回复里直接以结构化形式声明一个工具调用（宿主会自动识别并执行）。执行结果会以新消息的形式回来，你基于结果继续回答。关键是：别用 markdown 代码块假装调用，那宿主会当成纯文本，等于没调。
+如果自定义上游不正确返回工具调用，可在模型设置中将工具调用方式改为文本协议。修改后检查模型实际输出和宿主解析日志，确认调用格式与上游一致。

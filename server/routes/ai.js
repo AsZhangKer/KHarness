@@ -42,6 +42,8 @@ const procguard = require('../utils/procguard');
 const { buildShell } = require('../utils/shellcmd');
 const shellprobe = require('../utils/shellprobe');   // 本机 shell 探测（Windows/Linux 共用一份）
 const protocols = require('../utils/protocols');
+const { reviewableDirectory, requestReview, reviewMetadata, requestAdvice, vetoKHarnessKill } = require('../utils/approval-review');
+const AUTO_REVIEWED_DIRECTORY = Symbol('directory checked by auto review');
 const turntrace = require('../utils/turntrace');   // 中断回合的工具轨迹清单（#267）
 
 const { readHistoryPage, stripLegacyToolLog } = require('../utils/chat-history');
@@ -560,7 +562,9 @@ function decideApproval2(chatId, name, args, cwd, projectRoot, bypass, cuPre) {
   const isHigh = isHighPrivilege(name, args);
   const MUTATING_TOOLS = new Set(['write_file', 'edit_file', 'run_command', 'run_background', 'delete_file', 'create_dir', 'delete_dir', 'rename_file', 'move_file']);
   const isMutating = MUTATING_TOOLS.has(name);
-  const base = checkApproval(name, args, cwd, projectRoot, remoteTurn);
+  const approvalTool = mode === 'auto' && name === 'run_background' ? 'run_command' : name;
+  // In auto mode, also check the current directory of a project session. The project root remains a separate hard boundary.
+  const base = checkApproval(approvalTool, args, cwd, mode === 'auto' ? null : projectRoot, remoteTurn);
   const level = base ? base.level : null;
   const reason = base ? base.reason : '';
 
@@ -569,6 +573,16 @@ function decideApproval2(chatId, name, args, cwd, projectRoot, bypass, cuPre) {
       ? '全屏截取会把屏幕上的一切（包括 KHarness 之外的窗口和内容）交给模型。这是高权限操作：宽松审批下仍需你确认。'
       : (reason || '此操作涉及关机/重启/格式化磁盘等高风险权限操作，必须由你确认');
     return { need: true, level: 'red', reason: why, isHigh: true };
+  }
+  if (mode === 'auto') {
+    const safeRead = ['read_file', 'view_image', 'list_dir', 'grep', 'glob', 'load_skill', 'use_skill',
+      'background_status', 'background_list', 'memory_read', 'memory_list', 'agent_list', 'ask_user'];
+    if (!base && safeRead.includes(name) && !toolgate.gatePolicy(name).mcp) return { need: false, isHigh: false };
+    const directory = !base && !remoteTurn && !cuPre ? reviewableDirectory(name, args, cwd, projectRoot) : null;
+    const destructive = toolgate.gatePolicy(name).destructive;
+    return { need: true, level: destructive ? 'red' : level || 'orange', isHigh: destructive || level === 'red', onceOnly: true, directory,
+      outsideCwd: level === 'orange' && (FILE_TARGET_TOOLS.has(name) || approvalTool === 'run_command'),
+      reason: reason || (directory ? '请求在当前工作区创建空目录' : '自动审批未涵盖此操作，需要你确认') };
   }
   if (whiteAllowed) return { need: false, level: null, reason: null, isHigh: false, whitelisted: pv.rule };
   if (bypass) return { need: false, level: null, reason: null, isHigh };
@@ -613,7 +627,7 @@ function decideApproval2(chatId, name, args, cwd, projectRoot, bypass, cuPre) {
 
 // 收集一次工具调用的判定对象：命令原文 + 全部涉及路径（绝对化）+ 参数文本
 // remote=true 时路径按 posix 绝对化（远程会话的 cwd 是 /home/example 这种远端路径，
-// 用 path.resolve 会得出 D:\home\ker，越界判定立刻全错 → 每次操作都弹审批）
+// 用 path.resolve 会得出 D:\home\example，越界判定立刻全错 → 每次操作都弹审批）
 function collectToolSubjects(name, args, cwd, remote = false) {
   const paths = [];
   const keywords = [];
@@ -710,7 +724,16 @@ function checkApproval(name, args, cwd, projectRoot = null, remote = false) {
 
 // ---------- 审批模式（严格 strict / 默认 default / 免除 exempt / FULL-SEND fullsend） ----------
 // 存储：settings 表 approval_mode，null/空 = default
-const APPROVAL_MODES = ['default', 'strict', 'exempt', 'fullsend'];
+const APPROVAL_MODES = ['default', 'strict', 'auto', 'exempt', 'fullsend'];
+
+function selectedReviewModel() {
+  const id = Number(db.prepare("SELECT value FROM settings WHERE key = 'approval_model_row_id'").get()?.value || 0);
+  if (!Number.isSafeInteger(id) || id < 1) return null;
+  return db.prepare(`SELECT m.model_id, p.base_url, p.api_key, p.proxy_enabled, p.proxy_host, p.proxy_port,
+    p.api_style, p.max_tokens, p.custom, p.name AS provider_name
+    FROM ai_models m JOIN ai_providers p ON p.id = m.provider_id
+    WHERE m.id = ? AND COALESCE(m.disabled, 0) = 0`).get(id);
+}
 
 function getApprovalMode() {
   return (db.prepare("SELECT value FROM settings WHERE key = 'approval_mode'").get()?.value || 'default');
@@ -1189,6 +1212,32 @@ router.put('/chats/:id/skills', wrap((req, res) => {
     : '已清空会话技能');
 }));
 
+// 从项目下的会话中移除同名常驻技能，不修改技能库或其他项目。
+router.post('/chats/:id/skills/unload', wrap((req, res) => {
+  const chatId = Number(req.params.id);
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  if (!Number.isSafeInteger(chatId) || chatId < 1 || !name) return fail(res, 400, '请指定会话和技能名称');
+  const chat = db.prepare('SELECT project_id FROM ai_chats WHERE id = ?').get(chatId);
+  if (!chat) return fail(res, 404, '会话不存在');
+  const remove = db.transaction(() => {
+    const ids = chat.project_id
+      ? db.prepare('SELECT id FROM ai_chats WHERE project_id = ?').all(chat.project_id)
+      : [{ id: chatId }];
+    const update = db.prepare('UPDATE ai_chats SET loaded_skills = ? WHERE id = ?');
+    let removed = 0;
+    for (const { id } of ids) {
+      const current = getLoadedSkills(id);
+      const kept = current.filter(skill => skill !== name);
+      if (kept.length !== current.length) {
+        update.run(JSON.stringify(kept), id);
+        removed++;
+      }
+    }
+    return removed;
+  });
+  ok(res, { removed: remove(), loaded: getLoadedSkills(chatId), scope: chat.project_id ? 'project' : 'chat' });
+}));
+
 // ---------- 上下文导入 / 导出 ----------
 // 导出的是「能接着聊」的完整上下文：正文 + 思考 + 工具轨迹 + 会话摘要与参数。
 // 默认过 redactSecrets（导出的文件会离开本机，工具结果里可能夹带密钥）；raw=1 才出明文。
@@ -1333,7 +1382,7 @@ router.get('/approval-mode', wrap((req, res) => {
 }));
 router.put('/approval-mode', wrap((req, res) => {
   const mode = String(req.body?.mode || '');
-  if (!APPROVAL_MODES.includes(mode)) return fail(res, 400, '无效的审批模式（default/strict/exempt/fullsend）');
+  if (!APPROVAL_MODES.includes(mode)) return fail(res, 400, `无效的审批模式（${APPROVAL_MODES.join('/')}）`);
   setApprovalMode(mode);
   // 全局审批改了要通知所有端：手机上切了「免除」，电脑端那排按钮不跟着变，
   // 下一步它还会按旧等级把命令拦下来（他报的「手机上改了审批、电脑端不同步」）
@@ -3307,6 +3356,16 @@ async function execToolInner(rawName, args, cwd, holder = { child: null }, proje
       }
       case 'create_dir': {
         const p = resolveInCwd(cwd, args.path || '');
+        const reviewed = ctx[AUTO_REVIEWED_DIRECTORY];
+        if (reviewed) {
+          const current = reviewableDirectory(name, args, cwd, projectRoot);
+          if (!current || current.base !== reviewed.base || current.name !== reviewed.name || approvalModeNow !== 'auto') {
+            return { error: '目录或审批模式已变化，未创建目录。', path: p };
+          }
+          fs.mkdirSync(p);
+          const undo = recordUndo(p, { type: 'dir', buf: null, existed: false }, chatId, `创建目录 ${path.basename(p)}`);
+          return { output: `已创建目录 ${p}`, path: p, undo_id: undo };
+        }
         if (fs.existsSync(p)) return { error: `create_dir:目录已存在:${p}`, path: p };
         const opId = recordUndo(p, { type: 'dir', buf: null, existed: false }, chatId, `创建目录 ${path.basename(p)}`);
         fs.mkdirSync(p, { recursive: true });
@@ -6421,7 +6480,7 @@ router.post('/chat', (req, res) => {
   let cwd = null;
   const bodyCwd = typeof req.body?.cwd === 'string' ? req.body.cwd.trim() : '';
   // 远程会话的 cwd 是「远端路径」，上面那套本机 fs.statSync / path.resolve 校验一条都不能用：
-  // Windows 上 '/home/example' 会被看成 'D:\home\ker' → 判不存在 → 掉回本机默认目录（装机版里就是
+  // Windows 上 '/home/example' 会被看成 'D:\home\example' → 判不存在 → 掉回本机默认目录（装机版里就是
   // resources/server），于是每条远端命令前置的 cd 都失败，整轮工具调用全废（真机踩过）。
   const turnRemoteId = chatRow?.remote_id || chatRow?.project_remote_id || project?.remote_id || null;
   if (turnRemoteId) {
@@ -7971,7 +8030,7 @@ const runAgent = async (msgs, rows) => {
             // 外部 API 接口不参与并发：它们按次扣分且有 QPS 限制。
             const CONCURRENT_SAFE = new Set(['read_file', 'list_dir', 'grep', 'glob', 'web_fetch', 'load_skill', 'use_skill',
               'background_status', 'background_list', 'memory_read', 'memory_list']);
-            if (calls.length > 1) {
+            if (calls.length > 1 && effectiveApprovalMode(chatId) !== 'auto') {
               const pre = [];
               let allSafe = true;
               for (const call of calls) {
@@ -8045,7 +8104,7 @@ const runAgent = async (msgs, rows) => {
               step({ type: 'tool', name, args });
 
               // 审批门:越界/敏感/危险操作需要用户裁决(bypass 自动放行；「始终允许」过的目标直接放行)
-              const approvalTarget = (() => {
+              let approvalTarget = (() => {
                 if (name === 'run_command') return { kind: 'cmd', value: String(args.command || '') };
                 if (args && typeof args.path === 'string') return { kind: 'path', value: resolveInCwd(cwd, args.path) };
                 return null;
@@ -8056,16 +8115,18 @@ const runAgent = async (msgs, rows) => {
               const cuPre = cuse.isCuTool(name) ? await cuse.resolveGate(chatId, name, args) : null;
               // 权限规则与审批模式判定：黑名单永远优先于「始终允许」（否则被禁的命令一旦点过始终允许就永久放行）
               let dec = decideApproval2(chatId, name, args, cwd, project ? project.root_path : null, bypass || alwaysOk, cuPre);
-              /* 高危：命令按同名可执行文件杀进程（node.exe 之类），而 KHarness 自己就是它。
-                 这一类**不接受 bypass**：FULL / 自动放行也必须让用户看一眼再点。
-                 （能明确指向自己的那些更早就在 execTool 里直接拒了，到不了这里。） */
-              if (!dec.denied) {
-                const sk = selfguard.inspectSelfKill(args && args.command);
-                if (sk && sk.level === 'soft') {
-                  dec = { need: true, level: 'red', isHigh: true, reason: '高危：' + sk.why };
-                } else if (sk && sk.level === 'hard') {
-                  dec = { denied: '已拒绝：' + sk.why + '。KHarness 正在为当前对话服务。' };
-                }
+              const reviewMode = effectiveApprovalMode(chatId) === 'auto';
+              const shellKill = name === 'run_command' || name === 'run_background';
+              const sk = !dec.denied && selfguard.inspectSelfKill(args?.command, { includeOther: reviewMode && shellKill });
+              const killReview = reviewMode && shellKill && (sk?.level === 'other' || sk?.level === 'soft');
+              if (sk?.level === 'hard') {
+                dec = { denied: '已拒绝：' + sk.why + '。KHarness 正在为当前对话服务。' };
+              } else if (reviewMode && name === 'background_kill' && !dec.denied) {
+                dec = { ...dec, need: true, level: 'red', isHigh: true, onceOnly: true, reason: '请求终止后台任务，请核对目标并逐次确认' };
+              } else if (killReview) {
+                dec = { need: true, level: 'red', isHigh: true, onceOnly: true, reason: `${sk.why}。请核对目标并逐次确认` };
+              } else if (sk?.level === 'soft') {
+                dec = { need: true, level: 'red', isHigh: true, reason: '高危：' + sk.why };
               }
               // 黑名单命中：不执行、不审批，直接把拒绝原因回给 AI 换方案
               if (dec.denied) {
@@ -8074,13 +8135,72 @@ const runAgent = async (msgs, rows) => {
                 feedResult(call, dec.denied);
                 continue;
               }
+              const adviceInput = reviewMode && dec.need && !dec.directory && !readonlyMode && !killReview
+                && !dec.isHigh && dec.level !== 'red' && name !== 'kh_db_read' && name !== 'scheduled_task'
+                ? reviewMetadata(name, args, dec.level, !!remoteHost, dec.outsideCwd) : null;
+              const canVeto = killReview && !remoteHost && !readonlyMode;
+              const reviewer = (canVeto || adviceInput || (dec.directory && !readonlyMode)) ? selectedReviewModel() : null;
+              if (canVeto && reviewer) {
+                const command = String(args.command || '');
+                // A redacted command could hide the actual target. Leave it for manual review instead.
+                if (command.length <= 4000 && redactSecrets(command, readSecretPatterns()) === command) {
+                  send({ t: 'note', message: '正在检查命令是否明确要终止 KHarness。未被否决的请求仍需人工确认。' });
+                  const veto = await vetoKHarnessKill(reviewer, command, controller.signal);
+                  if (controller.signal.aborted) return { reply: allText, steps, used: row, usage: usageAcc.rounds ? usageAcc : null, genMs: genMsSum };
+                  if (veto && effectiveApprovalMode(chatId) === 'auto') {
+                    const error = '审批模型判定命令指向 KHarness 自身，已否决。命令未执行。';
+                    send({ t: 'tool_result', name, output: null, error, open: true });
+                    step({ type: 'result', name, output: null, error, open: true });
+                    feedResult(call, error);
+                    continue;
+                  }
+                }
+              }
+              let reviewedDirectory = null;
+              if (dec.directory && !readonlyMode) {
+                const patterns = reviewer ? readSecretPatterns() : [];
+                const requestText = !continueMode && !autoDocument && !userSpeaker && rawContent.length <= 3000
+                  ? redactSecrets(rawContent, patterns).trim() : '';
+                const directory = redactSecrets(dec.directory.name, patterns);
+                if (reviewer && requestText && directory === dec.directory.name) {
+                  const message = '正在审核创建空目录的请求…';
+                  send({ t: 'note', message });
+                  const verdict = await requestReview(reviewer, { request: requestText, directory }, controller.signal);
+                  if (controller.signal.aborted) return { reply: allText, steps, used: row, usage: usageAcc.rounds ? usageAcc : null, genMs: genMsSum };
+                  if (effectiveApprovalMode(chatId) !== 'auto') dec.reason = '审批模式已更改，本次由你确认';
+                  else if (verdict === 'reject') {
+                    const error = '审批模型拒绝创建该目录，请勿重复请求。';
+                    send({ t: 'tool_result', name, output: null, error, open: true });
+                    step({ type: 'result', name, output: null, error, open: true });
+                    feedResult(call, error);
+                    continue;
+                  } else if (verdict === 'approve') {
+                    reviewedDirectory = dec.directory;
+                    dec.need = false;
+                    const note = '审批模型已批准创建此空目录（仅本次）。';
+                    send({ t: 'note', message: note });
+                    step({ type: 'note', name: '自动审批', output: note });
+                  } else dec.reason = '审批模型未给出明确结论，本次由你确认';
+                } else dec.reason = '未配置可用的审批模型，或本次没有可审核的用户指令，需要你确认';
+              }
               let result;
+              let humanApprovedDbRead = false;
               if (dec.need) {
+                if (reviewMode) dec.onceOnly = true;
+                let advice = '';
+                if (reviewer && adviceInput) {
+                  send({ t: 'note', message: '正在生成审批参考建议，不会自动放行。' });
+                  advice = await requestAdvice(reviewer, adviceInput, controller.signal);
+                  if (controller.signal.aborted) return { reply: allText, steps, used: row, usage: usageAcc.rounds ? usageAcc : null, genMs: genMsSum };
+                  if (effectiveApprovalMode(chatId) !== 'auto') advice = '';
+                }
+                if (dec.onceOnly) approvalTarget = null;
                 const approvalId = crypto.randomBytes(8).toString('hex');
                 // 「审阅」要的数据：现在参数已经完整，能算真 diff。预览失败绝不拦住审批本身。
                 let preview = null;
                 try { preview = await buildApprovalPreview(name, args, cwd); } catch (e) { preview = null; }
-                send({ t: 'approval', id: approvalId, level: dec.level, tool: name, args, reason: dec.reason, target: approvalTarget, chat_id: chatId, is_high: dec.isHigh, mode: effectiveApprovalMode(chatId), preview });
+                const reason = advice ? `${dec.reason}。审核参考：${advice}` : dec.reason;
+                send({ t: 'approval', id: approvalId, level: dec.level, tool: name, args, reason, target: approvalTarget, chat_id: chatId, is_high: dec.isHigh, mode: effectiveApprovalMode(chatId), preview });
                 // 先注册 waitApproval：pendingApprovals 立刻拿到 id —— 电脑端能点，手机回复也能经 resolver 生效。
                 // （原来把 waitApproval 放在 pushAndWait 之后：手机回复时 resolver 还没注册，
                 //  `pendingApprovals.get(approvalId)` 返回 undefined，`if (resolver)` 为假 → 手机的决定被静默吞掉，
@@ -8095,7 +8215,7 @@ const runAgent = async (msgs, rows) => {
                   const timeoutSec = numSetting('approval_timeout_seconds', 180, 30, 3600);
                   lanbridge.pushAndWait({
                     kind: 'approval', id: approvalId, chat_id: chatId,
-                    level: dec.level, tool: name, args, reason: dec.reason, target: approvalTarget,
+                    level: dec.level, tool: name, args, reason, target: approvalTarget,
                     is_high: dec.isHigh, mode: effectiveApprovalMode(chatId), preview,
                   }, timeoutSec * 1000).then((mobile) => {
                     if (mobile && mobile.ok !== undefined) {
@@ -8120,6 +8240,7 @@ const runAgent = async (msgs, rows) => {
                   feedResult(call, msgText);
                   continue;
                 }
+                humanApprovedDbRead = name === 'kh_db_read' && dec.onceOnly === true;
                 // 审批恢复后不在这里插提示词：这批 tool_call 还没全部回喂完，插进去就是「两条 tool 消息之间
                 // 夹一条 user」，原生协议会直接 400 拒包。统一交给本批结束时的 feedResultsDone()。
                 // Computer Use：用户批准了「首次接触该目标」= 登记该进程/窗口的授权，
@@ -8129,7 +8250,8 @@ const runAgent = async (msgs, rows) => {
               // 前台命令开始执行：通知前端点亮「判定超时」按钮（结束时置 null）
               if (name === 'run_command') send({ t: 'cmd_running', command: String(args.command || '').substring(0, 200) });
               result = await execTool(name, args, cwd, toolHolder, project ? project.root_path : null, readonlyMode, effectiveApprovalMode(chatId), chatId, { ...askCtx, approveSoftSelfKill: true,
-                [APPROVED_DB_READ]: name === 'kh_db_read' && dec.onceOnly === true });
+                [AUTO_REVIEWED_DIRECTORY]: reviewedDirectory,
+                [APPROVED_DB_READ]: humanApprovedDbRead });
               if (name === 'run_command') send({ t: 'cmd_running', command: null });
               // 计划工具改完表立刻推给右侧「计划」面板（正文标签那条老兜底路径同样这么推）
               if (plantools.PLAN_NAMES.has(name) && !result.error) send({ t: 'tasks', tasks: getTasks(chatId) });

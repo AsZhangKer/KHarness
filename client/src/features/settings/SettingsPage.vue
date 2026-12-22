@@ -31,8 +31,7 @@
     <section v-if="(tab === 'chat' || searching)" :hidden="tab !== 'chat'" data-tab="chat" class="card">
       <h3>执行器与连接</h3>
       <div class="form">
-        <!-- 自定义 Shell 一旦填了内容，预设下拉就收起来（用户要求）：
-             两个控件同时存在时，会让人以为「选了预设就把自定义覆盖了」，实际是同一个 agent_shell。 -->
+        <!-- 自定义 Shell 有内容时隐藏预设下拉。两个控件写入同一个 agent_shell。 -->
         <label v-if="!shellCustom.trim()" class="field">
           <span>{{ txt('settings.defaultShell.label') }}</span>
           <KDropdown :items="shellItems" :model-value="shell" placeholder="系统默认" :disabled="!shellReady" block width="100%" @change="saveShell($event)" />
@@ -295,7 +294,9 @@
       <section v-if="tab === 'privacy' || searching" :hidden="tab !== 'privacy'" data-tab="privacy" class="card manage-pane">
         <SecurityWorkspace v-model:secret="secretForm" :mode="approvalMode" :choices="approvalChoices" :labels="approvalLabels" :help="approvalHelp" :set-mode="setApproval"
           :secrets="secrets" :add-secret="addSecret" :remove-secret="removeSecret" :perms="perms" :remove-perm="removePerm" :perm-form="permForm" :perm-test-form="permTestForm"
-          :perm-test-result="permTestResult" :kinds="kindItems" :lists="listItems" :matches="matchItems" :summary="permSummary" :add-perm="addPerm" :run-test="runPermTest" />
+          :perm-test-result="permTestResult" :kinds="kindItems" :lists="listItems" :matches="matchItems" :summary="permSummary" :add-perm="addPerm" :run-test="runPermTest">
+          <template #approval-review><ApprovalReviewSettings v-if="tab === 'privacy'" /></template>
+        </SecurityWorkspace>
       </section>
       <section v-if="tab === 'skills' || searching" :hidden="tab !== 'skills'" data-tab="skills" class="card manage-pane">
         <SkillsWorkspace :skills="skills" :refresh="loadSkills" :remove="removeSkill" />
@@ -320,6 +321,7 @@
         >{{ approvalLabels[m] }}</button>
       </div>
       <p class="field-note">{{ txt('settings.approval.note') }}</p>
+      <ApprovalReviewSettings v-if="tab === 'privacy'" />
     </section>
 
     <section v-if="(tab === 'privacy' || searching)" :hidden="tab !== 'privacy'" data-tab="privacy" class="card">
@@ -570,11 +572,8 @@
           <span>{{ txt('settings.whale.label') }}</span>
           <span class="muted">{{ txt('settings.whale.note') }}</span>
         </label>
-        <!-- 开屏加载动画。这一行比别的开关多两个讲究：
-             ① 值虽然存在服务端 settings，但**首帧播不播是服务端发 index.html 时注入决定的**
-                （见 server/index.js 的 indexHtml()），改完对本次启动没有影响，所以文案老实写「下一次启动生效」，
-                右边那颗「预览」就是补这一脚的 —— 它重载整窗，走的就是下一次启动那条路。
-             ② 关着的时候预览禁用：重载一次却什么都看不到，比不给按钮更糟。 -->
+        <!-- 开屏动画由服务端返回 index.html 时注入，修改后从下一次启动生效。
+             预览通过重载整个窗口模拟下一次启动；关闭动画时禁用预览。 -->
         <div class="field line stall-line">
           <label class="field line">
             <input class="k-check" type="checkbox" :checked="prefs.bootPlate" @change="setBootPlate($event.target.checked)" />
@@ -915,6 +914,7 @@ import McpManager from './mcp/McpManager.vue';
 import ToolsWorkspace from './management/ToolsWorkspace.vue';
 import SkillsWorkspace from './management/SkillsWorkspace.vue';
 import SecurityWorkspace from './management/SecurityWorkspace.vue';
+import ApprovalReviewSettings from './management/ApprovalReviewSettings.vue';
 import './management/workspace.css';
 import EfSearch from '../../ui/EfSearch.vue';
 import AgentsEditor from '../../ui/AgentsEditor.vue';
@@ -956,10 +956,8 @@ function applyQueryTab() {
 }
 watch(() => route?.query?.tab, applyQueryTab);
 
-/* ---------- 条目级搜索（#220） ----------
-   索引直接从已挂载的 DOM 里长出来，不维护第二份清单（那份必和页面脱节）。
-   一行 = 一个控件行（label.field / .row / .cfg-item / 实验室卡片），
-   标题取整行文字的前 80 字，分区名取卡片自己的标题 —— 两者都参与匹配。 */
+/* 设置搜索。索引从已挂载的 DOM 生成，不维护第二份清单。
+   每个条目记录控件文字（前 80 字）、标题和所属分区，搜索时同时匹配这些字段。 */
 const pageEl = ref(null);
 const setQuery = ref('');
 const searching = computed(() => !!setQuery.value.trim());

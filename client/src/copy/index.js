@@ -1,12 +1,9 @@
 /**
- * 文案表入口（第六十八轮）。
+ * 界面文案入口。
  *
- * `txt('settings.shell.note')` 取一句，`txt('x', { n: 3 })` 填 `{n}` 占位。
- * **找不到键时不许静默出空白**：那等于「界面上少了一行字但没人知道」，
- * 所以取不到时返回一个显眼的 `⟦键名⟧` 并 console.error 一条 —— 报错会被 logbus 收进「调试」悬浮窗，
- * 他开着自己那份 v…d 就能当场看见缺了哪条。
- *
- * 新增一个板块的表：在本目录建 `<板块>.js`（default 导出扁平键对象），加进下面 MODULES 即可。
+ * 用 `txt('settings.shell.note')` 读取文案，用 `txt('chat.agent.stopAllConfirm', { n: 3 })` 填充占位。
+ * 缺少键时返回 `⟦键名⟧` 并记录错误，便于在调试窗口中定位。
+ * 新增模块时，在本目录创建 `<模块>.js` 并导出扁平键对象，再加入 MODULES。
  */
 import common from './common';
 import settings from './settings';

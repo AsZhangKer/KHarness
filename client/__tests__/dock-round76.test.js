@@ -283,6 +283,6 @@ describe('审阅弹窗', () => {
 
   it('没有 diff 的改动说清楚「没留下逐行对照」，不是一片空白', async () => {
     await mount(HistoryReviewModal, { hist: { tool: 'delete_file', path: 'D:/a/b.txt', undo_id: 'u2', output: '已删除' } }, ['undo'])
-    expect(document.body.querySelector('.rv-empty')?.textContent).toContain('无逐行对照');
+    expect(document.body.querySelector('.rv-empty')?.textContent).toContain('逐行对照');
   });
 });

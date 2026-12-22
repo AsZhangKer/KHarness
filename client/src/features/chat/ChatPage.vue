@@ -191,7 +191,7 @@
             :role="m.role"
             :content="m.content"
             :cwd="store.state.cwd"
-            :remote="!!activeRemoteHost"
+            :remote="!!(store.activeChat.value?.remote_id || store.activeProject.value?.remote_id)"
             :reasoning="m.reasoning"
             :steps="m.steps"
             :timeline="m.timeline"

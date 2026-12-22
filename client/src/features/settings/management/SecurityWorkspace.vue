@@ -15,6 +15,7 @@ const rules=computed(()=>props.perms.filter(p=>[props.summary(p),p.note].join(' 
         <div class="stretch"><h4 id="security-policy" data-manage-index>审批模式</h4><p>{{help[mode]}}</p></div>
         <KDropdown :items="approvalItems" :model-value="mode" width="150px" @update:model-value="setMode" />
       </div>
+      <slot name="approval-review" />
     </section>
     <section class="security-group" aria-labelledby="security-perms">
       <div class="manage-line"><div class="stretch"><h4 id="security-perms" data-manage-index>权限规则</h4><p>为工具、命令、路径或关键词设置允许或拒绝规则。</p></div><button class="k-btn" :aria-expanded="addRule" @click="addRule=!addRule">{{addRule?'收起表单':'添加规则'}}</button></div>

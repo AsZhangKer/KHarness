@@ -1,29 +1,35 @@
-# 界面自测探针（浏览器实跑，不是 jsdom）
+# 界面自测探针
 
-`client/__tests__/` 跑的是 jsdom：**它不跑 `@media`、不做布局、不加载图片**。凡是「界面到底画成什么样」的结论，都要用这里这套真浏览器探针拿读数。
+`client/__tests__/` 使用 jsdom，不执行媒体查询、布局和图片加载。需要验证实际绘制结果时，可使用本目录的浏览器探针。探针通过本机 Chrome 读取布局和计算样式。
 
-## 怎么跑
+## 运行
 
-1. 先起一个**自测实例**（绝不碰 8317 那个正式实例）：
+先启动独立测试实例，并使用单独的数据目录和端口：
 
 ```bash
-cd server && KH_DATA_DIR=./ef_selftest_data NODE_ENV=production PORT=8421 node index.js
+cd server
+KH_DATA_DIR=../_tmp/selftest-data NODE_ENV=production PORT=8421 node index.js
 ```
 
-2. `npm run build --prefix client`（探针读的是 `client/dist`，源码改了没构建 = 白测）。
-3. `node tools/selftest/ef_v20_run.js`（或 `ef_v13_run.js`）。跑完自动把 `dist` 里的探针文件删掉。
+构建前端后运行探针：
 
-改端口的话，探针里那个 `127.0.0.1:8421` 要一起改。
+```bash
+npm run build --prefix client
+node tools/selftest/ef_v20_run.js
+```
 
-## 里面各是什么
+`ef_v13_run.js` 和 `ef_v20_run.js` 会读取 `client/dist`，运行结束后删除写入其中的临时探针页面。脚本中的 Chrome 路径、项目路径和端口需按本机环境调整。
 
-| 文件 | 量什么 |
-|---|---|
-| `ef_probe_v13.html` + `ef_v13_run.js` | 终末地主题入口收进实验室：默认 6 张主题卡 → 实验室拨开当场 7 张 → 点卡切过去 → 拨关当场退回暗色 |
-| `ef_probe_v20.html` + `ef_v20_run.js` | 用户气泡的附图缩略图（真尺寸/盒子尺寸/正文不留 `[[img:`）+ 「界面动效」开关（`data-motion` 与 computed 的 transitionDuration） |
+## 探针内容
 
-## 三条踩过的坑（写探针前先读这段，能省一晚）
+| 文件 | 验证内容 |
+| --- | --- |
+| `ef_probe_v13.html`、`ef_v13_run.js` | 终末地主题卡片的解锁与切换，以及实验室开关变化后的主题列表 |
+| `ef_probe_v20.html`、`ef_v20_run.js` | 用户气泡附图缩略图的尺寸和正文标记，以及「界面动效」开关对应的 `data-motion` 和计算样式 |
 
-1. **探针 HTML 会被缓存**：`express.static` 给 `dist` 下的文件发 `max-age=7d`（只有 `.html` 走 `no-cache` 再验证，而 ETag 撞上就吃缓存）。所以**每次都要用带时间戳的新文件名**落进 `dist`（`ef_v20_run.js` 就是这么写的），不然你跑到的是上一版探针，读数看着像"改了没生效"。
-2. **`--virtual-time-budget` 会把动画冻在中间帧**：虚拟时间下 `transition`/`animation` 的进度和 `transitionend` 都不可信，别拿它判"有没有动画"。要判动画就用 computed 读 `transition-duration`/`animation-name`（值本身不受虚拟时间影响），或者常驻浏览器真点。
-3. **内置浏览器面板的视口是 0×0**：在 Qoder 的内嵌浏览器里 `innerWidth/innerHeight` 回 0，于是所有宽度塌成 2px、懒加载的图永远不载入 —— 量宽屏布局必须走「同源 iframe 撑到 1440×900」这一条（本目录两个探针都是这个形状）。
+## 注意事项
+
+1. 探针 HTML 要通过带时间戳的新文件名写入 `dist`。静态文件可能命中缓存，复用文件名会读到旧页面。
+2. `--virtual-time-budget` 会把动画冻结在中间帧，不能用来判断动画是否完成。判断动效时读取 `transition-duration` 或 `animation-name`，或在常驻浏览器中实际点击。
+3. 内嵌浏览器面板的视口可能是 0×0。测量宽屏布局时，通过同源 iframe 设置 1440×900 的固定视口，并等待图片和布局就绪后再采样。
+4. 探针读取的是构建产物。修改源码后先重新构建前端，再启动或刷新测试实例。

@@ -224,6 +224,7 @@ export const aiApi = {
   interject: (chatId, text) => http.post(`/ai/chats/${chatId}/interject`, { text }).then(pick),
   getChatSkills: (chatId) => http.get(`/ai/chats/${chatId}/skills`).then(pick),
   setChatSkills: (chatId, loaded) => http.put(`/ai/chats/${chatId}/skills`, { loaded }).then(pick),
+  unloadChatSkill: (chatId, name) => http.post(`/ai/chats/${chatId}/skills/unload`, { name }).then(pick),
   getSkills: () => http.get('/ai/skills').then(pick),
   importSkill: (b) => http.post('/ai/skills', b).then(pick),
   deleteSkill: (name) => http.delete(`/ai/skills/${encodeURIComponent(name)}`).then(pick),

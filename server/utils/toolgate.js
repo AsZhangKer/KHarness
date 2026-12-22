@@ -1,8 +1,7 @@
-// 统一工具开关层：注册表条目 → ai_tools 表（enabled/config/calls）→ 原生工具定义 / 校验 schema / 提示词补充。
-// 两组注册方（各自 require 本模块并 register）：
-//   apitools.js —— 桌面《API文档》整理出的外部接口（默认关闭，按次扣分）
-//   extools.js  —— 本轮新增的内置增强工具（后台任务 / 记忆 / ask_user，同样默认关闭）
-// 内置 12 个工具不经过这里，保持原有实现与常开状态。
+// 统一工具开关层：注册表条目映射到 ai_tools 表（enabled/config/calls），
+// 再生成工具定义、参数校验和提示词说明。
+// apitools.js 注册外部接口工具，extools.js 注册后台任务、长期记忆和 ask_user 等扩展工具。
+// 内置工具保持常开，不经过此模块。
 const { db } = require('../database');
 
 const registry = new Map(); // name -> def

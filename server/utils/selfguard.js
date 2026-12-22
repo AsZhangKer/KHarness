@@ -66,7 +66,7 @@ function splitSegments(cmd) {
   return out;
 }
 
-const KILL_VERB = /(?:^|[\s("'])(taskkill|tskill|stop-process|pkill|killall|kill|wmic)(?=$|[\s("');|])/i;
+const KILL_VERB = /(?:^|[\s("'])(taskkill|tskill|stop-process|pkill|killall|kill|wmic)(?:\.exe)?(?=$|[\s("');|])/i;
 const LIST_VERB = /(?:^|[\s("'])(get-process|ps|tasklist|pgrep|pslist|gwmi|get-ciminstance)(?=$|[\s("');|])/i;
 /** 这些动词后面跟着的 kill/taskkill 只是**文本**（echo "kill 1234"、写文档），不该当成动作 */
 const PRINT_VERB = /^\s*(echo|printf|type|cat|write-host|write-output|print|helptext)\b/i;
@@ -106,9 +106,10 @@ function extractTargets(seg) {
 }
 
 /**
- * @returns {null | {level:'hard'|'soft', why:string}}
+ * includeOther 报告已有规则识别到但未命中自身保护的进程终止操作。
+ * @returns {null | {level:'hard'|'soft'|'other', why:string}}
  */
-function inspectSelfKill(command) {
+function inspectSelfKill(command, { includeOther = false } = {}) {
   const cmd = String(command || '');
   if (!cmd || cmd.length > 20000) return null;      // 超长输入不做扫描（性能与误判都划不来）
   if (!KILL_VERB.test(cmd)) return null;            // 连杀进程的动词都没有，直接放过
@@ -116,6 +117,7 @@ function inspectSelfKill(command) {
   const { pids: selfPids, names: selfNames } = selfIdentities();
   const segs = splitSegments(cmd);
   let soft = null;
+  let seenKill = false;
 
   for (let i = 0; i < segs.length; i++) {
     const seg = segs[i];
@@ -129,6 +131,7 @@ function inspectSelfKill(command) {
     if (!isWmicDelete && !isTaskkillLike) continue;
     if (/^wmic\b/i.test(seg) && !/\bdelete\b/i.test(seg)) continue;   // wmic 只读查询不算
 
+    seenKill = true;
     const t = extractTargets(seg);
 
     // ① 目标里有我们自己的 PID → 硬拒
@@ -175,7 +178,7 @@ function inspectSelfKill(command) {
     }
   }
 
-  return soft;
+  return soft || (includeOther && seenKill ? { level: 'other', why: '命令包含进程终止操作' } : null);
 }
 
 module.exports = { inspectSelfKill, selfIdentities, splitSegments };

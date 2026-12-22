@@ -156,7 +156,7 @@ describe('手动压缩：按下就有进度', () => {
   it('自动压缩那张卡的百分比跟着当时的阈值走，不再写死 80%', () => {
     const host = mountSteps([{ type: 'compress', name: '压缩上下文', phase: 'start', used: 170000, limit: 200000, percent: 85, from: '模型上限', threshold: 60 }]);
     const txt = noteText(host);
-    expect(txt).toContain('已达 60% → 先压缩再回答');
+    expect(txt).toContain('已达 60%，先压缩再回答');
     expect(txt).toContain('窗口来自模型上限');
     expect(txt).not.toContain('正在压缩上下文');
 

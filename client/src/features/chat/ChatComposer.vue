@@ -692,12 +692,13 @@ const ringStyle = computed(() => {
 
 const SLASH_COMMANDS = [
   { name: 'model', desc: '切换模型  /model <ID|名称>' },
-  { name: 'mode', desc: 'plan|auto|agent|readonly|strict|default|exempt' },
+  { name: 'mode', desc: 'plan|agent|readonly|default|strict|auto|exempt|fullsend' },
   { name: 'dir', desc: '切换工作目录  /dir <路径>' },
   { name: 'insert', desc: '插话提示词  /insert <内容> 或 --clear' },
   { name: 'prompt-bypass', desc: '忽略系统提示词发送  /prompt-bypass <内容>' },
   { name: 'pb', desc: '同 /prompt-bypass  /pb <内容>' },
   { name: 'skills-load', desc: '勾选技能常驻本会话' },
+  { name: 'unload-skill', desc: '取消技能常驻  /unload-skill <技能名称>' },
   { name: 'press', desc: '压缩上下文' },
   { name: 'context', desc: '设定会话上下文长度  /context <token>' },
   { name: 'exit', desc: '退出 Agent 模式' },

@@ -1,9 +1,8 @@
 import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 
 /**
- * 一排 flex 子项「实际需要多宽」：直接把子项宽度加起来。
- * 为什么不用 el.scrollWidth：overflow:visible 的容器里，scrollWidth 在 Chrome 下
- * 不保证把溢出到盒子外面的子项算进来（实测会漏报，于是明明挤了却判定成放得下）。
+ * 返回一排 flex 子项实际需要的宽度。
+ * Chrome 在 overflow:visible 的容器上可能漏算伸出盒子的子项，因此这里累加可见子项宽度。
  */
 export function rowNeed(el, gap = 8) {
   const kids = Array.from(el.children).filter((c) => getComputedStyle(c).display !== 'none');
@@ -12,17 +11,11 @@ export function rowNeed(el, gap = 8) {
 }
 
 /**
- * 「按容器实测决定要不要把文字收掉只留图标」——一个很小的复用件。
+ * 根据容器实测宽度决定是否收起按钮文字。宽度不足时切换为 compact 状态，恢复空间后重新展开。
  *
- * 为什么不用 @media 断点：同一排按钮在不同会话下需要的宽度不一样（模型名长短、有没有
- * 分支按钮、标题多长），断点只能瞎猜，要么提前收起该收的文字，要么挤到换行/溢出。
- *
- * 为什么要「冻一次测量值 + 滞回」：收掉文字之后这一排自然就宽裕了，如果当场重量，
- * 就会「展开→溢出→收起→宽裕→又展开」来回抖。所以 needed 只在未降级状态下刷新，
- * 想恢复展开必须宽出 recover 这么多，恢复后再 nextTick 重量一次。
- *
- * need 默认量「容器自己的 scrollWidth」（适合子项不许缩的一整行）；
- * 如果这一排里有个会自己缩的兄弟（比如顶栏的标题），就传自定义 need 把真实需求算出来。
+ * 同一排在会话标题、模型名或分支名变化时需要不同宽度，因此不使用固定媒体查询。
+ * 收起后保留已测需求，直到可用宽度超过需求加 recover，避免在阈值附近反复切换。
+ * 默认读取容器的 scrollWidth；若同排存在可收缩的兄弟元素，由调用方通过 need 返回实际所需宽度。
  */
 export function useBarOverflow(barRef, opts = {}) {
   const { margin = 2, recover = 48, need = null } = opts;
@@ -36,13 +29,11 @@ export function useBarOverflow(barRef, opts = {}) {
   function measure() {
     const el = barRef.value;
     if (!el) return;
-    // clientWidth 是「内容 + 内边距」，不减掉 padding 就会把可用宽度报大，
-    // 于是明明挤了却判定成放得下。第三十三轮自绘顶栏给顶栏右侧留了 144px 窗口键的位置，
-    // 这 144px 是不能摆按钮的，必须扣掉 —— 扣之前那排按钮会一路溢到窗口角上，被三颗键盖住。
+    // clientWidth 包含 padding。扣掉左右内边距后，剩余部分才可放置按钮。
     const cs = getComputedStyle(el);
     const avail = el.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
-    if (!avail) return;                       // 折叠/未挂载时 clientWidth=0，别乱判
-    if (ro) for (const c of el.children) ro.observe(c);   // 子项自己变宽（比如多出 tok/s 文本）也要重量一次
+    if (!avail) return;
+    if (ro) for (const c of el.children) ro.observe(c);
     const before = compact.value;
     if (!compact.value) {
       needed = widthNeeded(el);

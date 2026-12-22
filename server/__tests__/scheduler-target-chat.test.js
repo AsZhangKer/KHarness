@@ -65,6 +65,7 @@ describe('定时任务指定执行器会话', () => {
     expect(Number(p.chat_id)).toBe(chatId);
     expect(p.model_row_id).toBe(models.find((m) => m.model_id === 'chat-model').id);
     expect(p.thinking_level).toBe('high');
+    expect(p).not.toHaveProperty('approval_mode');
     const row = db.prepare('SELECT * FROM scheduled_tasks WHERE id = ?').get(Number(tid));
     expect(row.last_status).toBe('ok');
     expect(Number(row.last_chat_id)).toBe(chatId);

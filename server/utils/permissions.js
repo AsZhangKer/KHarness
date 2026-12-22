@@ -1,6 +1,5 @@
-// 权限规则引擎 + 命令行 token 解析
-// 规则三类（命令 / 路径 / 关键词，另加工具名）× 两表（黑名单直接拒绝、白名单免审批）
-// 同时提供「命令中的真实路径」提取：把 /c、/y、/Force 这类开关与 /etc/passwd、C:\Windows 这类路径分开
+// 权限规则引擎：按命令、路径、关键词和工具名，结合黑名单与白名单判断是否允许或免审批。
+// 命令行解析负责区分 /c、/y 等开关和真实文件路径。
 const fs = require('fs');
 const path = require('path');
 const { db } = require('../database');
@@ -104,7 +103,7 @@ function looksLikePathToken(tok) {
   const segs = body.split(/[\\/]+/).filter(Boolean);
   if (!segs.length) return true;
   const first = segs[0];
-  // 开关形态：/c、/y、/Force、/p:、/nologo=1 —— 单段、纯字母（可带尾部 : 或 = 值）
+  // 开关形式：/c、/y、/Force、/p:、/nologo=1。单段字母名称，可附带冒号或等号值。
   const switchLike = /^[A-Za-z][A-Za-z0-9._-]*(?::=.*)?$|^[A-Za-z][A-Za-z0-9._-]*[:=]/.test(body);
   if (segs.length === 1) {
     if (POSIX_ROOTS.has(first)) return true;
@@ -113,7 +112,7 @@ function looksLikePathToken(tok) {
     // 多字母且含大小写混排（/NoProfile）判为开关；纯小写短词（/etc）留作路径
     return false;
   }
-  // 多段路径：/usr/bin/env、/a/b/c.txt —— 首段是开关字母时仍视为开关（如 /c:/x 已排除）
+  // 多段路径：/usr/bin/env、/a/b/c.txt。首段为单个字母且位于 Windows 时按开关处理，/c:/x 已提前排除。
   if (segs.length === 2 && /^[A-Za-z]$/.test(first) && process.platform === 'win32') return false;
   return true;
 }

@@ -1,44 +1,26 @@
 /**
- * 上游请求的连接层（#271）：一套自己的 undici Agent，外加按代理地址缓存的 ProxyAgent。
+ * 上游请求连接层：管理 undici Agent、全局代理策略和按地址复用的 ProxyAgent。
  *
- * 要治的是「半死连接」这一类断流：kh 与上游之间是一条 keep-alive 长连接，工具循环里两次请求之间
- * 常常空闲几秒到几十秒（跑工具、等审批），而**上游或它前面的 CDN/负载均衡先把它掐了又不通知**。
- * 下一次请求从池子里捞出这条已经死了的 socket → ECONNRESET / socket hang up，落在流式上就是断流。
- * 第六十一轮的「零输出整发重发」只是把症状兜住，这里才是根因层：**让我们比上游先放手**。
+ * 工具调用之间可能长时间没有请求。上游或 CDN 会先回收空闲连接，而客户端若继续复用旧 socket，
+ * 下一次请求会以 ECONNRESET 或 socket hang up 结束。undici 会参考服务端 Keep-Alive 的 timeout，
+ * 默认 keepAliveMaxTimeout 为 600 秒；这里把空闲时间和上限分别限制为 3 秒和 5 秒。
  *
- * 为什么光靠 undici 的默认值不够：默认 keepAliveTimeout 是 4 秒，但只要上游回一个
- * `Keep-Alive: timeout=N`，undici 就改用 `min(N - 2s, keepAliveMaxTimeout)`，而 keepAliveMaxTimeout
- * 默认 **600 秒** —— 也就是说 CDN 说"这条连接我给你留 300 秒"，我们就真抱 298 秒，
- * 而 CDN 自己往往 60~90 秒就回收了。所以关键不是把默认值调小，是把**上限**钉住。
- *
- * 顺带修一处泄漏：以前 proxyFor() 每次调用都 `new ProxyAgent(...)` 且从不关闭 ——
- * 每个提供商的每一条请求都攒一整套连接池。现在按 `代理地址` 缓存复用。
- *
- * 覆盖范围：`setGlobalDispatcher` 管的是**用户态 undici**（routes/ai.js、utils/apitools.js、
- * utils/mcp.js、utils/proxy.js 都是 require('undici') 的那一份），也就是所有打到模型上游的路径。
- * 剩下三处用 Node 内置 fetch 的是 kh→kh 自己的 localhost 转发（sidebar / subagent / supervisor），
- * 没有跨网半死连接问题，故不去动全局 fetch。
+ * setGlobalDispatcher 作用于服务端使用 undici 的请求，包括模型、MCP、外部工具和代理路径。
+ * 回环地址始终直连，避免全局代理切断主界面与本地后端的连接。
+ * ProxyAgent 按代理 URL 缓存，并由系统代理切换和超时更新负责关闭旧实例。
  */
 const { Agent, ProxyAgent, Dispatcher, setGlobalDispatcher } = require('undici');
 
-/** 空闲连接最多抱 3 秒；上游说多久都不算数，超过 5 秒一律按 5 秒收 */
+/** 空闲连接最多保留 3 秒，Keep-Alive 上限固定为 5 秒。 */
 const KEEP_ALIVE_TIMEOUT_MS = 3000;
 const KEEP_ALIVE_MAX_MS = 5000;
 
 /**
- * 「等上游开始响应」的上限。
+ * 等待上游响应的时间上限，默认 10 分钟，可由设置或 KH_HEADERS_TIMEOUT_MS 调整。
  *
- * undici 默认 headersTimeout 是 **300 秒**，超了直接 abort，报
- *   TypeError: fetch failed ｜ UND_ERR_HEADERS_TIMEOUT Headers Timeout Error
- * 而思考类模型（deepseek-v4.1-flash 这种）经代理排队时，5 分钟拿到响应头完全可能是正常的：
- * 2026-11-30 那次线上中断就是这个 —— 请求发出去 5 分钟整被我们自己的连接层掐掉，
- * 上游其实还在算。
- *
- * 所以把两条线放长到 10 分钟（可用环境变量覆盖）：
- *   · headersTimeout —— 从发出请求到收到响应头；
- *   · bodyTimeout   —— 收到响应头之后，两段数据之间允许的静默。
- * 这两个是**虚假中止**的来源；至于「上游真的挂了」，由用户点停止、以及 SSE 那边
- * 自己的判活来兜，不需要连接层 5 分钟就替用户下结论。
+ * headersTimeout 限制从发出请求到收到响应头的时间，bodyTimeout 限制响应体两段数据之间的静默时间。
+ * undici 默认 300 秒，思考模型经代理排队时可能超过该值。用户停止生成、SSE 心跳和
+ * 上游超时重试分别处理其他失败场景。
  */
 const UPSTREAM_TIMEOUT_DEFAULT_MS = 10 * 60 * 1000;
 const UPSTREAM_TIMEOUT_MIN_MS = 60 * 1000;
@@ -95,11 +77,9 @@ function install() {
 }
 
 /**
- * 改「等上游响应」的上限并立刻生效（设置页保存后调）。
- *
- * undici 的 headersTimeout/bodyTimeout 是**建 Agent 时**定的，改不了实例上的值，
- * 所以这里重建直连 Agent 和所有代理 Agent —— 旧的那批 close() 掉，正在跑的请求照旧用完
- * 自己那条连接，不会被腰斩。
+ * 更新等待上游响应的上限，供设置页保存后调用。
+ * undici 在创建 Agent 时固定 headersTimeout 和 bodyTimeout，因此这里重建直连与代理 Agent。
+ * 旧实例关闭后，进行中的请求仍可完成，新请求使用新超时。
  */
 function setUpstreamTimeoutMs(ms) {
   const n = Math.max(UPSTREAM_TIMEOUT_MIN_MS, Math.min(UPSTREAM_TIMEOUT_MAX_MS, Math.round(Number(ms) || 0)));

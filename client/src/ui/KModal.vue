@@ -8,7 +8,7 @@
              panel  → 弹窗 · 更多文字面板框.html
              form   → 重命名对话框.html
            结构、类名、装饰件数量都照母本；面板 CSS 在 styles/endfield-dialogs.css（逐字搬入）。 -->
-      <div v-if="open && ef" class="k-modal-root k-modal-root--ef" @click.self="$emit('close')">
+      <div v-if="open && ef" class="k-modal-root k-modal-root--ef" :class="{ 'k-modal-root--fit': fitViewport }" @click.self="$emit('close')">
         <!-- ── 横幅框 ─────────────────────────────────────────────── -->
         <div v-if="board === 'banner'" class="efd-banner" :style="kStyle">
           <section class="d1">
@@ -213,6 +213,7 @@ const props = defineProps({
   /** 面板框 / 居中框：内容比母本那句占位话长时，让板纵向生长、内容区改回文档流
       （宽/圆角/标头/字号/挂锁一个数都不动） */
   tall: Boolean,
+  fitViewport: Boolean,
 });
 defineEmits(['close', 'ok']);
 
@@ -268,6 +269,9 @@ const ICO_LOOP = '<svg viewBox="0 0 24 24"><g fill="none" stroke="#ffef01" strok
 /* 终末地的板可能比视口高（母本板是定高定宽的样板），允许整层滚动；
    其余六套主题保持原样（.k-modal 自己有 max-height + body 内滚，不需要它）。 */
 .k-modal-root--ef { overflow: auto; }
+.k-modal-root--fit { align-items: safe center; padding-bottom: 48px; }
+.k-modal-root--fit > .efd-dialog { max-width: 100%; min-width: 0; }
+.k-modal-root--fit > .efd-dialog > .u4 { max-width: 100%; }
 /* 关闭钮 = 母本 BUTTON/按钮控件陈列.html 的 .ef-icon--exit：
    42u 白圆盘（100×100 SVG：白底圆 + 0.35 描边虚线内圈 + 黑 X 路径 evenodd）。
    hover 压暗到 .88、按下缩到 .94、键盘聚焦一圈 2u 亮黄 —— 母本三态原样。

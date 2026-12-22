@@ -1,16 +1,10 @@
-// 上游请求的代理层（提供商上的「代理」标记 → 真正建 ProxyAgent）
-//
-// 原来这个判断在 9 个地方各抄了一遍（聊天、压缩、跑分、拉模型列表、ping、侧栏、子智能体、监工、托管），
-// 要加「全局禁用代理」这个开关就得改 9 处，很容易漏 —— 漏掉的那条路会偷偷继续走代理。
-// 现在统一收在这里，并且多一个能力：**模型代理连不上时退回全局网络策略**（见 isProxyConnectError）。
+// 模型请求的代理选择：提供商启用代理且「禁用模型代理」关闭时使用对应 ProxyAgent，
+// 否则使用 netclient 的全局网络策略。模型代理连接失败时，单次请求回退到该全局策略。
 const { db } = require('../database');
 const netclient = require('./netclient');
 
-// 这个模块是所有上游请求的必经之路（聊天、压缩、跑分、拉列表、ping、侧栏、子智能体、监工、托管都过它），
-// 所以在它被 require 的时候就把连接策略装上 —— 装在这里比装在 index.js 更保险：
-// 任何一条能打到上游的路径，必然先加载过这里。
-// 先读设置里的「上游响应超时」（默认 600 秒），再装：undici 的超时是建 Agent 时定的，
-// 装完再改就得重建 Agent（setUpstreamTimeoutMs 负责这件事）。
+// 各条模型请求路径都会加载本模块。加载时读取上游超时设置，并初始化连接层。
+// undici 的超时在创建 Agent 时确定，后续修改由 setUpstreamTimeoutMs 重建 Agent。
 try {
   const v = parseInt((db.prepare("SELECT value FROM settings WHERE key = 'upstream_timeout_sec'").get() || {}).value, 10);
   if (Number.isInteger(v) && v > 0) netclient.setUpstreamTimeoutMs(v * 1000);
@@ -21,8 +15,7 @@ let cachedDisabled = null;
 let cachedAt = 0;
 
 /**
- * 「禁用模型代理」开关（设置 → 网络）。读一次缓存 5 秒：
- * 每条消息都要判一次，而这是同一张表里的同一个值，没必要每条请求都查。
+ * 读取「禁用模型代理」开关，缓存 5 秒。该设置位于「设置 → 网络」，只影响提供商单独配置的代理。
  */
 function proxyGloballyDisabled() {
   if (cachedDisabled !== null && Date.now() - cachedAt < 5000) return cachedDisabled;
@@ -41,8 +34,6 @@ function proxyFor(row) {
   if (proxyGloballyDisabled()) return undefined;
   try {
     const port = row.proxy_port || 7890;
-    // 以前这里每次调用都 new 一个 ProxyAgent 且从不关闭：每个提供商每条请求攒一整套连接池。
-    // 现在按代理地址复用（空闲策略见 netclient）。
     return netclient.proxyAgentFor(`http://${row.proxy_host}:${port}`);
   } catch (e) {
     return undefined;
@@ -50,9 +41,8 @@ function proxyFor(row) {
 }
 
 /**
- * 「像是代理连不上」的连接级错误：代理没开 / 端口不对 / 代理挂了。
- * 只认这几类，别的（HTTP 4xx、超时、DNS 解析不到目标站）不在此列 —— 那些退直连也救不了，
- * 白重发一次反而把 20 秒超时又拖一遍。
+ * 判断错误是否来自代理连接失败，例如代理未启动、端口错误或连接被重置。
+ * HTTP 状态错误、超时和目标 DNS 失败不在此列，不应重试直连。
  */
 function isProxyConnectError(e) {
   const s = String((e && (e.message || e.code)) || '') + ' ' + String(e && e.cause && (e.cause.code || e.cause.message) || '');
@@ -60,12 +50,9 @@ function isProxyConnectError(e) {
 }
 
 /**
- * 一次性的「走模型代理，失败后退回全局网络策略」请求：拉模型列表 / ping 这类单发请求用它。
- * 聊天主循环不走这里 —— 它有自己的重试循环，且直连决定要一直保持（见 routes/ai.js fetchUpstream 的 directOnly）。
- * onFallback 在真的退回直连时回调一次，调用方拿去给 UI 发提示。
- *
- * 这一趟成功与否都往日志总线记一行：聊天那条已经在 fetchUpstream 里各记一次，
- * 剩下的上游请求（拉列表、ping、测速、压缩）全从这一个出口走，一处就覆盖完了。
+ * 发送一次模型请求。提供商配置了代理时优先使用该代理，连接失败后改用全局网络策略重试一次。
+ * 聊天主循环使用 routes/ai.js 的 fetchUpstream，并在本轮回退后保持直接策略。
+ * onFallback 在退回全局网络策略时调用。成功和失败都会写入 upstream 日志。
  */
 async function fetchViaProxy(row, url, opts = {}, onFallback = null) {
   const { fetch } = require('undici');

@@ -1,18 +1,16 @@
 # 如何编写一个兼容大部分 MCP Tools 的 MCP Harness（Agent Runtime）
 
-要写一个兼容市面上大部分 MCP Tools 的 **MCP Harness（Agent Runtime）**，核心思路不是“支持每个 MCP 工具”，而是实现：
+编写兼容多种 MCP 工具的 **MCP Harness（Agent Runtime）**，需要实现三层：
 
-- **MCP 协议层**
-- **通用 Agent 调度层**
-- **Tool Schema 理解层**
+- **MCP 协议层**：连接服务器，发现并调用工具。
+- **Agent 调度层**：根据任务选择工具、管理循环和上下文。
+- **Tool Schema 层**：把工具定义转换为模型可调用的函数定义。
 
-MCP（Model Context Protocol）的目标就是让客户端不关心工具实现，因此一个好的 Harness 应该像：
-
-> 一个通用 MCP Client + Agent Runtime
+客户端通过统一接口调用不同 MCP 服务器，因此 Harness 可以按通用 MCP 客户端加 Agent 运行时来设计。
 
 ---
 
-# 一、整体架构设计
+## 一、整体架构设计
 
 ```text
                 User
@@ -38,9 +36,9 @@ MCP（Model Context Protocol）的目标就是让客户端不关心工具实现�
 
 ---
 
-# 二、实现 MCP Client 层
+## 二、实现 MCP Client 层
 
-不要直接为每个工具写适配。
+客户端不需要为每个工具编写单独适配。
 
 MCP 的基本抽象：
 
@@ -93,7 +91,7 @@ Agent 不需要知道：
 
 ---
 
-# 三、MCP Client 核心接口设计
+## 三、MCP Client 核心接口设计
 
 建议抽象：
 
@@ -137,7 +135,7 @@ execute_sql
 
 ---
 
-# 四、Tool Registry（工具注册中心）
+## 四、Tool Registry（工具注册中心）
 
 不要让 LLM 直接面对 MCP。
 
@@ -187,11 +185,11 @@ class ToolRegistry:
 
 ---
 
-# 五、自动生成 Function Calling Schema
+## 五、自动生成 Function Calling Schema
 
 现代 LLM 调用工具通常使用：
 
-## OpenAI 格式
+### OpenAI 格式
 
 ```json
 {
@@ -200,7 +198,7 @@ class ToolRegistry:
 }
 ```
 
-## Claude 格式
+### Claude 格式
 
 ```json
 {
@@ -258,7 +256,7 @@ MCP：
 
 ---
 
-# 六、Agent Loop（核心）
+## 六、Agent Loop
 
 采用 ReAct 思路：
 
@@ -315,11 +313,11 @@ while True:
 
 ---
 
-# 七、多 MCP Server 管理
+## 七、多 MCP Server 管理
 
 例如：
 
-## config.yaml
+### config.yaml
 
 ```yaml
 mcp_servers:
@@ -377,9 +375,9 @@ postgres
 
 ---
 
-# 八、Tool 选择策略
+## 八、Tool 选择策略
 
-## 简单方案
+### 简单方案
 
 直接把所有工具提供给 LLM：
 
@@ -401,7 +399,7 @@ tools=[
 
 ---
 
-## 推荐方案：Tool Router
+### 推荐方案：Tool Router
 
 先判断：
 
@@ -434,7 +432,7 @@ github tools
 
 ---
 
-# 九、Memory 系统
+## 九、Memory 系统
 
 完整 Agent：
 
@@ -454,7 +452,7 @@ github tools
 
 ---
 
-## 短期 Memory
+### 短期 Memory
 
 保存：
 
@@ -464,7 +462,7 @@ conversation history
 
 ---
 
-## 长期 Memory
+### 长期 Memory
 
 使用：
 
@@ -497,7 +495,7 @@ Vector Database
 
 ---
 
-# 十、安全层（非常重要）
+## 十、安全层
 
 MCP Tool 本质是能力。
 
@@ -536,9 +534,9 @@ class Permission:
 
 ---
 
-# 十一、推荐技术栈
+## 十一、推荐技术栈
 
-## Python 实现
+### Python 实现
 
 推荐：
 
@@ -583,7 +581,7 @@ mcp-agent/
 
 ---
 
-# 十二、兼容大部分 MCP Tool 所需能力
+## 十二、兼容大部分 MCP Tool 所需能力
 
 至少支持：
 
@@ -602,7 +600,7 @@ mcp-agent/
 
 ---
 
-# 十三、项目规模预估
+## 十三、项目规模预估
 
 一个成熟 MCP Harness：
 
@@ -624,34 +622,14 @@ mcp-agent/
 
 ---
 
-# 十四、产品级 Agent 的核心
+## 十四、产品级 Agent 的关键能力
 
-如果目标是实现：
+面向 Claude Desktop、Cursor Agent、OpenHands 或 OpenAI Operator 这类产品级 MCP Harness，主要难点分为五部分：
 
-- Claude Desktop
-- Cursor Agent
-- OpenHands
-- OpenAI Operator
+1. 工具发现
+2. 工具选择
+3. 上下文管理
+4. 权限系统
+5. Agent 规划
 
-级别的 MCP Harness：
-
-重点不是 MCP 协议。
-
-真正困难的是：
-
-1. Tool Discovery
-
-2. Tool Selection
-
-3. Context Management
-
-4. Permission System
-
-5. Agent Planning
-
-
-MCP 本身只是能力接入层。
-
-可以把 MCP Harness 理解为：
-
-> 一个支持热插拔能力模块的 AI 操作系统。
+MCP 协议负责能力接入。上层 Harness 还需要调度、权限、上下文和工具选择，才能把服务器能力稳定地提供给模型使用。

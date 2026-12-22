@@ -38,6 +38,7 @@ const DEFAULT_SETTINGS = {
   approval_timeout_seconds: '180',
   // 全局审批模式缺省值
   approval_mode: 'default',
+  approval_model_row_id: '',
   // 文字级卡带检测（自动终止死循环）：默认开，阈值 180 字
   stall_guard_enabled: '1',
   stall_min_chars: '180',

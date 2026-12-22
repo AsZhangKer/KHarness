@@ -1,19 +1,16 @@
 /**
- * AGENTS.md / AGENT.md —— 静态长期记忆（系统提示词的一部分）
+ * 读取 AGENTS.md 和 AGENT.md，作为系统提示词中的静态项目约定。
+ * 主聊天、侧栏提问、托管工作者和子智能体共用这里的路径解析与注入逻辑，
+ * 设置页和项目右键菜单也通过同一组函数编辑对应文件。
  *
- * 从 routes/ai.js 抽出来的原因：这条链原本只有主聊天路在用，侧栏提问 / 托管工作者 / 子智能体
- * 三条各自另写了系统提示词，等于「同一台机器上有的对话听得懂全局规矩、有的听不懂」。
- * 抽成工具层后四条路共用一份，设置页的「编辑全局提示词」和项目右键菜单的「编辑系统提示词」
- * 也复用同一套路径解析，不会出现「界面改的文件和模型读的文件不是同一个」。
+ * 注入顺序为先全局、后项目或当前目录，较近的文件排在后面：
+ *   1. 全局：~/.kharness/AGENTS.md 或 AGENT.md，适用于本机会话；
+ *   2. 项目：<项目根>/AGENTS.md 或 AGENT.md；
+ *   3. 自由会话：<当前工作目录>/AGENTS.md 或 AGENT.md。
+ * 远程会话只读取远端目录中的文件。
  *
- * 位置与优先级（叠加注入，就近的排后面）：
- *   1. 全局：~/.kharness/AGENTS.md（或 AGENT.md）—— 所有本机会话生效
- *   2. 项目：<项目根>/AGENTS.md（或 AGENT.md）—— 项目会话，叠加在全局之后
- *   3. 自由会话：<当前工作目录>/AGENTS.md —— 按 cwd 就近
- * 远程会话只取远端那一份（本机全局份讲的是另一台机器的规矩，注入进来会把模型带偏）。
- *
- * 文件名两种都认，AGENTS.md 优先（兼容 OpenCode 的约定）；都不存在时新建用 AGENTS.md。
- * 刷新：每次调用模型前重读并校验 SHA-256（改了立刻生效，不用重启）；单文件 200KB 上限，超限跳过并提示。
+ * AGENTS.md 优先于 AGENT.md，新建时使用 AGENTS.md。
+ * 每次模型请求前重新读取并校验 SHA-256，修改后立即生效。单文件上限 200KB，超限时跳过并提示。
  */
 const fs = require('fs');
 const os = require('os');
@@ -30,7 +27,7 @@ function globalDir() {
   return path.join(os.homedir(), '.kharness');
 }
 
-/** 自由会话没给 cwd 时的兜底目录：与聊天路同一个「用户桌面」，别另猜一套 */
+/** 自由会话未提供 cwd 时使用用户桌面目录，与聊天路径保持一致。 */
 function defaultCwd() {
   return userdir.desktop();
 }
@@ -61,10 +58,8 @@ function loadAgentsMdWithFallback(dir) {
   return null;
 }
 
-/**
- * 这个目录里「该编辑哪一个文件」：已存在的那种优先，都没有就回 AGENTS.md（新建用它）。
- * opts.create=true 时目录不存在会顺手建出来 —— 全局那份（~/.kharness）本来就该由我们自己兜底，
- * 第一次用还没这个目录是常态；项目根则相反，目录没了是真出问题，要报出去而不是凭空建一个。
+/** 返回目录中应编辑的 AGENTS.md 或 AGENT.md。已存在的文件优先；都不存在时返回 AGENTS.md。
+ * opts.create 为 true 时允许创建目录，适用于全局配置首次初始化。项目目录缺失应作为错误报告，不自动创建。
  */
 function resolveAgentsFile(dir, opts = {}) {
   const d = String(dir || '').trim();
@@ -82,18 +77,16 @@ function resolveAgentsFile(dir, opts = {}) {
   return path.join(d, NAMES[0]);
 }
 
-// 估算 token：口径「宁多不少」（主人定的）。中文按 1 tok/字、其余按 0.3 tok/字符 —— 各 tokenizer
-// 对中文普遍落在 0.6~1.2 之间，取 0.6 会低估整包、让界面显示个位数百分比而模型那边已经撑爆。
-// 估高一点的代价是提前压缩（少烧一点上下文精度），估低了是直接报错罢工，两害取其轻。
+// 保守估算 token：中文字符按 1，其余字符按 0.3。常见 tokenizer 对中文的估算落在 0.6 到 1.2 之间，
+// 这里取上限，避免低估上下文占用后触发上游超限。
 function estimateTokens(text) {
   const s = String(text || '');
   const cjk = (s.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) || []).length;
   return Math.ceil(cjk * 1 + (s.length - cjk) * 0.3);
 }
 
-/**
- * 本机某会话适用的 AGENTS.md：全局兜底 + 项目根（项目会话）/ 工作目录（自由会话）。
- * 两份都读得到就都注入（就近那份排在后面，模型按「后说的优先」理解）。
+/** 返回本机会话适用的 AGENTS.md：全局配置，加上项目根或当前工作目录中的配置。
+ * 两份都存在时一起注入，较近的文件排在后面。
  */
 function collect(projectRoot, cwd) {
   const gDir = globalDir();
@@ -108,7 +101,7 @@ function collect(projectRoot, cwd) {
   return files;
 }
 
-/** 远程会话的那一份：只从远端读，全局份跳过（见文件头注释） */
+/** 读取远程会话目录中的配置，不注入本机全局配置。 */
 async function collectRemote(hostRow, projectRoot, cwd) {
   const base = projectRoot || cwd;
   if (!base) return [];
@@ -129,29 +122,23 @@ async function collectRemote(hostRow, projectRoot, cwd) {
   return out;
 }
 
-/* ── 提示词占位符 ──────────────────────────────────────────────────────────
-   主人写在 AGENTS.md 里的这几个记号，注入系统提示词时会被换成当下的真值：
-     {cwd}   完整绝对工作目录（到了某个会话/项目自适应）
+/* 提示词占位符。注入系统提示词时替换为当前值：
+     {cwd}   完整绝对工作目录
      {time}  hh:mm:ss
      {date}  yyyy/mm/dd
-     {os}    当前系统（平台 + 架构 + 内核版本）
-   **只在注入那一刻替换**，磁盘上的文件一个字节都不动 —— 编辑器里看到的是原文（带占位符），
-   模型看到的是展开后的值。这也是为什么不能把替换写进 read()/write()：那样用户每开一次编辑器，
-   文件就被"定格"成当次的路径与时间，换台机器 / 换个会话就全是过期的假值。
-
-   只做这四个（主人点名的），**不是**通用模板引擎：宁可少而准，也不引入一个会跟用户文本打架的语法。
-   想写一个字面量的 {cwd}（要教模型这个记号本身），写成 {{cwd}} 即可。 */
+     {os}    当前系统（平台、架构和内核版本）
+   替换只发生在注入阶段，磁盘文件保持原文。不要在 read/write 阶段改写，否则原文会被固定为当时的路径和时间。
+   支持以上四个键，不实现通用模板语法。需要字面量 {cwd} 时写成 {{cwd}}。 */
 const VAR_KEYS = ['cwd', 'time', 'date', 'os'];
 
 const pad2 = (n) => String(n).padStart(2, '0');
 
-/** 平台人话名（{os} 用）。认不出来就回 process.platform 本身，不猜。 */
+/** 返回用于 {os} 的平台名称。未知平台直接使用 process.platform。 */
 function osLabel() {
   const p = process.platform;
   const arch = process.arch;
   const base = p === 'win32' ? 'Windows' : p === 'darwin' ? 'macOS' : p === 'linux' ? 'Linux' : p;
-  // release 在 Windows 上是内核版本（10.0.26100 这种），在 Linux 上是内核版本号：
-  // 都留着 —— 模型判断"能不能用某个命令/特性"时，这串比一句笼统的"Windows"有用得多。
+  // Windows 和 Linux 都附带内核版本，便于模型判断可用命令和系统特性。
   let rel = '';
   try { rel = String(os.release() || '').trim(); } catch (e) { rel = ''; }
   return `${base}（${p}${rel ? ' · ' + rel : ''} · ${arch}）`;
@@ -167,12 +154,8 @@ function promptVars(cwd, now = new Date()) {
   };
 }
 
-/**
- * 展开占位符。规则：
- *   1) 先保护转义的 {{key}}（换成一个不可能出现在正文里的哨兵），最后再还原成字面 {key}
- *   2) 只替换白名单里的四个键 —— 别的 {xxx} 原样留着（用户写 JSON 示例、写模板都别掺和）
- *   3) {cwd} 拿不到值（调用方没给）时**保留占位符原文**，不换成空串：
- *      换成空串会让「工作目录是 」出现在提示词里，看着像正经信息，其实是坏的
+/** 展开 AGENTS.md 中的 cwd、time、date、os 占位符。
+ * 先保护双层花括号转义，再替换白名单键。未知键保持原样；值缺失时也保留占位符，避免写入空路径。
  */
 function renderVars(text, vars) {
   const s = String(text == null ? '' : text);
@@ -187,9 +170,8 @@ function renderVars(text, vars) {
   return out.replace(new RegExp(`${sentinel}(cwd|time|date|os)\u0000`, 'g'), (_m, k) => `{${k}}`);
 }
 
-/**
- * 把收集到的文件拼成注入系统提示词的那段文本；一份都没有就回空串。
- * vars 见上面 promptVars：**必须由调用方带上当前会话的 cwd**，否则 {cwd} 会原样留在提示词里。
+/** 将收集到的文件拼成系统提示词片段，没有可用文件时返回空串。
+ * vars 需包含当前会话的 cwd，否则 {cwd} 不会被展开。
  */
 function promptBlock(files, vars) {
   const usable = (files || []).filter((f) => f && f.content);
@@ -200,7 +182,7 @@ function promptBlock(files, vars) {
   return lines.join('\n');
 }
 
-/** 读一份提示词；文件还不存在不算错（编辑器要能开着写第一版） */
+/** 读取提示词文件。文件不存在时返回空内容，供编辑器新建。 */
 function read(file) {
   let exists = false;
   try { exists = fs.existsSync(file) && fs.statSync(file).isFile(); } catch (e) { exists = false; }
@@ -213,7 +195,7 @@ function read(file) {
   }
 }
 
-/** 落盘（原子写：先写 .tmp 再 rename，避免半截文件被下一次读走） */
+/** 原子写入：先写临时文件，再重命名替换，避免读取到未完成的内容。 */
 function write(file, content) {
   const text = String(content == null ? '' : content);
   if (Buffer.byteLength(text, 'utf8') > AGENTS_MD_MAX_BYTES) {

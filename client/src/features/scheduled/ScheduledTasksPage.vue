@@ -65,7 +65,7 @@
       </article>
     </div>
 
-    <KModal :open="modalOpen" :title="form.id ? '编辑定时任务' : '设置定时任务'" width="700px" tall @close="modalOpen = false">
+    <KModal :open="modalOpen" :title="form.id ? '编辑定时任务' : '设置定时任务'" width="700px" tall fit-viewport @close="modalOpen = false">
       <div class="sched-form">
         <label class="field">
           <span>任务名称</span>
@@ -93,8 +93,12 @@
               v-model="form.project_id"
               :items="workspaceItems"
               :disabled="form.exec_mode === 'existing'"
-              width="240px"
+              width="320px"
               searchable
+              search-placeholder="搜索工作区名称或路径"
+              stacked-hints
+              allow-empty
+              aria-label="关联工作区"
               placeholder="默认工作区"
             />
           </div>
@@ -770,6 +774,9 @@ onMounted(() => {
 .sched-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; min-height: 50px; font-size: 12px; color: var(--text); }
 .sched-row + .sched-row { border-top: 1px solid var(--border-soft); }
 .sched-row > span { color: var(--text-2); flex: none; }
+html[data-theme='endfield'] .sched-group .sched-row > span,
+html[data-theme='endfield'] .sched-group .sched-tz { color: #e1dfdf; }
+html[data-theme='endfield'] .sched-group .sched-row.is-disabled > span { color: #d0cece; }
 .sched-row-col { flex-direction: column; align-items: stretch; gap: 8px; }
 .sched-row-col .field-note { margin: 0; }
 .sched-row.is-disabled > span { color: var(--text-3); opacity: 0.65; }

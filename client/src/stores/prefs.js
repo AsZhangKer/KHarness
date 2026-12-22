@@ -1,9 +1,8 @@
 /**
- * 前端要用的界面偏好（存在服务端 settings 表里，换机器/重开窗口都是老样子）。
+ * 界面偏好。数据保存在服务端 settings 表，启动时读取一次，修改时写回。
  *
- * 为什么放服务端而不是 localStorage：这些开关一半影响行为（审批等待、压缩保留条数、提示音），
- * 一半影响消息怎么画（思考展开、长回复折叠、工具折叠）。画消息的组件在渲染最深处，
- * 让它去读 localStorage 会把「设置」拆成两套真相；统一走这里，启动拉一次、改设置时同步。
+ * 这些偏好同时控制交互行为（审批等待、压缩保留条数、提示音）和消息显示（思考展开、长回复折叠、工具折叠）。
+ * 统一从这里读取，避免组件各自维护 localStorage 副本。
  */
 import { reactive } from 'vue';
 import { settingsApi } from '../api';
@@ -21,7 +20,7 @@ const state = reactive({
   longCollapse: false,
   toolCollapse: true,
   sidebarHoverExpand: true,
-  // 全局代理总闸：true = 所有提供商即使勾了「代理」也直连
+  // 禁用模型代理：为 true 时忽略提供商单独配置的代理，不关闭全局系统代理
   proxyDisabled: false,
   // 内置浏览器 UA 形态：'desktop' / 'mobile'（界面开关与 AI 工具共用）
   browserUa: 'desktop',
@@ -40,13 +39,11 @@ const state = reactive({
   repeatBreakOn: false,
   stallGuard: true,
   stallMin: 180,
-  // 工具能力地图：把本轮真正可用的工具压成一览塞进系统提示，防「有工具但想不到用」
+  // 在系统提示中附带可用工具摘要，帮助模型发现当前启用的工具。
   toolMap: true,
   // 本轮工具结果自动落盘（读多文件时把早先的折成摘要腾地方）；默认关
   roundFold: false,
-  /* 开屏加载动画：默认开（他拍的）。注意这一条前端只是「显示 + 写回」，
-     真正决定首帧播不播的是服务端注入（server/index.js 的 indexHtml()）——
-     因为 uiPrefs 是异步拉的，等它回来再决定，最该盖的那段已经过去了。 */
+  // 开屏加载动画。服务端返回 index.html 时决定是否播放，uiPrefs 只负责保存和显示开关状态。
   bootPlate: true,
   pasteAsDocument: true,
   floatingEnabled: false,

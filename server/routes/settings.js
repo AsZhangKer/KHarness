@@ -97,6 +97,13 @@ const SETTING_KEYS = {
   compress_keep_messages: v => { const n = parseInt(v); return Number.isInteger(n) && n >= 0 && n <= 50 ? String(n) : null; },
   // 审批等待时长（秒）：太短会来不及看，太长挂着一轮不放
   approval_timeout_seconds: v => { const n = parseInt(v); return Number.isInteger(n) && n >= 30 && n <= 3600 ? String(n) : null; },
+  approval_model_row_id: v => {
+    if (v === '') return '';
+    if (!['string', 'number'].includes(typeof v) || !/^\d+$/.test(String(v))) return null;
+    const id = Number(v);
+    if (!Number.isSafeInteger(id) || id <= 0) return null;
+    return db.prepare('SELECT id FROM ai_models WHERE id = ? AND COALESCE(disabled, 0) = 0').get(id) ? String(id) : null;
+  },
   // 这三条是给前端看的显示偏好，服务端只管存
   reasoning_default_open: boolSetting,
   long_reply_collapse: boolSetting,

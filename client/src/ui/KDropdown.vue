@@ -58,18 +58,23 @@
               class="k-dd-item"
               :data-i="i"
               :disabled="!!item.disabled"
-              :class="ef
+              :class="[stackedHints && 'k-dd-stacked', ef
                 ? ['mi', { on: isOn(item), danger: item.danger, disabled: item.disabled }]
-                : ['list-item', { on: isOn(item), active: isOn(item), cursor: i === cursor, danger: item.danger, disabled: item.disabled }]"
+                : ['list-item', { on: isOn(item), active: isOn(item), cursor: i === cursor, danger: item.danger, disabled: item.disabled }]]"
               type="button"
               role="option"
               :aria-selected="isOn(item)"
               @mouseenter="cursor = i"
               @click="pick(item)"
             >
-              <span :class="ef ? 'ef-dd__label' : ''">{{ item.label }}</span>
-              <!-- 右侧小字（Git 菜单拿来显示「3 处改动」「领先 2」这类现成信息） -->
-              <span v-if="item.hint" class="k-dd-hint">{{ item.hint }}</span>
+              <span v-if="stackedHints" class="k-dd-stack">
+                <span class="k-dd-stack-label" :title="item.label">{{ item.label }}</span>
+                <span v-if="item.hint" class="k-dd-hint" :title="item.hint">{{ item.hint }}</span>
+              </span>
+              <template v-else>
+                <span :class="ef ? 'ef-dd__label' : ''">{{ item.label }}</span>
+                <span v-if="item.hint" class="k-dd-hint">{{ item.hint }}</span>
+              </template>
               <!-- 勾 = 母本 .mnu .mi .ck（svg.i 那套 stroke=currentColor / stroke-width 2，选中才 display:block）；
                    显示与否由母本 CSS 决定，所以这里不再写 v-if -->
               <svg v-if="ef" class="i ck" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg>
@@ -107,6 +112,7 @@ const props = defineProps({
       普通 4~8 项的菜单不加，免得每次打开先看到一个输入框 */
   searchable: { type: Boolean, default: false },
   searchPlaceholder: { type: String, default: '搜索…' },
+  stackedHints: Boolean,
 });
 const emit = defineEmits(['update:modelValue', 'change', 'open', 'close']);
 // 终末地走母本 .sel/.mnu，其余六套走 .pill-btn/.dropdown-panel —— 两套类名不能同时挂（会互相咬）
@@ -134,7 +140,7 @@ const visibleItems = computed(() => {
   // 否则用户按 OpenRouter 搜不到那一串别名）。
   return props.items.filter((it) => {
     if (!it || it.sep) return false;
-    const hay = `${it.label || ''} ${it.keywords || ''}`.toLowerCase();
+    const hay = `${it.label || ''} ${it.keywords || ''} ${props.stackedHints ? it.hint || '' : ''}`.toLowerCase();
     return hay.includes(kw);
   });
 });
@@ -522,6 +528,18 @@ watch(q, () => {
   font-weight: 400;
   white-space: nowrap;
 }
+.k-dd-menu .k-dd-item.k-dd-stacked { height: auto; min-height: 42px; }
+.k-dd-stack { display: grid; gap: 3px; flex: 1; min-width: 0; }
+.k-dd-stack-label, .k-dd-stack .k-dd-hint {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.k-dd-stack .k-dd-hint { margin-left: 0; }
+.ef-dd__menu .k-dd-stack .k-dd-hint { color: #d0cece; }
+.ef-dd__menu .on .k-dd-stack .k-dd-hint { color: #454444; }
+.k-dd-stacked > i, .k-dd-stacked > svg { flex-shrink: 0; }
 .k-dd-item:disabled,
 .k-dd-item.disabled {
   opacity: .45;
