@@ -26,15 +26,45 @@ export function useSmoothCaret(input, draft, motion) {
     mirror.style.width = `${el.clientWidth}px`; // scrollbar excluded; border is not part of clientWidth
     mirror.style.border = '0';
     mirror.style.whiteSpace = el.wrap === 'off' ? 'pre' : 'pre-wrap';
-    const marker = document.createElement('span');
-    marker.textContent = '\u200b';
     const at = composing ? el.selectionEnd : el.selectionStart;
-    mirror.replaceChildren(el.value.slice(0, at), marker, el.value.slice(at));
+    /* 不能往 mirror 里塞 \u200b 当标记：零宽空格本身是一个断行机会，会让镜像把长英文词/URL
+       在光标处提前拆到第一行，而真实 textarea 仍把整个词放到第二行。表现就是自定义光标在
+       第一行空白处左右移动，实际操作的却是换到第二行的文本。
+       普通位置用单个文本节点 + 折叠 Range 量光标，镜像与 textarea 的换行完全一致；
+       但 Electron 33（Chromium 130）的 Range 在「刚过显式换行符」的位置会返回上一行末尾，
+       导致换行后光标还赖在上一行，敲了几个字才跳下去 —— 这些位置改用不带内容的空 span
+       （空元素不制造断行机会）来定位；Range 返回全零矩形时也退回空 span。 */
+    mirror.replaceChildren();
+    let r;
+    if (!el.value) {
+      const marker = document.createElement('span');
+      marker.textContent = '\u200b';
+      mirror.append(marker);
+      r = marker.getBoundingClientRect();
+    } else if (at > 0 && el.value[at - 1] === '\n') {
+      const marker = document.createElement('span');
+      mirror.replaceChildren(document.createTextNode(el.value.slice(0, at)), marker, document.createTextNode(el.value.slice(at)));
+      r = marker.getBoundingClientRect();
+    } else {
+      const node = document.createTextNode(el.value);
+      mirror.append(node);
+      const range = document.createRange();
+      range.setStart(node, at);
+      range.setEnd(node, at);
+      r = range.getBoundingClientRect();
+      if (!r.width && !r.height && !r.top && !r.left) {
+        const marker = document.createElement('span');
+        mirror.replaceChildren(document.createTextNode(el.value.slice(0, at)), marker, document.createTextNode(el.value.slice(at)));
+        r = marker.getBoundingClientRect();
+      }
+    }
     const origin = mirror.getBoundingClientRect();
-    const r = marker.getBoundingClientRect();
     const line = parseFloat(cs.lineHeight) || r.height || 16;
     const x = r.left - origin.left - el.scrollLeft + el.clientLeft;
-    const y = r.top - origin.top - el.scrollTop + (r.height - line) / 2 + el.clientTop;
+    // 空行（尾随换行后的空 span）rect 高度为 0，此时 r.top 就是该行行盒顶部，不能再居中减半个行高。
+    const y = r.height
+      ? r.top - origin.top - el.scrollTop + (r.height - line) / 2 + el.clientTop
+      : r.top - origin.top - el.scrollTop + el.clientTop;
     position.value = y + line <= el.clientTop || y >= el.clientTop + el.clientHeight || x < 0 || x > el.clientWidth + el.clientLeft
       ? null : { x, y, line };
   }

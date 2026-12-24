@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -19,7 +19,8 @@ const { decideApproval2 } = ai._internal;
 let local, upstream, host, reviewerId, chatModelId, reviewText, tool, toolSent, reviewCalls;
 const listen = app => new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
 const sse = (res, delta) => res.type('text/event-stream').end(`data: ${JSON.stringify({ choices: [{ delta }] })}\n\ndata: [DONE]\n\n`);
-const updateSetting = (key, value) => db.prepare('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)').run(key,value);
+const updateSetting = (key, value) => db.prepare('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)').run(key, value);
+const setAutoLevel = (level) => updateSetting('approval_auto_level', level);
 
 beforeAll(async () => {
   const fake = express();
@@ -27,11 +28,11 @@ beforeAll(async () => {
   fake.post('/v1/chat/completions', (req, res) => {
     if (req.body.model === 'reviewer') {
       reviewCalls.push(req.body);
-      return res.json({ choices: [{ finish_reason:'stop', message: { content: reviewText } }] });
+      return res.json({ choices: [{ finish_reason: 'stop', message: { content: reviewText } }] });
     }
-    if (toolSent) return sse(res, { content:'完成审核测试' });
+    if (toolSent) return sse(res, { content: '完成审核测试' });
     toolSent = true;
-    sse(res, { tool_calls:[{ index:0, id:'call_test', type:'function', function:{ name:tool.name, arguments:JSON.stringify(tool.args) } }] });
+    sse(res, { tool_calls: [{ index: 0, id: 'call_test', type: 'function', function: { name: tool.name, arguments: JSON.stringify(tool.args) } }] });
   });
   upstream = await listen(fake);
   const provider = db.prepare('INSERT INTO ai_providers(name,base_url,api_key) VALUES(?,?,?)')
@@ -40,6 +41,7 @@ beforeAll(async () => {
   chatModelId = Number(model.run(provider.lastInsertRowid, 'main', '主模型', 'native').lastInsertRowid);
   reviewerId = Number(model.run(provider.lastInsertRowid, 'reviewer', '审批模型', 'native').lastInsertRowid);
   updateSetting('approval_mode', 'auto');
+  updateSetting('approval_auto_level', 'default');
   const app = express();
   app.use(express.json());
   app.use('/settings', settings);
@@ -47,24 +49,45 @@ beforeAll(async () => {
   local = await listen(app);
   host = `http://127.0.0.1:${local.address().port}`;
 });
+
+beforeEach(() => {
+  updateSetting('approval_mode', 'auto');
+  updateSetting('approval_auto_level', 'default');
+  updateSetting('approval_model_row_id', String(reviewerId));
+});
+
 afterAll(async () => {
   for (const s of [local, upstream]) if (s) {
     s.closeAllConnections();
     await new Promise(resolve => s.close(resolve));
   }
   db.close();
-  fs.rmSync(home, { recursive:true, force:true });
+  fs.rmSync(home, { recursive: true, force: true });
 });
 
-const json = (url, body, method = 'POST') => fetch(host + url, { method, headers:{'Content-Type':'application/json'}, body:JSON.stringify(body), signal:AbortSignal.timeout(10000) });
-async function run(name, args, review, model = String(reviewerId)) {
+const json = (url, body, method = 'POST') => fetch(host + url, {
+  method,
+  headers: { 'Content-Type': 'application/json' },
+  body: body === undefined ? undefined : JSON.stringify(body),
+  signal: AbortSignal.timeout(10000),
+});
+
+async function run(name, args, review, model = String(reviewerId), opts = {}) {
   tool = { name, args };
   toolSent = false;
   reviewText = review;
   reviewCalls = [];
-  updateSetting('approval_model_row_id', model);
-  const response = await json('/chat', { content:`创建空目录 ${args.path || 'example'}；测试密钥 fixture-secret-key`, agent:true, cwd,
-    model_row_id:chatModelId, approval_mode:'auto', bypass:true });
+  if (opts.level) setAutoLevel(opts.level);
+  if (opts.reviewer !== undefined) updateSetting('approval_model_row_id', opts.reviewer);
+  else updateSetting('approval_model_row_id', model);
+  const response = await json('/chat', {
+    content: opts.content ?? `执行操作 ${args.path || args.command || args.table || args.action || args.handle || 'test'}；测试密钥 fixture-secret-key`,
+    agent: true,
+    cwd,
+    model_row_id: chatModelId,
+    approval_mode: 'auto',
+    bypass: true,
+  });
   expect(response.status).toBe(200);
   const events = [];
   let buffer = '';
@@ -77,7 +100,7 @@ async function run(name, args, review, model = String(reviewerId)) {
       const event = JSON.parse(line.slice(6));
       events.push(event);
       if (event.t === 'approval') {
-        const reply = await json('/chat/approve', { id:event.id, allow:false, chat_id:event.chat_id });
+        const reply = await json('/chat/approve', { id: event.id, allow: !!opts.allowHuman, chat_id: event.chat_id });
         expect(reply.status).toBe(200);
       }
     }
@@ -85,102 +108,192 @@ async function run(name, args, review, model = String(reviewerId)) {
   return events;
 }
 
+const reviewInput = (call) => JSON.parse(call.messages[1].content);
+
 it('仅接受严格结构化裁决和工作区下单个新目录', () => {
   expect(parseReview('{"decision":"approve"}')).toBe('approve');
   expect(parseReview('{"decision":"approve","scope":"always"}')).toBe('human');
   expect(parseReview('```json\n{"decision":"approve"}\n```')).toBe('human');
   for (const leaf of ['..', '../outside', 'parent\\child', 'parent/child', '.git', 'CON', 'a:b', cwd]) {
-    expect(reviewableDirectory('create_dir', {path:leaf}, cwd)).toBeNull();
+    expect(reviewableDirectory('create_dir', { path: leaf }, cwd)).toBeNull();
   }
-  expect(reviewableDirectory('create_dir', {path:'empty-目录'}, cwd)).toEqual({name:'empty-目录',base:cwd});
+  expect(reviewableDirectory('create_dir', { path: 'empty-目录' }, cwd)).toEqual({ name: 'empty-目录', base: cwd });
 });
 
-it('用已配置模型审核，使用脱敏请求、无工具、仅本次批准', async () => {
-  expect((await json('/settings', {approval_model_row_id:reviewerId}, 'PUT')).status).toBe(200);
-  const events = await run('create_dir', {path:'model-approved'}, '{"decision":"approve"}');
-  expect(events.some(e => e.t === 'approval')).toBe(false);
-  expect(events.find(e => e.t === 'tool_result')?.output).toContain('已创建目录');
-  expect(fs.statSync(path.join(cwd,'model-approved')).isDirectory()).toBe(true);
+it('审批模式列表保持原样，自动审批权限等级单独存放在设置里', async () => {
+  const modes = await (await json('/approval-mode', undefined, 'GET')).json();
+  expect(modes.data.modes).toEqual(['default', 'strict', 'auto', 'exempt', 'fullsend']);
+  for (const level of ['strict', 'default', 'exempt', 'fullsend']) {
+    const r = await json('/settings', { approval_auto_level: level }, 'PUT');
+    expect(r.status).toBe(200);
+    expect(db.prepare("SELECT value FROM settings WHERE key='approval_auto_level'").pluck().get()).toBe(level);
+  }
+  expect((await json('/settings', { approval_auto_level: 'everything' }, 'PUT')).status).toBe(400);
+  expect((await json('/settings', { approval_auto_level: '' }, 'PUT')).status).toBe(400);
+});
+
+it('自动审批权限等级按对应模式决定审批范围', () => {
+  const outside = path.join(home, 'outside-policy.txt');
+  const matrix = [
+    ['strict', { writeIn: true, readOutside: true, high: true, scheduled: true, dbReview: false }],
+    ['default', { writeIn: false, readOutside: true, high: true, scheduled: true, dbReview: false }],
+    ['exempt', { writeIn: false, readOutside: true, high: true, scheduled: true, dbReview: false }],
+    ['fullsend', { writeIn: false, readOutside: false, high: false, scheduled: false, dbReview: true }],
+  ];
+  for (const [level, expected] of matrix) {
+    setAutoLevel(level);
+    const writeIn = decideApproval2(null, 'write_file', { path: path.join(cwd, 'matrix.txt'), content: 'x' }, cwd, null, true);
+    expect(writeIn.need, `${level} writeIn`).toBe(expected.writeIn);
+    const readOutside = decideApproval2(null, 'read_file', { path: outside }, cwd, null, true);
+    expect(readOutside.need, `${level} readOutside`).toBe(expected.readOutside);
+    const high = decideApproval2(null, 'screen_capture', {}, cwd, null, true);
+    expect(high.need, `${level} high`).toBe(expected.high);
+    const scheduled = decideApproval2(null, 'scheduled_task', { action: 'list' }, cwd, null, true);
+    expect(scheduled.need, `${level} scheduled`).toBe(expected.scheduled);
+    const db = decideApproval2(null, 'kh_db_read', { table: 'settings' }, cwd, null, true);
+    expect(db).toMatchObject({ need: true, level: 'red', isHigh: true, onceOnly: true, autoReview: expected.dbReview });
+  }
+});
+
+it('严格自动审批：目录仍用脱敏指令+目录名裁决，拒绝/异常/缺模型转人工', async () => {
+  setAutoLevel('strict');
+  const approve = await run('create_dir', { path: 'model-approved' }, '{"decision":"approve"}', String(reviewerId), { level: 'strict' });
+  expect(approve.some(e => e.t === 'approval')).toBe(false);
+  expect(approve.find(e => e.t === 'tool_result')?.output).toContain('已创建目录');
+  expect(fs.statSync(path.join(cwd, 'model-approved')).isDirectory()).toBe(true);
   expect(reviewCalls).toHaveLength(1);
   expect(reviewCalls[0].tools).toBeUndefined();
   expect(reviewCalls[0].stream).toBe(false);
-  const input = JSON.parse(reviewCalls[0].messages[1].content);
+  const input = reviewInput(reviewCalls[0]);
   expect(input.directory).toBe('model-approved');
   expect(input.request).toContain('***REDACTED***');
   expect(input.request).not.toContain('fixture-secret-key');
-});
 
-it('拒绝不执行，异常回包及缺失模型转单次人工审批', async () => {
-  const denied = await run('create_dir', {path:'model-rejected'}, '{"decision":"reject"}');
+  const denied = await run('create_dir', { path: 'model-rejected' }, '{"decision":"reject"}', String(reviewerId), { level: 'strict' });
   expect(denied.find(e => e.t === 'tool_result')?.error).toContain('审批模型拒绝');
-  expect(fs.existsSync(path.join(cwd,'model-rejected'))).toBe(false);
-  const bad = await run('create_dir', {path:'invalid-reply'}, 'yes');
-  expect(bad.find(e => e.t === 'approval')).toMatchObject({ mode:'auto', target:null });
-  expect(fs.existsSync(path.join(cwd,'invalid-reply'))).toBe(false);
-  const missing = await run('create_dir', {path:'missing-reviewer'}, '', '');
-  expect(missing.find(e => e.t === 'approval')).toMatchObject({ target:null });
+  expect(fs.existsSync(path.join(cwd, 'model-rejected'))).toBe(false);
+
+  const bad = await run('create_dir', { path: 'invalid-reply' }, 'yes', String(reviewerId), { level: 'strict' });
+  expect(bad.find(e => e.t === 'approval')).toMatchObject({ mode: 'auto', target: null });
+  expect(fs.existsSync(path.join(cwd, 'invalid-reply'))).toBe(false);
+
+  const missing = await run('create_dir', { path: 'missing-reviewer' }, '', String(reviewerId), { level: 'strict', reviewer: '' });
+  expect(missing.find(e => e.t === 'approval')).toMatchObject({ target: null });
   expect(reviewCalls).toEqual([]);
 });
 
-it('命令审核只给核对建议，不会执行或发出命令原文，敏感系统操作不交模型裁决', async () => {
-  for (const [name, args] of [['run_command',{command:'echo test'}], ['run_background',{command:'echo test'}],
-    ['delete_file',{path:'test.txt'}], ['screen_capture',{}], ['kh_db_read',{}], ['scheduled_task',{action:'delete',id:1}]]) {
-    expect(decideApproval2(null, name, args, cwd, null, true)).toMatchObject({need:true});
-    expect(decideApproval2(null, name, args, cwd, null, true).directory).toBeFalsy();
-  }
-  const events = await run('run_command', {command:'echo NEVER-SEND-COMMAND'}, '{"check":"side_effects"}');
-  expect(events.find(e => e.t === 'approval')).toMatchObject({ target:null, reason:expect.stringContaining('审核参考：核对将发生的更改') });
-  expect(events.find(e => e.t === 'tool_result')?.error).toContain('用户拒绝');
+it('严格自动审批：普通命令由模型批准或拒绝，不明确/缺模型转人工', async () => {
+  const ok = await run('run_command', { command: 'echo AUTO_APPROVED_OK' }, '{"decision":"approve"}', String(reviewerId), { level: 'strict' });
+  expect(ok.some(e => e.t === 'approval')).toBe(false);
+  expect(ok.find(e => e.t === 'tool_result')?.output).toContain('AUTO_APPROVED_OK');
   expect(reviewCalls).toHaveLength(1);
-  expect(JSON.parse(reviewCalls[0].messages[1].content)).toEqual({operation:'command',level:'normal',remote:false,pathProvided:false});
-  expect(JSON.stringify(reviewCalls)).not.toContain('NEVER-SEND-COMMAND');
-  const malformed = await run('run_command', {command:'echo still-manual'}, '{"decision":"approve"}');
-  expect(malformed.find(e => e.t === 'approval').reason).not.toContain('审核参考');
-  const forbidden = await run('scheduled_task', {action:'delete',id:9}, '{"check":"side_effects"}');
-  expect(forbidden.find(e => e.t === 'approval')).toMatchObject({ target:null });
-  expect(reviewCalls).toEqual([]);
-  expect(decideApproval2(null,'read_file',{path:path.join(home,'data','kh.db')},cwd,null,true)).toHaveProperty('denied');
-});
+  const payload = reviewInput(reviewCalls[0]);
+  expect(payload).toMatchObject({ autoLevel: 'strict', tool: 'run_command' });
+  expect(payload.args.command).toContain('AUTO_APPROVED_OK');
+  expect(payload.request).toContain('***REDACTED***');
+  expect(JSON.stringify(payload)).not.toContain('fixture-secret-key');
 
-it('模型只能否决终止命令；approve、无效结果和未配置模型仍走人工审批', async () => {
-  const args = { command: 'taskkill.exe /IM kh-test-fixture-do-not-run.exe' };
-  const denied = await run('run_command', args, '{"decision":"reject"}');
-  expect(denied.find(e => e.t === 'tool_result')?.error).toContain('审批模型判定');
-  expect(denied.some(e => e.t === 'approval' || e.t === 'cmd_running')).toBe(false);
-  expect(reviewCalls).toHaveLength(1);
-  expect(reviewCalls[0].tools).toBeUndefined();
-  expect(JSON.parse(reviewCalls[0].messages[1].content)).toEqual({ command: args.command });
-  for (const verdict of ['{"decision":"approve"}', '{"decision":"human"}', '无效']) {
-    const events = await run('run_command', args, verdict);
-    expect(events.find(e => e.t === 'approval')).toMatchObject({ target:null, level:'red' });
-    expect(events.find(e => e.t === 'tool_result')?.error).toContain('用户拒绝');
-    expect(events.some(e => e.t === 'cmd_running')).toBe(false);
-  }
-  const missing = await run('run_command', args, '', '');
-  expect(missing.find(e => e.t === 'approval')).toMatchObject({ target:null, level:'red' });
+  const denied = await run('run_command', { command: 'echo SHOULD_NOT_RUN' }, '{"decision":"reject"}', String(reviewerId), { level: 'strict' });
+  expect(denied.find(e => e.t === 'tool_result')?.error).toContain('审批模型拒绝');
+  expect(denied.some(e => e.t === 'cmd_running')).toBe(false);
+  expect(denied.some(e => e.t === 'tool_result' && String(e.output || '').includes('SHOULD_NOT_RUN'))).toBe(false);
+
+  const unclear = await run('run_command', { command: 'echo HUMAN_DECIDES' }, '{"decision":"human"}', String(reviewerId), { level: 'strict' });
+  expect(unclear.find(e => e.t === 'approval')).toMatchObject({ target: null, mode: 'auto' });
+  expect(unclear.find(e => e.t === 'approval')?.reason).toContain('未给出明确结论');
+
+  const missing = await run('run_command', { command: 'echo NO_REVIEWER' }, '', String(reviewerId), { level: 'strict', reviewer: '' });
+  expect(missing.find(e => e.t === 'approval')).toMatchObject({ target: null, mode: 'auto' });
   expect(reviewCalls).toEqual([]);
 });
 
-it('明确终止 KHarness 的请求由规则拒绝；数据库查询不送审且单次确认', async () => {
-  const kill = await run('run_command', { command:'taskkill.exe /IM KHarness.exe' }, '{"decision":"approve"}');
-  expect(kill.find(e => e.t === 'tool_result')?.error).toContain('已拒绝');
-  expect(kill.some(e => e.t === 'approval' || e.t === 'cmd_running')).toBe(false);
-  expect(reviewCalls).toEqual([]);
-  const events = await run('kh_db_read', { table:'settings' }, '{"decision":"approve"}');
-  expect(events.find(e => e.t === 'approval')).toMatchObject({ target:null, level:'red' });
-  expect(events.find(e => e.t === 'tool_result')).toMatchObject({ output:null, error:expect.stringContaining('用户拒绝') });
-  expect(reviewCalls).toEqual([]);
-});
-
-it('工作目录外访问和普通工具调用送摘要审核，仍由用户确认', async () => {
+it('普通自动审批：工作目录内普通操作不再打扰审批，越界操作交模型裁决', async () => {
   const outside = path.join(home, 'outside-review-fixture.txt');
-  const events = await run('read_file', { path:outside }, '{"check":"path"}');
-  expect(events.find(e => e.t === 'approval')?.reason).toContain('审核参考：核对目标路径');
-  expect(JSON.parse(reviewCalls[0].messages[1].content)).toMatchObject({ operation:'read_files', outsideCwd:true });
-  expect(JSON.stringify(reviewCalls)).not.toContain('outside-review-fixture');
-  expect(decideApproval2(null, 'read_file', {path:outside}, cwd, home, true)).toMatchObject({ need:true, outsideCwd:true });
-  const tool = await run('memory_write', { name:'fixture', content:'DO-NOT-SEND-FIXTURE' }, '{"check":"side_effects"}');
-  expect(tool.find(e => e.t === 'approval')?.reason).toContain('审核参考');
-  expect(JSON.parse(reviewCalls[0].messages[1].content).operation).toBe('other_tool');
-  expect(JSON.stringify(reviewCalls)).not.toContain('DO-NOT-SEND-FIXTURE');
+  fs.writeFileSync(outside, 'OUTSIDE-REVIEW-CONTENT', 'utf8');
+  setAutoLevel('default');
+  // 普通自动审批下，默认模式本就不需要审批的操作不再调用审批模型。
+  const local = await run('run_command', { command: 'echo LOCAL_NO_REVIEW' }, '{"decision":"reject"}', String(reviewerId), { level: 'default' });
+  expect(local.some(e => e.t === 'approval')).toBe(false);
+  expect(local.find(e => e.t === 'tool_result')?.output).toContain('LOCAL_NO_REVIEW');
+  expect(reviewCalls).toEqual([]);
+
+  const approved = await run('read_file', { path: outside }, '{"decision":"approve"}', String(reviewerId), { level: 'default' });
+  expect(approved.some(e => e.t === 'approval')).toBe(false);
+  expect(approved.find(e => e.t === 'tool_result')?.output).toContain('OUTSIDE-REVIEW-CONTENT');
+  expect(reviewCalls).toHaveLength(1);
+  const payload = reviewInput(reviewCalls[0]);
+  expect(payload).toMatchObject({ autoLevel: 'default', tool: 'read_file' });
+  expect(payload.args.path).toContain('outside-review-fixture');
+  expect(payload.request).toContain('***REDACTED***');
+  expect(JSON.stringify(payload)).not.toContain('fixture-secret-key');
+
+  const rejected = await run('read_file', { path: outside }, '{"decision":"reject"}', String(reviewerId), { level: 'default' });
+  expect(rejected.some(e => e.t === 'approval')).toBe(false);
+  expect(rejected.find(e => e.t === 'tool_result')?.error).toContain('审批模型拒绝');
+
+  const unclear = await run('read_file', { path: outside }, '{"decision":"human"}', String(reviewerId), { level: 'default' });
+  expect(unclear.find(e => e.t === 'approval')).toMatchObject({ target: null, level: 'orange', mode: 'auto' });
+  expect(unclear.find(e => e.t === 'tool_result')?.error).toContain('用户拒绝');
+});
+
+it('宽松自动审批：工作目录内修改自动放行，高权限/定时任务交模型裁决', async () => {
+  setAutoLevel('exempt');
+  const write = await run('write_file', { path: 'loose-free.txt', content: 'ok' }, '{"decision":"reject"}', String(reviewerId), { level: 'exempt' });
+  expect(write.some(e => e.t === 'approval')).toBe(false);
+  expect(write.find(e => e.t === 'tool_result')?.output).toContain('loose-free.txt');
+  expect(reviewCalls).toEqual([]);
+
+  const scheduled = await run('scheduled_task', { action: 'list' }, '{"decision":"approve"}', String(reviewerId), { level: 'exempt' });
+  expect(scheduled.some(e => e.t === 'approval')).toBe(false);
+  expect(reviewCalls).toHaveLength(1);
+  expect(reviewInput(reviewCalls[0])).toMatchObject({ autoLevel: 'exempt', tool: 'scheduled_task' });
+});
+
+it('自动免除审批：数据库只读查询和终止进程交给模型裁决；其他等级仍由人工确认', async () => {
+  setAutoLevel('fullsend');
+  const dbApproved = await run('kh_db_read', { table: 'settings', columns: 'key,value', limit: 5 }, '{"decision":"approve"}', String(reviewerId), { level: 'fullsend' });
+  expect(dbApproved.some(e => e.t === 'approval')).toBe(false);
+  expect(dbApproved.find(e => e.t === 'tool_result')?.output).toContain('approval_mode');
+  expect(reviewCalls).toHaveLength(1);
+  expect(reviewInput(reviewCalls[0])).toMatchObject({ autoLevel: 'fullsend', tool: 'kh_db_read' });
+  expect(reviewInput(reviewCalls[0]).args.table).toBe('settings');
+
+  const dbDenied = await run('kh_db_read', { table: 'settings' }, '{"decision":"reject"}', String(reviewerId), { level: 'fullsend' });
+  expect(dbDenied.find(e => e.t === 'tool_result')?.error).toContain('审批模型拒绝本次数据库查询');
+  expect(dbDenied.some(e => e.t === 'tool_result' && e.output)).toBe(false);
+
+  const dbHuman = await run('kh_db_read', { table: 'settings' }, '{"decision":"human"}', String(reviewerId), { level: 'fullsend' });
+  expect(dbHuman.find(e => e.t === 'approval')).toMatchObject({ target: null, level: 'red', mode: 'auto' });
+
+  const lower = await run('kh_db_read', { table: 'settings' }, '{"decision":"approve"}', String(reviewerId), { level: 'default' });
+  expect(lower.find(e => e.t === 'approval')).toMatchObject({ target: null, level: 'red', mode: 'auto' });
+  expect(reviewCalls).toEqual([]);
+
+  const bgApproved = await run('background_kill', { handle: 'bg-fixture-missing' }, '{"decision":"approve"}', String(reviewerId), { level: 'fullsend' });
+  expect(bgApproved.some(e => e.t === 'approval')).toBe(false);
+  expect(reviewCalls).toHaveLength(1);
+  expect(reviewInput(reviewCalls[0])).toMatchObject({ autoLevel: 'fullsend', tool: 'background_kill' });
+  expect(bgApproved.find(e => e.t === 'tool_result')?.error).toBeTruthy(); // 假 handle 执行失败，但确实已获批执行
+
+  const bgDenied = await run('background_kill', { handle: 'bg-fixture-missing' }, '{"decision":"reject"}', String(reviewerId), { level: 'fullsend' });
+  expect(bgDenied.find(e => e.t === 'tool_result')?.error).toContain('审批模型拒绝终止该后台任务');
+
+  const kill = await run('run_command', { command: 'taskkill.exe /F /IM kh-nonexistent-fixture-12345.exe' }, '{"decision":"approve"}', String(reviewerId), { level: 'fullsend' });
+  expect(kill.some(e => e.t === 'approval')).toBe(false);
+  expect(reviewCalls).toHaveLength(1);
+  expect(reviewInput(reviewCalls[0]).args.command).toContain('kh-nonexistent-fixture-12345.exe');
+
+  const killDenied = await run('run_command', { command: 'taskkill.exe /F /IM kh-nonexistent-fixture-12345.exe' }, '{"decision":"reject"}', String(reviewerId), { level: 'fullsend' });
+  expect(killDenied.find(e => e.t === 'tool_result')?.error).toContain('审批模型拒绝');
+  expect(killDenied.some(e => e.t === 'cmd_running')).toBe(false);
+
+  // 普通自动审批下进程终止仍由人工确认，且审批模型不能放行。
+  const lowerKill = await run('run_command', { command: 'taskkill.exe /F /IM kh-nonexistent-fixture-12345.exe' }, '{"decision":"approve"}', String(reviewerId), { level: 'default' });
+  expect(lowerKill.find(e => e.t === 'approval')).toMatchObject({ target: null, level: 'red', mode: 'auto' });
+
+  // 明确终止 KHarness 自身的命令仍由静态规则直接拒绝。
+  const selfKill = await run('run_command', { command: 'taskkill.exe /F /IM KHarness.exe' }, '{"decision":"approve"}', String(reviewerId), { level: 'fullsend' });
+  expect(selfKill.find(e => e.t === 'tool_result')?.error).toContain('已拒绝');
+  expect(selfKill.some(e => e.t === 'approval' || e.t === 'cmd_running')).toBe(false);
+  expect(reviewCalls).toEqual([]);
 });

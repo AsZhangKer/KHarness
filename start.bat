@@ -3,34 +3,34 @@ title KHarness
 cd /d "%~dp0"
 
 echo ============================================
-echo   KHarness - ±¾µØ AI Harness (Windows)
+echo   KHarness - ï¿½ï¿½ï¿½ï¿½ AI Harness (Windows)
 echo ============================================
 
 where node >nul 2>nul
 if errorlevel 1 (
-  echo [´íÎó] Î´¼ì²âµ½ Node.js£¬ÇëÏÈ°²×° Node.js 20 LTS£ºhttps://nodejs.org/
+  echo [ï¿½ï¿½ï¿½ï¿½] Î´ï¿½ï¿½âµ½ Node.jsï¿½ï¿½ï¿½ï¿½ï¿½È°ï¿½×° Node.js 20 LTSï¿½ï¿½https://nodejs.org/
   pause
   exit /b 1
 )
 
 for /f "delims=" %%v in ('node -v') do set NODEV=%%v
-echo ¼ì²âµ½ Node.js %NODEV%
+echo ï¿½ï¿½âµ½ Node.js %NODEV%
 
 if not exist "server\node_modules\better-sqlite3" (
   echo.
-  echo Ê×´ÎÔËÐÐ£º°²×°ÒÀÀµ²¢¹¹½¨Ç°¶Ë£¨¿ÉÄÜÐèÒª¼¸·ÖÖÓ£©...
+  echo ï¿½×´ï¿½ï¿½ï¿½ï¿½Ð£ï¿½ï¿½ï¿½×°ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ç°ï¿½Ë£ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Òªï¿½ï¿½ï¿½ï¿½ï¿½Ó£ï¿½...
   call npm run setup
   if errorlevel 1 (
-    echo [´íÎó] ÒÀÀµ°²×°Ê§°Ü¡£Èô better-sqlite3 ±àÒë±¨´í£¬Çë°²×° Visual Studio Build Tools ºóÖØÊÔ¡£
+    echo [ï¿½ï¿½ï¿½ï¿½] ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½×°Ê§ï¿½Ü¡ï¿½ï¿½ï¿½ better-sqlite3 ï¿½ï¿½ï¿½ë±¨ï¿½ï¿½ï¿½ï¿½ï¿½ë°²×° Visual Studio Build Tools ï¿½ï¿½ï¿½ï¿½ï¿½Ô¡ï¿½
     pause
     exit /b 1
   )
 ) else if not exist "client\dist\index.html" (
   echo.
-  echo ¹¹½¨Ç°¶Ë...
+  echo ï¿½ï¿½ï¿½ï¿½Ç°ï¿½ï¿½...
   call npm run build
   if errorlevel 1 (
-    echo [´íÎó] Ç°¶Ë¹¹½¨Ê§°Ü
+    echo [ï¿½ï¿½ï¿½ï¿½] Ç°ï¿½Ë¹ï¿½ï¿½ï¿½Ê§ï¿½ï¿½
     pause
     exit /b 1
   )
@@ -38,8 +38,8 @@ if not exist "server\node_modules\better-sqlite3" (
 
 set NODE_ENV=production
 echo.
-echo Æô¶¯·þÎñ£ºhttp://localhost:8317  £¨¾ÖÓòÍø·ÃÎÊ http://±¾»úIP:8317£©
-echo Í£Ö¹·þÎñ£º¹Ø±Õ±¾´°¿Ú»ò°´ Ctrl+C
+echo ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½http://localhost:8317  ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ http://ï¿½ï¿½ï¿½ï¿½IP:8317ï¿½ï¿½
+echo Í£Ö¹ï¿½ï¿½ï¿½ñ£º¹Ø±Õ±ï¿½ï¿½ï¿½ï¿½Ú»ï¿½ Ctrl+C
 echo.
 start "" "http://localhost:8317"
 node server\index.js

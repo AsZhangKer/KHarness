@@ -807,7 +807,7 @@ function guessLang(s) {
   return langFromPath(s?.path || s?.args?.path || s?.args?.new_path || '');
 }
 
-/** 哪些步骤用「转圈点阵」而不是静态图标（压缩进行中） */
+/** 哪些步骤用状态圆环而不是静态图标（压缩进行中） */
 function iconBusy(s) {
   return s && s.type === 'compress' && s.phase === 'start';
 }

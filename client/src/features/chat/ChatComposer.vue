@@ -222,7 +222,7 @@
         :class="ef ? 'ta' : ['ui-chat-input__field', { 'is-grown': taGrown }]"
         ref="ta"
         v-model="draft"
-        rows="3"
+        rows="1"
         :style="{ minHeight: taMin }"
         :placeholder="placeholder"
         :title="'用 / 执行指令，用 @ 引用文件、技能或工具'"
@@ -241,6 +241,21 @@
         <button :class="ef ? 'rnd' : ['icon-btn', 'ui-chat-input__btn']" type="button" title="上传文件" @click="$emit('upload')">
           <i class="fas fa-plus"></i>
         </button>
+        <button
+          :class="[ef ? 'rnd' : ['icon-btn', 'ui-chat-input__btn'], 'voice-btn', { recording: voiceState === 'recording' }]"
+          type="button"
+          :disabled="voiceState === 'starting' || voiceState === 'transcribing'"
+          :title="voiceTitle"
+          :aria-label="voiceTitle"
+          :aria-pressed="voiceState === 'recording'"
+          @click="toggleVoice"
+        >
+          <BusyIcon v-if="voiceState === 'starting' || voiceState === 'transcribing'" :size="13" />
+          <i v-else class="fas" :class="voiceState === 'recording' ? 'fa-stop' : 'fa-microphone'"></i>
+        </button>
+        <span v-if="voiceState === 'recording'" class="voice-live" role="status" aria-live="polite">
+          <i class="voice-dot" aria-hidden="true"></i>{{ formatVoiceTime(voiceElapsed) }}
+        </span>
         <KDropdown
           :items="approvalItems"
           :model-value="approvalMode"
@@ -397,11 +412,14 @@ import ServerOutlineIcon from '../../ui/ServerOutlineIcon.vue';
 import { motionState } from '../../stores/motion';
 import { useSmoothCaret } from '../../ui/useSmoothCaret';
 import { useBarOverflow, rowNeed } from '../../ui/useBarOverflow.js';
-import { aiApi } from '../../api';
+import { aiApi, voiceApi } from '../../api';
 import { uiPrefs } from '../../stores/prefs';
 import { themeState } from '../../stores/theme';
 import { imeKey, isImeComposing } from '../../utils/ime';
 import { imageViewer as iv } from '../../stores/viewer';
+import { toast } from '../../stores/toast';
+import { toastErr } from '../../utils/errText';
+import { createVoiceRecorder, buildVoiceForm, voiceInputError, formatVoiceTime } from '../../utils/voice-input';
 import { txt } from '../../copy';
 
 const props = defineProps({
@@ -477,6 +495,7 @@ const emit = defineEmits([
   'queue-move',
   'queue-update',
   'queue-interject',
+  'open-voice-models',
 ]);
 
 /** 终末地主题下这一整块换成母本 ai/WINDOW/「整体 · hk设计」的 .dock 皮（其余六套主题不动）。 */
@@ -728,7 +747,9 @@ const { position: caretPosition, compose: composeCaret, caretIdle } = useSmoothC
    桌面端每次启动端口都可能变，origin 带端口，localStorage 跟着分家，等于每次回默认。
    0 = 没拖过，用样式里的初始值 56px。                                                        */
 const TA_BASE = 56;
+const TA_BASE_EF = 62;   // 终末地主题 textarea 的设计最小高度
 const TA_MAX = TA_BASE * 5;
+const taBase = computed(() => uiPrefs.state.composerHeight || (ef.value ? TA_BASE_EF : TA_BASE));
 const taDragging = ref(false);
 const taResetting = ref(false);
 let resetTimer;
@@ -736,14 +757,14 @@ let cancelTaDrag;
 function endTaReset() { clearTimeout(resetTimer); taResetting.value = false; }
 function onTaTransition(event) { if (event.propertyName === 'height') endTaReset(); }
 onBeforeUnmount(() => { endTaReset(); cancelTaDrag?.(); });
-const taMin = computed(() => `${uiPrefs.state.composerHeight || TA_BASE}px`);
+const taMin = computed(() => `${taBase.value}px`);
 
 /** 把 textarea 收/放到「不低于用户调过的高度」：内容多时仍按老规矩最多 84px 起自动长 */
 function sizeTa() {
   const el = ta.value;
   if (!el) return;
   if (taResetting.value) return;
-  const base = uiPrefs.state.composerHeight || TA_BASE;
+  const base = taBase.value;
   el.style.height = 'auto';
   el.style.height = `${Math.max(base, Math.min(84, el.scrollHeight))}px`;
 }
@@ -766,7 +787,7 @@ function startTaGrip(e) {
   if (e.button !== 0 || e.detail > 1) return;
   endTaReset();
   cancelTaDrag?.();
-  const from = uiPrefs.state.composerHeight || TA_BASE;
+  const from = taBase.value;
   const startY = e.clientY;
   taDragging.value = true;
   // 拖的是 textarea 边上，不接管光标与选中的话，一路拖会变成一路选字
@@ -796,13 +817,13 @@ function startTaGrip(e) {
 function resetTaHeight() {
   const el = ta.value;
   endTaReset();
-  const oldHeight = el?.getBoundingClientRect().height || TA_BASE;
+  const oldHeight = el?.getBoundingClientRect().height || taBase.value;
   uiPrefs.state.composerHeight = 0;
-  if (el && motionState.on && oldHeight > TA_BASE) {
+  if (el && motionState.on && oldHeight > taBase.value) {
     const oldScroll = el.scrollTop;
-    el.style.minHeight = `${TA_BASE}px`;
-    el.style.height = `${TA_BASE}px`;
-    const target = Math.max(TA_BASE, Math.min(84, el.scrollHeight));
+    el.style.minHeight = `${taBase.value}px`;
+    el.style.height = `${taBase.value}px`;
+    const target = Math.max(taBase.value, Math.min(84, el.scrollHeight));
     el.style.height = `${oldHeight}px`;
     el.scrollTop = oldScroll;
     void el.offsetHeight;
@@ -1119,10 +1140,32 @@ function onKeydown(e) {
       return;
     }
   }
+  if (e.key === 'Enter' && e.shiftKey) {
+    // 自己插入恰好一个换行符：不交给浏览器默认动作，避免输入法/组合键或旧 rows 基线造成多跳一行。
+    e.preventDefault();
+    insertLineBreak();
+    return;
+  }
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
     submit();
   }
+}
+
+function insertLineBreak() {
+  const el = ta.value;
+  const cur = String(draft.value ?? '');
+  const start = el && typeof el.selectionStart === 'number' ? Math.min(el.selectionStart, cur.length) : cur.length;
+  const end = el && typeof el.selectionEnd === 'number' ? Math.min(el.selectionEnd, cur.length) : start;
+  draft.value = `${cur.slice(0, start)}\n${cur.slice(end)}`;
+  nextTick(() => {
+    const box = ta.value;
+    if (!box) return;
+    box.focus();
+    const caret = start + 1;
+    try { box.setSelectionRange(caret, caret); } catch (e) { /* ignore */ }
+    sizeTa();
+  });
 }
 
 function pretty(obj) {
@@ -1142,6 +1185,165 @@ function submit() {
 function focus() {
   ta.value?.focus();
 }
+
+/* ---- 语音输入：点击开始录音，再次点击结束并调用 /audio/transcriptions 转写，文字插入当前光标处 ---- */
+const VOICE_MAX_SECONDS = 300;
+const voiceState = ref('idle'); // idle | starting | recording | transcribing
+const voiceElapsed = ref(0);
+watch(voiceState, () => nextTick(() => remeasureBar()));
+let voiceRec = null;
+let voiceTimer = null;
+let voiceStopping = false;
+let voiceDisposed = false;
+
+const voiceTitle = computed(() => {
+  if (voiceState.value === 'recording') return `录音中 ${formatVoiceTime(voiceElapsed.value)}，点击停止并转写（Esc 取消）`;
+  if (voiceState.value === 'starting') return '正在准备麦克风…';
+  if (voiceState.value === 'transcribing') return '正在转写语音…';
+  return uiPrefs.state.voiceModelId ? '语音输入（点击开始录音）' : '语音输入（未配置语音模型）';
+});
+
+function stopVoiceTimer() {
+  if (voiceTimer) { clearInterval(voiceTimer); voiceTimer = null; }
+}
+
+function startVoiceTimer() {
+  stopVoiceTimer();
+  const startedAt = Date.now();
+  voiceElapsed.value = 0;
+  voiceTimer = setInterval(() => {
+    voiceElapsed.value = Math.floor((Date.now() - startedAt) / 1000);
+    if (voiceElapsed.value >= VOICE_MAX_SECONDS && voiceState.value === 'recording') {
+      toast(`录音已达 ${VOICE_MAX_SECONDS / 60} 分钟，自动结束并转写`, 'info', 3000);
+      finishVoiceRecording();
+    }
+  }, 250);
+}
+
+function cancelVoiceRecording() {
+  if (voiceState.value !== 'recording') return;
+  stopVoiceTimer();
+  try { voiceRec?.cancel(); } catch (e) { /* ignore */ }
+  voiceRec = null;
+  voiceState.value = 'idle';
+  voiceElapsed.value = 0;
+  toast('已取消录音', 'info', 1800);
+}
+
+function onVoiceGlobalKey(e) {
+  if (e.key === 'Escape' && voiceState.value === 'recording') {
+    e.preventDefault();
+    e.stopPropagation();
+    cancelVoiceRecording();
+  }
+}
+
+function insertTranscript(text) {
+  const el = ta.value;
+  const cur = String(draft.value ?? '');
+  const start = el && typeof el.selectionStart === 'number' ? Math.min(el.selectionStart, cur.length) : cur.length;
+  const end = el && typeof el.selectionEnd === 'number' ? Math.min(el.selectionEnd, cur.length) : start;
+  const before = cur.slice(0, start);
+  const after = cur.slice(end);
+  const lead = before && !/\s$/.test(before) ? ' ' : '';
+  const tail = after && !/^\s/.test(after) ? ' ' : '';
+  const inserted = `${lead}${text}${tail}`;
+  draft.value = before + inserted + after;
+  nextTick(() => {
+    const box = ta.value;
+    if (!box) return;
+    box.focus();
+    const caret = before.length + inserted.length;
+    try { box.setSelectionRange(caret, caret); } catch (e) { /* ignore */ }
+    sizeTa();
+  });
+}
+
+async function toggleVoice() {
+  if (voiceState.value === 'recording') {
+    await finishVoiceRecording();
+    return;
+  }
+  if (voiceState.value !== 'idle') return;
+  if (!uiPrefs.state.loaded) await uiPrefs.load();
+  if (!uiPrefs.state.voiceModelId) {
+    toast('还没有配置语音模型，请先在「模型 → 语音」添加并设为默认', 'warn', 4000);
+    emit('open-voice-models');
+    return;
+  }
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+    toast(voiceInputError({ code: 'unsupported' }), 'error', 5000);
+    return;
+  }
+  voiceState.value = 'starting';
+  const rec = createVoiceRecorder();
+  voiceRec = rec;
+  try {
+    await rec.start();
+    if (voiceDisposed) { rec.cancel(); voiceRec = null; return; }
+    voiceState.value = 'recording';
+    startVoiceTimer();
+  } catch (e) {
+    if (voiceRec === rec) voiceRec = null;
+    if (!voiceDisposed) {
+      voiceState.value = 'idle';
+      toast(voiceInputError(e), 'error', 5000);
+    }
+  }
+}
+
+async function finishVoiceRecording() {
+  if (!voiceRec || voiceStopping) return;
+  voiceStopping = true;
+  const rec = voiceRec;
+  voiceRec = null;
+  stopVoiceTimer();
+  voiceState.value = 'transcribing';
+  let blob;
+  try {
+    blob = await rec.stop();
+  } catch (e) {
+    if (!voiceDisposed) {
+      voiceState.value = 'idle';
+      voiceElapsed.value = 0;
+      toast(voiceInputError(e), 'error', 5000);
+    }
+    voiceStopping = false;
+    return;
+  }
+  if (voiceDisposed) { voiceStopping = false; return; }
+  if (!blob || blob.size < 512) {
+    voiceState.value = 'idle';
+    voiceElapsed.value = 0;
+    voiceStopping = false;
+    toast('录音太短，请再试一次', 'warn', 2500);
+    return;
+  }
+  try {
+    const res = await voiceApi.transcribe(buildVoiceForm(blob));
+    if (voiceDisposed) return;
+    const text = String(res?.text ?? '').trim();
+    if (!text) toast('没有识别到语音内容', 'warn', 3000);
+    else insertTranscript(text);
+  } catch (e) {
+    if (!voiceDisposed) toastErr(e, '语音转写失败');
+  } finally {
+    voiceStopping = false;
+    if (!voiceDisposed) {
+      voiceState.value = 'idle';
+      voiceElapsed.value = 0;
+    }
+  }
+}
+
+onMounted(() => window.addEventListener('keydown', onVoiceGlobalKey, true));
+onUnmounted(() => {
+  window.removeEventListener('keydown', onVoiceGlobalKey, true);
+  voiceDisposed = true;
+  stopVoiceTimer();
+  try { voiceRec?.cancel(); } catch (e) { /* ignore */ }
+  voiceRec = null;
+});
 
 function insertReferences(text) {
   const el = ta.value;
@@ -1294,6 +1496,31 @@ textarea::placeholder { color: var(--text-3); }
 }
 .bar.tight { gap:4px; flex-wrap:nowrap; }
 .bar > * { flex:0 0 auto; min-width:0; }
+.voice-btn.recording {
+  color: var(--danger, #e5484d);
+  background: color-mix(in srgb, var(--danger, #e5484d) 14%, transparent);
+}
+.voice-btn:disabled { opacity: .6; cursor: wait; }
+.voice-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--danger, #e5484d);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.voice-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: voice-rec-dot 1s ease-in-out infinite;
+}
+@keyframes voice-rec-dot { 50% { opacity: .25; } }
+html[data-motion='off'] .voice-dot { animation: none; }
+.bar.ultra-tight .voice-live { display: none; }
+:global(:root[data-theme='endfield']) .voice-btn.recording { color: #c83232; background: #c8323220; }
 .bar .k-dropdown { min-width:0; }
 .bar .model-seg { flex:0 1 auto; }
 .model-seg > .k-dropdown { flex:1 1 auto; }

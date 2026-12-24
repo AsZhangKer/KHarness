@@ -3,7 +3,7 @@ const { execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const CHROME = 'C:/Program Files/Google/Chrome/Application/chrome.exe';
-const DIST = path.resolve(__dirname, '../../client/dist') + path.sep;
+const DIST = 'D:/projects/kharness/client/dist/';
 fs.copyFileSync(path.join(__dirname, 'ef_probe_v20.html'), DIST + '_p20' + Date.now() + '.html');
 const file = fs.readdirSync(DIST).filter((f) => /^_p20\d+\.html$/.test(f)).sort().pop();
 const URL = 'http://127.0.0.1:8421/' + file;

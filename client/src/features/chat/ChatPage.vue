@@ -278,6 +278,7 @@
         :models="composerModels"
         :current-model-id="store.currentModel.value?.id"
         @open-models="store.state.modelPicker = true"
+        @open-voice-models="router.push('/voice')"
         :thinking-level="store.state.thinkingLevel"
         :thinking-levels="thinkingLevels"
         :git-branch="gitBranch"
@@ -1922,9 +1923,34 @@ async function onGitAction(action) {
   }
 }
 
+function clearGit() {
+  gitBranch.value = '';
+  gitBranches.value = [];
+  gitRemoteBranches.value = [];
+  gitDirty.value = 0;
+  gitAhead.value = 0;
+  gitBehind.value = 0;
+  gitOk.value = false;
+}
+
+let gitSeq = 0;
+let gitKey = '';
 async function loadGit() {
+  const seq = ++gitSeq;
+  const chatId = store.state.chatId || null;
+  const cwd = store.state.cwd || '';
+  const key = `${chatId || ''}|${cwd}`;
+  // 换了会话/目录先收掉旧下拉，再发新请求：避免切换瞬间还挂着上一条会话的 Git 状态。
+  if (key !== gitKey) {
+    gitKey = key;
+    clearGit();
+  }
+  // 没有工作目录（例如旧自由会话）不去问服务端：服务端会退回自己的 process.cwd()，可能误报成仓库。
+  if (!cwd) return;
   try {
-    const info = await aiApi.gitStatus({ path: store.state.cwd || undefined, chat_id: store.state.chatId || undefined });
+    const info = await aiApi.gitStatus({ path: cwd, chat_id: chatId || undefined });
+    if (seq !== gitSeq) return;   // 迟到的上一条会话响应不能覆盖当前会话
+    if (key !== `${store.state.chatId || ''}|${store.state.cwd || ''}`) return;
     gitBranch.value = info?.branch || '';
     gitBranches.value = info?.branches || [];
     gitRemoteBranches.value = info?.remote_branches || [];
@@ -1933,13 +1959,8 @@ async function loadGit() {
     gitBehind.value = Number(info?.behind) || 0;
     gitOk.value = !!(info?.is_repo && info?.branch);
   } catch {
-    gitBranch.value = '';
-    gitBranches.value = [];
-    gitRemoteBranches.value = [];
-    gitDirty.value = 0;
-    gitAhead.value = 0;
-    gitBehind.value = 0;
-    gitOk.value = false;
+    if (seq !== gitSeq) return;
+    clearGit();
   }
 }
 
@@ -1953,8 +1974,7 @@ const gitOk = ref(false);
 // 切会话/切项目都要重读：cwd 变了仓库就变了。另外切回窗口时也刷一次 ——
 // 用户很可能刚在外部终端里提交/切过分支，界面不该一直显示旧状态。
 function onWinFocus() { if (gitOk.value) loadGit(); }
-watch(() => store.state.cwd, loadGit, { immediate: true });
-watch(() => store.state.chatId, loadGit);
+watch(() => [store.state.chatId, store.state.cwd], loadGit, { immediate: true });
 onMounted(() => window.addEventListener('focus', onWinFocus));
 onUnmounted(() => window.removeEventListener('focus', onWinFocus));
 

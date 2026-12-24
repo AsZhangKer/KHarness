@@ -31,7 +31,7 @@ notepad "$env:USERPROFILE\.kharness\AGENTS.md"
 全局文件和项目目录文件分别注入，顺序为全局在前、较近的目录在后。例如：
 
 ```text
-<<AGENTS.md：全局（C:\Users\Example\.kharness\AGENTS.md）>>
+<<AGENTS.md：全局（C:\Users\<用户名>\.kharness\AGENTS.md）>>
 ...全局文件内容...
 
 <<AGENTS.md：项目（D:\projects\demo\AGENTS.md）>>

@@ -20,7 +20,7 @@ beforeAll(() => {
   projectId = Number(db.prepare("INSERT INTO projects (name, root_path) VALUES ('项目A', ?)").run(T).lastInsertRowid);
   chatId = Number(db.prepare("INSERT INTO ai_chats (user_id, model_row_id, title, project_id, thinking_level) VALUES (1, ?, '项目会话', ?, 'high')").run(modelId, projectId).lastInsertRowid);
   // 远程连接 + 远程项目 + 远程会话
-  const hostId = Number(db.prepare("INSERT INTO ai_remote_hosts (name, host, port, username, auth, secret, default_cwd, home) VALUES ('远端机', '10.0.0.5', 2222, 'dev', 'password', 'x', '/srv/app', '/home/dev')").run().lastInsertRowid);
+  const hostId = Number(db.prepare("INSERT INTO ai_remote_hosts (name, host, port, username, auth, secret, default_cwd, home) VALUES ('远端机', '203.0.113.5', 2222, 'dev', 'password', 'x', '/srv/app', '/home/dev')").run().lastInsertRowid);
   remoteProjectId = Number(db.prepare("INSERT INTO projects (name, root_path, remote_id) VALUES ('远端项目', '/srv/app', ?)").run(hostId).lastInsertRowid);
   remoteChatId = Number(db.prepare("INSERT INTO ai_chats (user_id, model_row_id, title, project_id, cwd, thinking_level, remote_id) VALUES (1, ?, '远端项目会话', ?, '/srv/app', 'medium', ?)").run(modelId, remoteProjectId, hostId).lastInsertRowid);
   remoteHostId = hostId;
@@ -80,7 +80,7 @@ describe('定时任务存储与 Agent 工具', () => {
     expect(rc.project_name).toBe('远端项目');
     expect(rc.effective_remote_id).toBe(remoteHostId);
     expect(rc.remote_host_name).toBe('远端机');
-    expect(rc.remote_host).toBe('10.0.0.5');
+    expect(rc.remote_host).toBe('203.0.113.5');
 
     const existing = store.createTask({
       name: '远端会话任务', prompt: '在远端跑', schedule_type: 'daily', time_of_day: '09:00',
@@ -89,7 +89,7 @@ describe('定时任务存储与 Agent 工具', () => {
     expect(existing.error).toBeUndefined();
     expect(existing.task.remote_id).toBe(remoteHostId);
     expect(existing.task.remote_host_name).toBe('远端机');
-    expect(existing.task.remote_host_addr).toBe('10.0.0.5:2222');
+    expect(existing.task.remote_host_addr).toBe('203.0.113.5:2222');
     expect(existing.task.project_id).toBe(remoteProjectId);
     expect(existing.task.project_name).toBe('远端项目');
 
@@ -135,7 +135,7 @@ describe('定时任务存储与 Agent 工具', () => {
 
   it('审批接线：定时任务工具除 fullsend 外必须审批，且排在白名单放行之前', () => {
     const src = fs.readFileSync(path.resolve(__dirname, '../routes/ai.js'), 'utf8');
-    const full = src.indexOf("if (mode === 'fullsend') return");
+    const full = src.indexOf("if (policy === 'fullsend') return");
     const mandatory = src.indexOf("if (name === 'scheduled_task')");
     const white = src.indexOf('if (whiteAllowed) return');
     expect(full).toBeGreaterThan(0);

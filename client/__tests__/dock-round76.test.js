@@ -76,7 +76,7 @@ const DONE = { id: 'sa-done-1', name: '查打包慢', status: 'done', running: f
 
 const HISTORY = [{
   tool: 'edit_file',
-  path: 'C:\\Users\\Admin\\project\\src\\long\\nested\\dir\\config.js',
+  path: 'C:\\Users\\<用户名>\\project\\src\\long\\nested\\dir\\config.js',
   undo_id: 'u1',
   undone: false,
   diff: [
@@ -99,6 +99,33 @@ beforeEach(() => {
 afterEach(() => {
   while (alive.length) { try { alive.pop()(); } catch (e) { /* 已卸 */ } }
   document.body.innerHTML = '';
+});
+
+it('切页面卸载后重新挂回仍保持上次打开的面板', async () => {
+  localStorage.removeItem('kh.dock.tab');
+  localStorage.setItem('kh.dock.tabs', JSON.stringify(['plan', 'bg', 'usage']));
+  localStorage.setItem('kh.dock.tabs.cu_backfilled', '1');
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const app = createApp({ render: () => h(ChatDock, { tasks: [], history: [] }) });
+  app.mount(host);
+  await nextTick();
+  host.querySelector('.dock-tabs button[title="后台"]').click();
+  await nextTick();
+  expect(localStorage.getItem('kh.dock.tab')).toBe('bg');
+  app.unmount();
+  host.remove();
+
+  const host2 = document.createElement('div');
+  document.body.appendChild(host2);
+  const app2 = createApp({ render: () => h(ChatDock, { tasks: [], history: [] }) });
+  app2.mount(host2);
+  await nextTick();
+  expect(host2.querySelector('.dock-tabs button.is-active')?.title).toBe('后台');
+  expect(host2.querySelector('.dock-panel.is-active h4')?.textContent).toContain('后台任务');
+  app2.unmount();
+  host2.remove();
+  localStorage.removeItem('kh.dock.tab');
 });
 
 it('旧偏好中的文件页不会出现在标签条或右键菜单，仍可切换其他页', async () => {
@@ -230,7 +257,7 @@ describe('右栏修改历史卡片', () => {
     const path = dock.host.querySelector('.hist-path');
     expect(name.textContent).toBe('config.js');
     expect(name.textContent).not.toContain('\\');
-    expect(path.textContent).toBe('C:\\Users\\Admin\\project\\src\\long\\nested\\dir\\config.js');
+    expect(path.textContent).toBe('C:\\Users\\<用户名>\\project\\src\\long\\nested\\dir\\config.js');
   });
 
   it('「展开」改成了「审阅」，行里没有撤销那颗键（撤销在弹窗里）', async () => {

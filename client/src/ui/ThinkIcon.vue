@@ -51,7 +51,7 @@ import { computed } from 'vue';
  * 思考图标（用户 2026-12-10 指定的花形 Lottie 静态形状）。
  * 母本里 fill/stroke 写死成 rgb(15,17,20)（深灰），在深色主题上等于看不见 ——
  * 这里统一换成 currentColor，深浅主题都跟着文字颜色走。
- * spin=true（正在思考）时缓慢自转，和「执行中」那种快速点阵环区分开。
+ * spin=true（正在思考）时缓慢自转，和「执行中」的伸缩圆环区分开。
  */
 const props = defineProps({
   size: { type: [Number, String], default: 14 },

@@ -104,6 +104,17 @@ const SETTING_KEYS = {
     if (!Number.isSafeInteger(id) || id <= 0) return null;
     return db.prepare('SELECT id FROM ai_models WHERE id = ? AND COALESCE(disabled, 0) = 0').get(id) ? String(id) : null;
   },
+  approval_auto_level: v => {
+    const level = String(v || '').trim();
+    return ['strict', 'default', 'exempt', 'fullsend'].includes(level) ? level : null;
+  },
+  voice_model_row_id: v => {
+    if (v === '') return '';
+    if (!['string', 'number'].includes(typeof v) || !/^\d+$/.test(String(v))) return null;
+    const id = Number(v);
+    if (!Number.isSafeInteger(id) || id <= 0) return null;
+    return db.prepare('SELECT id FROM ai_voice_models WHERE id = ?').get(id) ? String(id) : null;
+  },
   // 这三条是给前端看的显示偏好，服务端只管存
   reasoning_default_open: boolSetting,
   long_reply_collapse: boolSetting,

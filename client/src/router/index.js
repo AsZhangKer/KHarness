@@ -19,6 +19,11 @@ const routes = [
   },
   { path: '/admin-models', redirect: '/models/manage' },
   {
+    path: '/voice',
+    name: 'VoiceModels',
+    component: () => import('../features/voice/VoiceModelsPage.vue'),
+  },
+  {
     path: '/control',
     name: 'Control',
     component: () => import('../features/control/ControlPage.vue'),

@@ -92,6 +92,21 @@ function createSchema() {
       FOREIGN KEY (model_row_id) REFERENCES ai_models(id) ON DELETE CASCADE
     );
 
+    -- 语音模型（/v1/audio/transcriptions 兼容）：独立于对话模型，供输入框语音转文字使用
+    CREATE TABLE IF NOT EXISTS ai_voice_models (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      base_url TEXT NOT NULL,
+      api_key TEXT NOT NULL,
+      model_id TEXT NOT NULL,
+      language TEXT NOT NULL DEFAULT '',
+      prompt TEXT NOT NULL DEFAULT '',
+      proxy_enabled INTEGER NOT NULL DEFAULT 0,
+      proxy_host TEXT NOT NULL DEFAULT '',
+      proxy_port INTEGER NOT NULL DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
     -- 项目：一个项目绑定一个工作目录（root_path），其下可挂多个会话
     CREATE TABLE IF NOT EXISTS projects (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -472,8 +487,8 @@ const DATA_FIXUPS = [
   /* 2026-12-10 撤掉这条：它每次启动都在改模型的「可用/异常」状态，
      而用户的口径是「只有模型列表里手动测试才能改状态」。
      历史数据保持原样，打开模型页看到的就是当初测出来的结果。 */
-  // 早期回合级 cwd 校验借用了本机 fs.statSync：远程会话的 '/home/example' 在 Windows 上被看成
-  // 'D:\home\ker' → 判「目录不存在」→ 掉回本机默认目录并写回库里，之后每条远端命令的 cd 前置都失败。
+  // 早期回合级 cwd 校验借用了本机 fs.statSync：远程会话的 '/home/user' 在 Windows 上被看成
+  // 'D:\home\user' → 判「目录不存在」→ 掉回本机默认目录并写回库里，之后每条远端命令的 cd 前置都失败。
   // 这里按「远端项目根 → 连接起始目录 → 家目录」重填；判据是首字符不是 '/'（含空串与盘符路径）。
   "UPDATE ai_chats SET cwd = COALESCE(" +
   "(SELECT CASE WHEN substr(p.root_path,1,1)='/' THEN p.root_path END FROM projects p WHERE p.id = ai_chats.project_id)," +

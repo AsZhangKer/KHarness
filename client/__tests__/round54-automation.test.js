@@ -32,7 +32,7 @@ describe('1.5.54 定时任务增强、Agent 工具、远程连接入口与 tok/s
   it('定时任务工具在非免除审批模式下强制审批', () => {
     expect(ai).toContain("if (name === 'scheduled_task')");
     expect(ai).toContain('除「免除审批」模式外都需要你确认');
-    const full = ai.indexOf("if (mode === 'fullsend') return");
+    const full = ai.indexOf("if (policy === 'fullsend') return");
     const mandatory = ai.indexOf("if (name === 'scheduled_task')");
     expect(mandatory).toBeGreaterThan(full);
   });

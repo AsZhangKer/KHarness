@@ -346,6 +346,8 @@ const ALL_TABS = [
 // 默认显示：计划任务 / 后台任务 / 电脑操作 / 子智能体 / 用量信息（修改历史默认不摆出来，右键标签条可勾）
 const DEFAULT_SHOWN = ['plan', 'bg', 'cu', 'agents', 'usage'];
 const SHOWN_KEY = 'kh.dock.tabs';
+// 当前打开的是哪一栏：切页面（ChatDock 卸载再挂回）后保持原标签，不回到第一栏「计划」。
+const TAB_KEY = 'kh.dock.tab';
 // 「电脑」是后加的一页：老清单里没有它，光靠 DEFAULT_SHOWN 对已经有存档的人没用。
 // 补一次之后就记个标记，免得用户手动关掉后每次进来又被塞回去。
 const CU_BACKFILL_KEY = 'kh.dock.tabs.cu_backfilled';
@@ -415,7 +417,19 @@ function resetTabsShown() {
   tabsMenu.value = false;
 }
 
-const tab = ref(shownTabs.value[0] || 'plan');
+function loadActiveTab(shown) {
+  try {
+    const saved = localStorage.getItem(TAB_KEY) || '';
+    if (saved && shown.includes(saved)) return saved;
+  } catch (e) { /* 隐私模式下读不到就用第一栏 */ }
+  return shown[0] || 'plan';
+}
+
+const tab = ref(loadActiveTab(shownTabs.value));
+watch(tab, (v) => {
+  if (!v) return;
+  try { localStorage.setItem(TAB_KEY, v); } catch (e) { /* 写不进去不影响本次使用 */ }
+}, { immediate: true });
 
 /**
  * 右栏按需渲染：面板第一次被切到时才建，之后切走只隐藏（保留滚动位置、展开状态、输入内容）。
@@ -727,7 +741,7 @@ function taskStatusLabel(s) {
 function taskIcon(status) {
   return {
     pending: 'fas fa-circle',
-    doing: 'fas fa-circle',   // 实际渲染用 BusyIcon（会转的点阵环），这里只是兜底
+    doing: 'fas fa-circle',   // 实际渲染用 BusyIcon 伸缩圆环，这里只是兜底
     done: 'fas fa-circle-check',
     failed: 'fas fa-circle-xmark',
   }[status] || 'fas fa-circle';

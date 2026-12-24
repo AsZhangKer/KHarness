@@ -16,6 +16,8 @@ const state = reactive({
   volume: 1,      // 默认 100%（上限 200%，见设置页音量滑块）
   compressKeep: 2,
   approvalTimeout: 180,
+  // 默认语音输入模型（模型 → 语音 中注册的 ai_voice_models.id）；空 = 未配置
+  voiceModelId: '',
   reasonOpen: false,
   longCollapse: false,
   toolCollapse: true,
@@ -78,6 +80,7 @@ function apply(s) {
   state.volume = Math.min(2, Math.max(0, num(s.sound_volume, state.volume)));
   state.compressKeep = num(s.compress_keep_messages, state.compressKeep);
   state.approvalTimeout = num(s.approval_timeout_seconds, state.approvalTimeout);
+  state.voiceModelId = /^\d+$/.test(String(s.voice_model_row_id ?? '')) ? String(s.voice_model_row_id) : '';
   state.reasonOpen = bool(s.reasoning_default_open, state.reasonOpen);
   state.longCollapse = bool(s.long_reply_collapse, state.longCollapse);
   state.toolCollapse = bool(s.tool_call_collapse, state.toolCollapse);
@@ -132,7 +135,7 @@ async function load(force = false) {
 /** 保存并即时生效（先改本地、界面马上动；写库失败就回服务端重读一次，回到真实值） */
 const FIELD_TO_KEY = {
   sound: 'sound_enabled', volume: 'sound_volume', compressKeep: 'compress_keep_messages',
-  approvalTimeout: 'approval_timeout_seconds', reasonOpen: 'reasoning_default_open',
+  approvalTimeout: 'approval_timeout_seconds', voiceModelId: 'voice_model_row_id', reasonOpen: 'reasoning_default_open',
   longCollapse: 'long_reply_collapse', toolCollapse: 'tool_call_collapse',
   sidebarHoverExpand: 'sidebar_hover_expand',
   proxyDisabled: 'proxy_disabled',

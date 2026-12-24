@@ -370,7 +370,7 @@
       <div class="grid-2">
         <KInput v-model="permTestForm.tool" label="工具名" block placeholder="输入工具名" />
         <KInput v-model="permTestForm.command" label="命令行" block placeholder="输入命令" />
-        <KInput v-model="permTestForm.paths" :label="txt('settings.perm.testPaths')" block placeholder="D:\projects\example" />
+        <KInput v-model="permTestForm.paths" :label="txt('settings.perm.testPaths')" block placeholder="D:\projects\my-project" />
         <KInput v-model="permTestForm.text" label="关键词文本" block />
       </div>
       <button class="btn" type="button" @click="runPermTest">{{ txt('settings.perm.testRun') }}</button>

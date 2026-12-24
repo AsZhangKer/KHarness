@@ -123,6 +123,8 @@ app.use('/api/debug', require('./routes/debug'));
 app.use('/api/scheduled', require('./routes/scheduled'));
 // API 中转配置（实际 /v1 服务由 utils/relay 单独监听全局端口）
 app.use('/api/relay', require('./routes/relay'));
+// 模型 → 语音：语音模型注册与输入框转写（独立于对话模型）
+app.use('/api/voice', require('./routes/voice'));
 
 // 远程主机（SSH/SFTP）挂在更具体的前缀上，必须先于 /api/ai 注册，否则会被主路由吃掉
 app.use('/api/ai/remote', require('./routes/remote'));

@@ -324,4 +324,14 @@ export const settingsApi = {
   lanbridge: () => http.get('/settings/lanbridge').then(pick),
 };
 
-export default { aiApi, settingsApi };
+export const voiceApi = {
+  getModels: () => http.get('/voice/models').then(pick),
+  createModel: (b) => http.post('/voice/models', b).then(pick),
+  updateModel: (id, b) => http.put(`/voice/models/${id}`, b).then(pick),
+  deleteModel: (id) => http.delete(`/voice/models/${id}`).then(pick),
+  setDefault: (id) => http.post(`/voice/models/${id}/default`, {}).then(pick),
+  testModel: (id) => http.post(`/voice/models/${id}/test`, {}, { timeout: 70000 }).then(pick),
+  transcribe: (form) => http.post('/voice/transcribe', form, { timeout: 200000, silent: true }).then(pick),
+};
+
+export default { aiApi, settingsApi, voiceApi };
