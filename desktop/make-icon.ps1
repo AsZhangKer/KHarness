@@ -5,8 +5,9 @@
 # mangles non-ASCII comments in ways that break the script.
 Add-Type -AssemblyName System.Drawing
 
-$src = 'D:\projects\kharness\build\icon.png'
-$out = 'D:\projects\kharness\build\icon.ico'
+$root = Split-Path -Parent $PSScriptRoot
+$src = Join-Path $root 'build\icon.png'
+$out = Join-Path $root 'build\icon.ico'
 $sizes = @(16, 32, 48, 256)
 
 $orig = [System.Drawing.Image]::FromFile($src)

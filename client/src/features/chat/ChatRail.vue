@@ -7,7 +7,6 @@
     <!-- 收起时栏内内容整体让位，只剩这颗把手（和右栏 .dock / .dock-inner 同一套做法） -->
     <div v-show="!collapsed || peek || drawerOpen" class="rail-inner">
       <div class="brand">
-        <img src="/icon.png" alt="" />
         <strong>KHarness</strong>
       </div>
 
@@ -733,7 +732,6 @@ function onCatDragEnd() {
   gap: 8px;
   padding: 14px 14px 10px;
 }
-.brand img { width: 22px; height: 22px; border-radius: 6px; }
 .brand strong { font-size: 13px; }
 .tag {
   margin-left: auto;

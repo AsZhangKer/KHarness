@@ -3,7 +3,6 @@
        浏览器里访问 8317 时整条不渲染，页面布局跟以前一模一样。 -->
   <header v-if="show" ref="barEl" class="kh-winbar" @contextmenu.prevent>
     <div class="wb-brand">
-      <img src="/icon.png" alt="" />
       <strong>KHarness</strong>
     </div>
 
@@ -256,7 +255,6 @@ onBeforeUnmount(() => {
   gap: 7px;
   padding: 0 4px 0 11px;
 }
-.wb-brand img { width: 16px; height: 16px; border-radius: 4px; }
 .wb-brand strong { font-size: 12.5px; font-weight: 650; letter-spacing: 0.02em; }
 .wb-tag {
   font-size: 10px;

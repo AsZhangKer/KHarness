@@ -4,7 +4,6 @@
       <!-- 跟着选中项滑的高亮胶囊：和设置页标签页同一套动效 -->
       <span class="nav-pill" :style="navPillStyle"></span>
       <div class="brand">
-        <img src="/icon.png" alt="" />
         <span>KHarness</span>
       </div>
       <!-- 二级页（模型/控制台/用量/设置）左上角统一是「返回」，点了回主页聊天；
@@ -165,7 +164,6 @@ function goBack() {
   font-weight: 650;
   letter-spacing: 0.02em;
 }
-.brand img { width: 22px; height: 22px; border-radius: 6px; }
 .group-label {
   font-size: 11px;
   color: var(--text-3);
