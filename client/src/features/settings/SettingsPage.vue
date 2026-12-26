@@ -810,6 +810,7 @@
         <span class="muted">大小</span>
         <span>{{ dbInfo.bytes ? (dbInfo.bytes / 1024 / 1024).toFixed(2) + ' MB' : '—' }}
           <span v-if="dbInfo.counts" class="muted">（{{ Object.entries(dbInfo.counts).map(([k, v]) => k + ' ' + v).join('，') }}）</span>
+          <button class="btn sm" type="button" :disabled="countingDb" @click="readDbCounts">{{ countingDb ? '统计中…' : dbInfo.counts ? '刷新统计' : '查看统计' }}</button>
         </span>
       </div>
       <div v-if="dbInfo.pending" class="row">
@@ -954,7 +955,7 @@ function applyQueryTab() {
   const next = tabAliases[q] || q;
   if (tabs.some((t) => t.id === next)) tab.value = next;
 }
-watch(() => route?.query?.tab, applyQueryTab);
+watch(() => route?.query?.tab, applyQueryTab, { immediate: true });
 
 /* 设置搜索。索引从已挂载的 DOM 生成，不维护第二份清单。
    每个条目记录控件文字（前 80 字）、标题和所属分区，搜索时同时匹配这些字段。 */
@@ -1584,9 +1585,10 @@ function loadOnce(key, loader) {
 }
 
 function loadSection(id) {
+  if (id === 'chat') return Promise.all([loadOnce('Shell 设置', loadShell), loadOnce('上游设置', loadUpstream)]);
   if (id === 'privacy') return Promise.all([loadOnce('安全设置', loadSecurity), loadOnce('数据目录', loadLoc), loadOnce('数据库信息', () => loadDbInfo(true))]);
   if (id === 'environment') return Promise.all([loadOnce('审批模式', loadApprovalMode), loadOnce('系统提示词', loadGlobalPrompt)]);
-  if (id === 'network') return loadOnce('API 中转', relayStore.load);
+  if (id === 'network') return Promise.all([loadOnce('API 中转', relayStore.load), loadOnce('上游设置', loadUpstream)]);
   if (id === 'skills') return loadOnce('技能', loadSkills);
   if (id === 'tools') return loadOnce('工具列表', loadTools);
   if (id === 'agent') return Promise.all([loadOnce('工具列表', loadTools), loadOnce('电脑操作', loadComputerState)]);
@@ -1609,9 +1611,7 @@ watch(searching, async (active, _, onCleanup) => {
 });
 
 onMounted(() => {
-  applyQueryTab();
   applyWidth();
-  loadGeneral();
   loadSection(tab.value);
 });
 
@@ -1674,11 +1674,8 @@ function openDevTools() {
   }).catch((e) => toast(`DevTools 没打开：${e?.message || e}`, 'error', 6000));
 }
 
-async function loadGeneral() {
-  await Promise.all([
-    loadShell().catch((e) => toastErr(e, 'Shell 设置读取失败')),
-    settingsApi.getAll().then(applyUpstream).catch((e) => toastErr(e, '上游设置读取失败')),
-  ]);
+async function loadUpstream() {
+  applyUpstream(await settingsApi.getAll());
 }
 
 async function loadShell() {
@@ -1987,7 +1984,7 @@ async function onPickSkillFile(ev) {
 }
 
 async function removeSkill(s) {
-  if (!(await confirmDialog('移除技能「' + s.name + '」的入口文件？附带资源将保留，此操作不可撤销。', { title: '移除技能', danger: true, okText: '移除' }))) return;
+  if (!(await confirmDialog('将技能「' + s.name + '」及附带资源移入技能回收站？', { title: '移除技能', danger: true, okText: '移除' }))) return;
   try {
     await aiApi.deleteSkill(s.key || s.name);
     await loadSkills();
@@ -2087,6 +2084,16 @@ async function saveToolConfig(t) {
 
 /* ---------- 数据库导出 / 导入 ---------- */
 const dbInfo = ref({});
+const countingDb = ref(false);
+async function readDbCounts() {
+  countingDb.value = true;
+  try {
+    const info = await aiApi.getDatabase();
+    if (info?.counts) dbInfo.value = { ...dbInfo.value, counts: info.counts };
+    else toast('数据库统计暂不可用，请稍后重试', 'warn');
+  } catch (e) { toastErr(e, '数据库统计失败'); }
+  finally { countingDb.value = false; }
+}
 const importing = ref(false);
 const fileEl = ref(null);
 const canRestart = typeof window !== 'undefined' && !!(window.khDesktop && window.khDesktop.isDesktop);
@@ -2095,7 +2102,7 @@ const exportUrl = '/api/ai/database/export';
 
 async function loadDbInfo(retryOnNextVisit = false) {
   try {
-    dbInfo.value = (await aiApi.getDatabase()) || {};
+    dbInfo.value = (await aiApi.getDatabase({ counts: 0 })) || {};
   } catch (e) {
     if (retryOnNextVisit) throw e;
     // 主动刷新失败时保留上次已知数据，拦截器已提示。

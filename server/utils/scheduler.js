@@ -139,7 +139,7 @@ async function runTask(id, { source = 'manual' } = {}) {
           ? db.prepare('SELECT c.id, c.project_id FROM ai_chats c WHERE c.id = ? AND c.user_id = 1').get(lastId)
           : null;
         const wantPid = Number(task.project_id) || 0;
-        const sameWorkspace = !wantPid || (prev && Number(prev.project_id || 0) === wantPid);
+        const sameWorkspace = prev && Number(prev.project_id || 0) === wantPid;
         if (prev && sameWorkspace) {
           useChat = lastId;
           chatId = lastId;

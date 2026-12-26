@@ -22,14 +22,7 @@
             :title="t.error_summary || t.content"
             @click="toggleExpand(expandedPlan, t.id)"
           >{{ t.content }}</div>
-          <KDropdown
-            class="task-status"
-            :items="TASK_STATUS"
-            :model-value="t.status"
-            :label="taskStatusLabel(t.status)"
-            width="104px"
-            @change="(v) => $emit('update-task', t.id, { status: v })"
-          />
+          <span class="task-status">{{ taskStatusLabel(t.status) }}</span>
         </div>
       </section>
 
@@ -284,7 +277,6 @@ import KModal from '../../ui/KModal.vue';
 import BusyIcon from '../../ui/BusyIcon.vue';
 import KButton from '../../ui/KButton.vue';
 import KInput from '../../ui/KInput.vue';
-import KDropdown from '../../ui/KDropdown.vue';
 import ComputerUsePanel from './ComputerUsePanel.vue';
 import { useEdgePeek } from '../../ui/useEdgePeek';
 import { useCollapsedPanel } from '../../ui/useCollapsedPanel';
@@ -333,7 +325,7 @@ const props = defineProps({
   dockW: { type: Number, default: 300 },
 });
 
-const emit = defineEmits(['undo', 'update-task', 'press', 'cancel-press', 'set-context', 'clear-insert', 'remove-insert', 'open-agent', 'review']);
+const emit = defineEmits(['undo', 'press', 'cancel-press', 'set-context', 'clear-insert', 'remove-insert', 'open-agent', 'review']);
 
 const ALL_TABS = [
   { id: 'plan', label: '计划', icon: 'fas fa-list-check' },
@@ -765,6 +757,7 @@ function saveCtx() {
 </script>
 
 <style scoped>
+.task-status { flex: none; color: var(--text-3); font-size: 11px; white-space: nowrap; }
 .turn-meter { display:grid; gap:8px; margin-bottom:8px; font-variant-numeric:tabular-nums; }
 .turn-metric { position:relative; }
 .turn-track { height:5px; border-radius:3px; background:var(--border-soft); overflow:hidden; }

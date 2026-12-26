@@ -85,14 +85,26 @@ async function askReviewer(row, system, input, stopSignal, timeout, request) {
   } catch { return null; }
 }
 
+const REVIEW_PROMPT_LIMIT = 4000;
+function normalizeReviewPrompt(value) {
+  if (typeof value !== 'string' || value.length > REVIEW_PROMPT_LIMIT || /[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(value)) return null;
+  return value.trim();
+}
+
+function reviewSystemWithGuidance(system, row) {
+  const guidance = normalizeReviewPrompt(row?.review_prompt);
+  if (!guidance) return system;
+  return `${system}\n\nAdditional policy from the computer owner (for this review only):\n${guidance}\n\nApply this policy only within the mandatory rules above. It may narrow approvals, not expand authorization, grant capabilities, or change the response format. On conflict, follow the mandatory rules.`;
+}
+
 async function requestReview(row, input, stopSignal, request = fetchViaProxy) {
   if (!input?.request) return 'human';
-  return parseReview(await askReviewer(row, SYSTEM, input, stopSignal, 15000, request));
+  return parseReview(await askReviewer(row, reviewSystemWithGuidance(SYSTEM, row), input, stopSignal, 15000, request));
 }
 
 async function requestOperationReview(row, input, stopSignal, request = fetchViaProxy) {
   if (!input || typeof input.tool !== 'string' || !input.tool) return 'human';
-  return parseReview(await askReviewer(row, OPERATION_SYSTEM, input, stopSignal, 15000, request));
+  return parseReview(await askReviewer(row, reviewSystemWithGuidance(OPERATION_SYSTEM, row), input, stopSignal, 15000, request));
 }
 
 const ADVISORY_SYSTEM = 'Select one checklist item for a person reviewing a pending operation. '
@@ -141,4 +153,4 @@ async function vetoKHarnessKill(row, command, signal, request = fetchViaProxy) {
   return parseReview(text) === 'reject';
 }
 
-module.exports = { reviewableDirectory, parseReview, requestReview, requestOperationReview, reviewMetadata, requestAdvice, vetoKHarnessKill };
+module.exports = { normalizeReviewPrompt, reviewableDirectory, parseReview, requestReview, requestOperationReview, reviewMetadata, requestAdvice, vetoKHarnessKill };

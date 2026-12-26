@@ -23,18 +23,16 @@ describe('1.5.54 定时任务增强、Agent 工具、远程连接入口与 tok/s
 
   it('Agent 内置 scheduled_task 工具（增删改查）及参数定义齐全', () => {
     expect(ai).toContain("name: 'scheduled_task'");
-    expect(ai).toContain("case 'scheduled_task'");
+    expect(ai).toContain('scheduledStore.execTool');
     expect(schemas).toContain('scheduled_task:');
     expect(store).toContain('function execTool');
     for (const s of ['list', 'get', 'create', 'update', 'delete']) expect(store).toContain(s);
   });
 
-  it('定时任务工具在非免除审批模式下强制审批', () => {
-    expect(ai).toContain("if (name === 'scheduled_task')");
-    expect(ai).toContain('除「免除审批」模式外都需要你确认');
-    const full = ai.indexOf("if (policy === 'fullsend') return");
-    const mandatory = ai.indexOf("if (name === 'scheduled_task')");
-    expect(mandatory).toBeGreaterThan(full);
+  it('定时任务读写都按工作目录内文件操作审批，不额外强制确认', () => {
+    expect(ai).toContain("['create', 'update', 'delete'].includes(scheduledAction(name, args))");
+    expect(ai).toContain('写操作按工作目录内文件修改的审批范围处理');
+    expect(ai).not.toContain('除「免除审批」模式外都需要你确认');
   });
 
   it('主页新建弹窗新增远程连接入口', () => {

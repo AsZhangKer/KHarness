@@ -72,25 +72,25 @@ describe('接线：两条打开路径都得回读配置', () => {
 
   it('生成中那条快路径也调用 loadChatMeta（以前整段跳过 = 本轮的 bug）', () => {
     // 第七十三轮起还并上要按会话读的 plan 清单（快路径同样不能留着别条会话的任务）
-    expect(fast).toMatch(/await Promise\.all\(\[loadChatMeta\(id\), refreshTasks\(id\)\]\);/);
+    expect(fast).toMatch(/await Promise\.all\(\[loadChatMeta\(id, seq\), refreshTasks\(id, seq\)\]\);/);
   });
-  it('快路径的读接口只要配置那一小份，读不到才退回整份 GET', () => {
+  it('快路径的读接口只要配置那一小份，读不到只补查最小一页', () => {
     const fn = store.slice(store.indexOf('async function loadChatMeta'), store.indexOf('async function openChat'));
-    expect(fn).toMatch(/aiApi\.getChatSettings\(id\)/);
-    expect(fn).toMatch(/chat = \(await aiApi\.getChat\(id\)\)\?\.chat \|\| null;/);
+    expect(fn).toMatch(/aiApi\.getChatSettings\(id, \{ defer_usage: 1 \}\)/);
+    expect(fn).toMatch(/chat = \(await aiApi\.getChat\(id, \{ limit: 1, defer_steps: 1, defer_usage: 1 \}\)\)\?\.chat \|\| null;/);
     // 等回来时人可能已经切走了 —— 不许把配置写到别的会话身上
-    expect(fn).toMatch(/if \(state\.chatId === id\) applyChatMeta\(chat\);/);
+    expect(fn).toMatch(/if \(seq === openSeq && state\.chatId === id\) applyChatMeta\(chat\);/);
   });
   it('applyChatMeta 从 store 里拿得到（两条路径共用一份，测试也打这一份）', () => {
     expect(store).toMatch(/applyChatMeta,\s*\/\/|applyChatMeta,/g);
   });
   it('完整那条路径共用同一个 applyChatMeta（不留第二套口径）', () => {
-    const normal = store.slice(store.indexOf('const res = await aiApi.getChat(id, { limit: OPEN_LIMIT })'), store.indexOf('// 右栏那四格'));
+    const normal = store.slice(store.indexOf('const res = await aiApi.getChat(id, { limit: OPEN_LIMIT, defer_steps: 1, defer_usage: 1 })'), store.indexOf('// 右栏那四格'));
     expect(normal).toContain('applyChatMeta(chat);');
     // 那段回读只许存在一份：函数体一次，两处调用点
     expect(store.match(/state\.planMode = !!chat\.plan_mode;/g)?.length).toBe(1);
   });
   it('前端有那条只读配置接口，且带 silent（老后端 404 不该弹红条）', () => {
-    expect(api).toMatch(/getChatSettings: \(id\) => http\.get\(`\/ai\/chats\/\$\{id\}\/settings`, \{ silent: true \}/);
+    expect(api).toMatch(/getChatSettings: \(id, opts\) => http\.get\(`\/ai\/chats\/\$\{id\}\/settings`, \{ silent: true, params: opts \}/);
   });
 });

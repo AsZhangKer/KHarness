@@ -126,7 +126,7 @@
     <div ref="inputBox" class="box" :class="ef ? 'ef-chat-frame' : 'ui-chat-input'" :style="popupStyle">
       <!-- 五段外框的三色条：三条 64×2（品红/青/黄，两条带切角、各带同色辉光）。
            值与画法出处 = 样式库 design/endfield/tokens.css §⑪ 第 618–634 / 653–701 行，
-           由 ef_port.js 按行号切进 endfield-masters.css（.ef-chat-frame / .ef-tri-bars）。
+           由 D:/tmp/ef_port.js 按行号切进 endfield-masters.css（.ef-chat-frame / .ef-tri-bars）。
            六套原主题里这个 span 没有任何样式规则 ⇒ 零尺寸、不可见，只有终末地会画出来。
            （母本那条 232×10 的下沉折线要一段 svg，样式库里也只留了令牌没落画法 ⇒ 暂不画。） -->
       <span class="ef-tri-bars" aria-hidden="true"><i></i><i></i><i></i></span>
@@ -168,19 +168,21 @@
           </div>
           <div
             v-for="(it, i) in menItems"
-            :key="it.name + i"
+            :key="it.session || it.name + i"
             class="cmd-item men-item"
             :class="{ on: i === menIdx }"
             role="option"
             :aria-selected="i === menIdx"
             @mousedown.prevent="pickMention(it)"
-            @mouseenter="menIdx = i"
+            @mouseenter="chooseMentionIndex(i)"
           >
-            <i class="fas men-ico" :class="it.skill ? 'fa-book' : it.tool ? 'fa-wrench' : it.dir ? 'fa-folder' : 'fa-file-lines'" aria-hidden="true"></i>
-            <code class="cmd-name" :title="it.name">{{ it.name }}{{ it.dir ? '/' : '' }}</code>
-            <span v-if="it.skill || it.tool" class="men-tag">{{ it.tool ? '工具' : '@$ 技能' }}</span>
+            <i class="fas men-ico" :class="it.session ? 'fa-comments' : it.skill ? 'fa-book' : it.tool ? 'fa-wrench' : it.dir ? 'fa-folder' : 'fa-file-lines'" aria-hidden="true"></i>
+            <code class="cmd-name" :title="it.label || it.name">{{ it.label || it.name }}{{ it.dir ? '/' : '' }}</code>
+            <small v-if="it.session" class="men-session-id" :title="`${it.project ? it.project + ' · ' : ''}${it.session}`">{{ it.session.slice(0, 8) }}…{{ it.session.slice(-4) }}</small>
+            <span v-if="it.session" class="men-tag">会话</span>
+            <span v-else-if="it.skill || it.tool" class="men-tag">{{ it.tool ? '工具' : '@$ 技能' }}</span>
           </div>
-          <div v-if="menLoading && !menItems.length" class="men-empty">读取目录中…</div>
+          <div v-if="menLoading && !menItems.length" class="men-empty">查找引用中…</div>
           <div v-else-if="menErr" class="men-empty men-bad">{{ menErr }}</div>
           <div v-else-if="!menItems.length" class="men-empty">未找到匹配项</div>
         </div>
@@ -225,15 +227,18 @@
         rows="1"
         :style="{ minHeight: taMin }"
         :placeholder="placeholder"
-        :title="'用 / 执行指令，用 @ 引用文件、技能或工具'"
+        :title="'用 / 执行指令，用 @ 引用文件、技能、会话或工具'"
         @keydown="onKeydown"
         @input="onEdit"
         @click="syncMention"
+        @keyup="onMentionCaretKey"
+        @select="onMentionSelection"
         @paste="onPaste"
-        @compositionstart="composeCaret(true)"
-        @compositionend="composeCaret(false)"
+        @compositionstart="composeInput(true)"
+        @compositionend="composeInput(false)"
         @transitionend.self="onTaTransition"
       ></textarea>
+      <div ref="mentionOverlay" class="mention-overlay" aria-hidden="true" hidden><div class="mention-mirror"></div></div>
       <span v-if="caretPosition" class="typing-caret" :class="{ idle:caretIdle }" aria-hidden="true"
         :style="{ transform:`translate3d(${caretPosition.x}px,${caretPosition.y}px,0)`,height:`${caretPosition.line}px` }" />
       </div>
@@ -411,6 +416,7 @@ import ThinkIcon from '../../ui/ThinkIcon.vue';
 import ServerOutlineIcon from '../../ui/ServerOutlineIcon.vue';
 import { motionState } from '../../stores/motion';
 import { useSmoothCaret } from '../../ui/useSmoothCaret';
+import { useMentionHighlight } from '../../ui/useMentionHighlight';
 import { useBarOverflow, rowNeed } from '../../ui/useBarOverflow.js';
 import { aiApi, voiceApi } from '../../api';
 import { uiPrefs } from '../../stores/prefs';
@@ -741,6 +747,9 @@ watch(draft, () => {
   nextTick(sizeTa);
 });
 const { position: caretPosition, compose: composeCaret, caretIdle } = useSmoothCaret(ta, draft, () => motionState.on);
+const mentionOverlay = ref(null);
+const composeMention = useMentionHighlight(ta, mentionOverlay, draft, () => ef.value);
+function composeInput(active) { composeCaret(active); composeMention(active); }
 
 /* ---- 输入框自己调高：按住上边缘那条小横条往上拖（最多五倍初始值） ------------
    高度存服务端 settings（uiPrefs.composerHeight），不存 localStorage ——
@@ -942,14 +951,39 @@ watch(cmdIdx, () => keepActiveVisible(cmdPopEl));
 watch(menIdx, () => keepActiveVisible(menPopEl));
 
 function clearMentionCache() {
+  clearTimeout(menTimer);
   ++mentionRequest;
   dirCache.clear();
   menOpen.value = false;
+  menLoading.value = false;
   menCtx.value = null;
 }
 
 const toolCache = new Map();
 let mentionRequest = 0;
+let mentionChosen = false;
+function chooseMentionIndex(index) { mentionChosen = true; menIdx.value = index; }
+function sameMention(a, b) {
+  return !!a && !!b && a.start === b.start && a.end === b.end && a.queryValue === b.queryValue;
+}
+function activeMention() {
+  const el = ta.value;
+  return el && el.selectionStart === el.selectionEnd ? mentionAt(el.value, el.selectionStart) : null;
+}
+function onMentionSelection() {
+  if (ta.value?.selectionStart !== ta.value?.selectionEnd) clearMentionCache();
+}
+function onMentionCaretKey(e) {
+  if (isImeComposing(e) || !/^(?:Arrow(?:Left|Right|Up|Down)|Home|End|PageUp|PageDown)$/.test(e.key)) return;
+  const active = activeMention();
+  if (sameMention(active, menCtx.value) || (!active && !menCtx.value)) return;
+  if (menTimer) clearTimeout(menTimer);
+  ++mentionRequest;
+  menOpen.value = false;
+  menLoading.value = false;
+  menCtx.value = active;
+  if (active) menTimer = setTimeout(syncMention, 90);
+}
 
 function namesMatching(items, q) {
   const word = q.toLowerCase();
@@ -960,32 +994,51 @@ function namesMatching(items, q) {
 
 async function syncMention() {
   const request = ++mentionRequest;
-  const el = ta.value;
-  const t = el && mentionAt(el.value, el.selectionStart, el.selectionEnd);
+  clearTimeout(menTimer);
+  const t = activeMention();
   menCtx.value = t;
-  menOpen.value = !!t;
+  menOpen.value = false;
   menLoading.value = false;
   if (!t) return;
   const { dir, q, tool } = t;
-  const key = JSON.stringify([props.chatId, props.cwd, dir]);
-  const shown = tool ? '工具' : t.skill ? '技能' : dir || props.cwd || '.';
+  const key = JSON.stringify([props.chatId, props.cwd, dir, t.fileQuery]);
+  const shown = t.sessionOnly ? '会话' : tool ? '工具' : t.skill ? '技能' : dir || props.cwd || '文件、会话和工具';
   menIdx.value = 0;
+  mentionChosen = false;
   menErr.value = '';
   menShown.value = shown;
   menRemote.value = false;
-  const skills = dir || tool || t.quoted ? [] : (props.skills || [])
+  const skills = dir || tool || t.quoted || t.sessionOnly ? [] : (props.skills || [])
     .map(s => ({ name: String(s?.name || s?.title || '').trim(), skill: true })).filter(x => x.name);
-  menItems.value = namesMatching(skills, q).slice(0, 12);
-  const publish = (items, extra = []) => {
-    if (request !== mentionRequest) return;
-    const matchedFiles = namesMatching(items, q);
-    menItems.value = [...matchedFiles, ...namesMatching(skills, q).slice(0, 12), ...namesMatching(extra, q).slice(0, 12)];
-    menIdx.value = 0;
+  menItems.value = [];
+  let fileItems = [], toolItems = [], sessionItems = [];
+  const publish = () => {
+    if (request !== mentionRequest || !sameMention(t, activeMention())) return;
+    const matched = namesMatching(fileItems, t.fileQuery);
+    const chosen = mentionChosen && menItems.value[menIdx.value];
+    const exact = t.fileQuery ? matched.filter(x => x.name.toLowerCase() === t.fileQuery.toLowerCase()) : [];
+    const next = [...exact, ...sessionItems, ...matched.filter(x => !exact.includes(x)),
+      ...namesMatching(skills, q).slice(0, 12), ...namesMatching(toolItems, q).slice(0, 12)];
+    menItems.value = next;
+    menOpen.value = next.length > 0;
+    const idx = chosen && next.findIndex(x => x.session === chosen.session && x.name === chosen.name && x.skill === chosen.skill && x.tool === chosen.tool);
+    menIdx.value = idx >= 0 ? idx : 0;
+  };
+  const sessions = async () => {
+    if (tool || t.skill || typeof aiApi.mentionSessions !== 'function') return [];
+    try {
+      const rows = await aiApi.mentionSessions({ q: t.sessionQuery, chat_id: props.chatId || undefined, cwd: props.cwd || undefined });
+      return Array.isArray(rows) ? rows.map(r => ({ name: r.title, session: r.uuid, project: r.project_name,
+        label: r.project_name ? `${r.project_name}/${r.title}` : r.title })) : [];
+    } catch {
+      if (request === mentionRequest && t.sessionOnly) menErr.value = '暂时无法查找会话';
+      return [];
+    }
   };
   const ordinary = dirCache.get(key);
   const plan = !!props.planMode;
   const tools = async () => {
-    if (dir || t.quoted || t.skill || typeof aiApi.mentionTools !== 'function') return [];
+    if (dir || t.quoted || t.skill || t.sessionOnly || typeof aiApi.mentionTools !== 'function') return [];
     const cached = toolCache.get(plan);
     if (cached && Date.now() - cached.at < 30000) return cached.items;
     try {
@@ -996,10 +1049,13 @@ async function syncMention() {
     } catch { return []; }
   };
   const files = async () => {
-    if (tool || t.skill) return [];
+    if (tool || t.skill || t.sessionOnly) return [];
     try {
-      const r = ordinary || await aiApi.fsLs({ path: dir, chat_id: props.chatId || undefined, cwd: props.cwd || undefined, limit: 200 });
-      if (!ordinary && request === mentionRequest) dirCache.set(key, r);
+      const r = ordinary || await aiApi.fsLs({ path: dir, q: t.fileQuery || undefined, chat_id: props.chatId || undefined, cwd: props.cwd || undefined, limit: 200 }, { silent: true });
+      if (!ordinary && request === mentionRequest) {
+        if (dirCache.size >= 20) dirCache.delete(dirCache.keys().next().value);
+        dirCache.set(key, r);
+      }
       if (request === mentionRequest) {
         menRemote.value = !!r?.remote;
         menShown.value = r?.path || shown;
@@ -1011,18 +1067,23 @@ async function syncMention() {
     }
   };
   menLoading.value = true;
-  const result = await Promise.all([files(), tools()]);
-  publish(...result);
+  publish();
+  await Promise.all([
+    files().then(items => { fileItems = items; publish(); }),
+    tools().then(items => { toolItems = items; publish(); }),
+    sessions().then(items => { sessionItems = items; publish(); }),
+  ]);
   if (request === mentionRequest) menLoading.value = false;
 }
 
 function pickMention(it) {
   const el = ta.value;
-  const ctx = el && mentionAt(el.value, el.selectionStart, el.selectionEnd);
-  if (!it || !ctx || ctx.start !== menCtx.value?.start || ctx.dir !== menCtx.value?.dir || ctx.q !== menCtx.value?.q || ctx.tool !== menCtx.value?.tool || ctx.skill !== menCtx.value?.skill) return;
+  const ctx = activeMention();
+  if (!it || !menOpen.value || !menItems.value.includes(it) || !sameMention(ctx, menCtx.value)) return false;
   const next = insertMention(el.value, ctx, it);
   ++mentionRequest;
   menOpen.value = false;
+  menLoading.value = false;
   menCtx.value = null;
   draft.value = next.text;
   nextTick(() => {
@@ -1030,6 +1091,7 @@ function pickMention(it) {
     el.setSelectionRange(next.caret, next.caret);
     if (it.dir) syncMention();
   });
+  return true;
 }
 
 const menVisible = computed(() => menOpen.value);
@@ -1064,6 +1126,8 @@ watch(() => [cmdVisible.value, menVisible.value, ef.value], ([command, mention, 
 function onEdit() {
   if (menTimer) clearTimeout(menTimer);
   ++mentionRequest;
+  menOpen.value = false;
+  menLoading.value = false;
   menTimer = setTimeout(syncMention, 90);
 }
 
@@ -1074,28 +1138,28 @@ onUnmounted(() => { if (menTimer) clearTimeout(menTimer); });
 function onMentionKey(e) {
   // 正在打字（拼音合成中）不接管回车
   if (e.isComposing) return false;
-  if (!menOpen.value || !menItems.value.length) {
-    if (e.key === 'Escape' && menOpen.value) { menOpen.value = false; return true; }
-    return false;
+  if (e.key === 'Escape' && (menOpen.value || menLoading.value)) {
+    e.preventDefault();
+    clearTimeout(menTimer);
+    ++mentionRequest;
+    menOpen.value = false;
+    menLoading.value = false;
+    return true;
   }
+  if (!menOpen.value || !menItems.value.length) return false;
   if (e.key === 'ArrowDown') {
     e.preventDefault();
-    menIdx.value = (menIdx.value + 1) % menItems.value.length;
+    chooseMentionIndex((menIdx.value + 1) % menItems.value.length);
     return true;
   }
   if (e.key === 'ArrowUp') {
     e.preventDefault();
-    menIdx.value = (menIdx.value - 1 + menItems.value.length) % menItems.value.length;
+    chooseMentionIndex((menIdx.value - 1 + menItems.value.length) % menItems.value.length);
     return true;
   }
   if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+    if (!pickMention(menItems.value[menIdx.value])) return false;
     e.preventDefault();
-    pickMention(menItems.value[menIdx.value]);
-    return true;
-  }
-  if (e.key === 'Escape') {
-    e.preventDefault();
-    menOpen.value = false;
     return true;
   }
   return false;
@@ -1463,6 +1527,7 @@ defineExpose({ focus, insertReferences });
   border: 1px solid var(--border-soft);
   color: var(--text-3);
 }
+.men-session-id { flex: none; color: var(--text-3); font-family: var(--mono); font-size: 10px; }
 .men-ico { width: 14px; text-align: center; color: var(--text-3); }
 .men-item .cmd-name { flex: 1; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 .men-empty { padding: 9px 12px; font-size: 11px; color: var(--text-3); }
@@ -1482,6 +1547,11 @@ textarea {
 textarea::placeholder { color: var(--text-3); }
 .caret-field { position:relative; }
 .caret-field textarea { display:block; }
+.mention-overlay { position: absolute; overflow: hidden; pointer-events: none; color: transparent; }
+.mention-mirror { box-sizing: border-box; }
+.mention-mirror::highlight(kh-composer-mention) {
+  color: var(--info, #3686df);
+}
 .smooth-caret textarea { caret-color:transparent; }
 .typing-caret { position:absolute; z-index:1; inset:0 auto auto 0; width:1.5px; border-radius:1px; background:currentColor; pointer-events:none; transition:transform 95ms cubic-bezier(.2,.75,.25,1); }
 .typing-caret.idle { animation:typing-caret-blink 1.05s step-end infinite; }

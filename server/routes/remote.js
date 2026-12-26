@@ -17,6 +17,7 @@ const express = require('express');
 const path = require('path');
 const crypto = require('crypto');
 const { db } = require('../database');
+const { entityId } = require('../utils/entity-uuid');
 const { ok, fail, failErr, wrap } = require('../utils/respond');
 const remote = require('../utils/remote');
 const undoStore = require('../utils/undo');
@@ -41,13 +42,13 @@ const MIME_BY_EXT = {
 };
 function mimeOf(p) { return MIME_BY_EXT[path.extname(String(p || '')).toLowerCase()] || 'application/octet-stream'; }
 function hostRow(id) {
-  const row = db.prepare('SELECT * FROM ai_remote_hosts WHERE id = ?').get(Number(id));
+  const row = db.prepare('SELECT * FROM ai_remote_hosts WHERE id = ?').get(entityId(db, 'ai_remote_hosts', id));
   if (!row) return null;
   return row;
 }
 function publicRow(row) {
   return {
-    id: row.id, name: row.name, host: row.host, port: row.port, username: row.username,
+    id: row.id, uuid: row.uuid, name: row.name, host: row.host, port: row.port, username: row.username,
     auth: row.auth, default_cwd: row.default_cwd || '', sort_order: row.sort_order || 0,
     last_ok: row.last_ok || '', last_error: row.last_error || '', created_at: row.created_at,
     has_secret: !!row.secret,

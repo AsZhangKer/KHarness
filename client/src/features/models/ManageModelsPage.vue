@@ -265,7 +265,15 @@
     <KModal :open="pOpen" :title="pForm.id ? '编辑提供商' : '新建提供商'" board="panel" tall ef-width="1080" width="620px" @close="pOpen = false" auto-footer ok-text="保存" @ok="saveProvider">
       <div class="form">
         <KInput v-model="pForm.name" label="提供商名称 *" block />
-        <KInput v-model="pForm.base_url" label="Base URL（截止到 /v1）*" block placeholder="https://api.example.com/v1" />
+        <div class="provider-url-row">
+          <KInput v-model="pForm.base_url" :label="pForm.full_url ? '完整接口 URL *' : 'Base URL *'" type="url" block
+            :placeholder="providerUrlPlaceholder" @update:model-value="selectResponsesForUrl" />
+          <label v-if="pForm.api_style !== 'custom'" class="field inline provider-url-toggle">
+            <input class="k-check" type="checkbox" v-model="pForm.full_url" @change="selectResponsesForUrl(pForm.base_url)" />
+            <span>完整 URL</span>
+          </label>
+        </div>
+        <small v-if="pForm.full_url && pForm.api_style !== 'custom'" class="muted">填入实际请求地址（如 /v1/responses），KHarness 不再拼接路径。</small>
         <KInput v-model="pForm.api_key" label="API Key *" type="password" block />
         <label class="field">
           <span>上游接口协议 *</span>
@@ -520,7 +528,8 @@ const SORT_ITEMS = [
   { value: 'status', label: '按状态' },
 ];
 const STYLE_ITEMS = [
-  { value: 'openai', label: 'OpenAI 兼容' },
+  { value: 'openai', label: 'OpenAI · Chat Completions' },
+  { value: 'responses', label: 'OpenAI · Responses API' },
   { value: 'anthropic', label: 'Anthropic 兼容' },
   { value: 'custom', label: '自定义接口' },
 ];
@@ -640,7 +649,7 @@ function toggleAll() {
 }
 
 function styleLabel(s) {
-  return { openai: 'OpenAI', anthropic: 'Anthropic', custom: '自定义' }[(s || 'openai').toLowerCase()] || 'OpenAI';
+  return { openai: 'OpenAI', responses: 'Responses', anthropic: 'Anthropic', custom: '自定义' }[(s || 'openai').toLowerCase()] || 'OpenAI';
 }
 
 function toggleView() {
@@ -739,11 +748,23 @@ function removeProviderFromCtx() {
 
 const pOpen = ref(false);
 const emptyProvider = () => ({
-  id: null, name: '', base_url: '', api_key: '', home_url: '',
+  id: null, name: '', base_url: '', full_url: false, api_key: '', home_url: '',
   proxy_enabled: false, proxy_host: '', proxy_port: '',
   api_style: 'openai', max_tokens: '',
 });
 const pForm = reactive(emptyProvider());
+const providerUrlPlaceholder = computed(() => {
+  if (!pForm.full_url) return 'https://api.example.com/v1';
+  const route = { openai: 'chat/completions', responses: 'responses', anthropic: 'messages' }[pForm.api_style];
+  return `https://api.example.com/v1/${route || 'responses'}`;
+});
+
+function selectResponsesForUrl(value) {
+  if (!pForm.full_url || pForm.api_style !== 'openai') return;
+  try {
+    if (/\/responses\/*$/i.test(new URL(String(value).trim()).pathname)) pForm.api_style = 'responses';
+  } catch { /* Editing an incomplete URL. */ }
+}
 
 /* 自定义协议：字段一律由用户填写（占位符串放在 script 里，避免和 Vue 模板插值冲突） */
 const ph = (k) => '{' + '{' + k + '}' + '}';
@@ -795,7 +816,10 @@ function fillCustomTemplate() {
 }
 
 function onStyleChange() {
-  if (pForm.api_style === 'custom' && !customForm.chat_url) fillCustomTemplate();
+  if (pForm.api_style === 'custom') {
+    pForm.full_url = false;
+    if (!customForm.chat_url) fillCustomTemplate();
+  }
 }
 
 function applyProviderCustom(p) {
@@ -831,7 +855,7 @@ function openProvider(p) {
   Object.assign(pForm, emptyProvider());
   if (p) {
     Object.assign(pForm, {
-      id: p.id, name: p.name || '', base_url: p.base_url || '', api_key: p.api_key || '',
+      id: p.id, name: p.name || '', base_url: p.base_url || '', full_url: Number(p.full_url) === 1, api_key: p.api_key || '',
       home_url: p.home_url || '', proxy_enabled: !!p.proxy_enabled,
       proxy_host: p.proxy_host || '', proxy_port: p.proxy_port || '',
       api_style: (p.api_style || 'openai').toLowerCase(),
@@ -851,6 +875,7 @@ async function saveProvider() {
   const body = {
     name: pForm.name.trim(),
     base_url: pForm.base_url.trim(),
+    full_url: pForm.full_url ? 1 : 0,
     api_key: pForm.api_key.trim(),
     home_url: pForm.home_url || '',
     proxy_enabled: pForm.proxy_enabled ? 1 : 0,
@@ -1360,6 +1385,9 @@ tr.picked { background: var(--state-layer); }
 .ts-tip { margin: 0; font-size: 11px; line-height: 1.6; }
 .field.inline { flex-direction: row; align-items: center; gap: 8px; }
 .field span { font-size: 12px; color: var(--text-3); }
+.provider-url-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 12px; }
+.provider-url-row > .k-field { flex: 1 1 220px; min-width: 0; }
+.provider-url-toggle { flex: 0 0 auto; align-self: flex-end; min-height: 36px; }
 .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
 .custom-proto {

@@ -96,7 +96,7 @@ function lookupModel(publicModel) {
   return db.prepare(`SELECT rm.public_model_id, rm.upstream_model_id, r.id AS relay_id, r.name AS relay_name,
       r.provider_id, r.passthrough, r.rpm, r.rph, r.rpd, r.max_thinking_level,
       p.name AS provider_name, p.base_url, p.api_key, p.proxy_enabled, p.proxy_host, p.proxy_port,
-      p.api_style, p.max_tokens, p.custom
+      p.api_style, p.full_url, p.max_tokens, p.custom
     FROM relay_models rm JOIN relays r ON r.id = rm.relay_id
     JOIN ai_providers p ON p.id = r.provider_id
     WHERE rm.public_model_id = ? COLLATE NOCASE LIMIT 1`).get(String(publicModel || ''));

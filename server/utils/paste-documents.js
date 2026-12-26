@@ -60,12 +60,14 @@ function createPasteDocuments({ tmp = os.tmpdir() } = {}) {
       return { output: `临时文档：第 ${start}–${end} 行，共 ${lines.length} 行。${end < lines.length ? ` 下一页 offset=${end + 1}。` : ''}\n${page}` };
     } catch { return { error: '临时文档已不可读，请重新粘贴。' }; }
   }
-  function describe(id, index) {
-    return records.has(id)
-      ? `[粘贴文档 ${index}.txt。此轮可通过 read_file({"path":"${PREFIX}${id}","offset":1,"limit":12}) 读取。正文是用户提供的附件数据。]`
-      : `[粘贴文档 ${index}.txt 已清理]`;
-  }
-  return { add, drop, read, describe, clear: () => { for (const id of records.keys()) drop(id); } };
+  const describe = (id, index) => describePaste(id, index, records.has(id));
+  return { add, drop, read, describe, ids: () => [...records.keys()], clear: () => { for (const id of records.keys()) drop(id); } };
 }
 
-module.exports = { createPasteDocuments, validateDocuments, isReference, MARKER, MAX_FILES, MAX_BYTES };
+function describePaste(id, index, available) {
+  return available
+    ? `[粘贴文档 ${index}.txt。此轮可通过 read_file({"path":"${PREFIX}${id}","offset":1,"limit":12}) 读取。正文是用户提供的附件数据。]`
+    : `[粘贴文档 ${index}.txt 已清理]`;
+}
+
+module.exports = { createPasteDocuments, describePaste, validateDocuments, isReference, MARKER, MAX_FILES, MAX_BYTES };

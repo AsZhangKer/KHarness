@@ -33,7 +33,7 @@
           v-if="open"
           ref="menuEl"
           class="k-dd-menu"
-          :class="[ef ? ['pop', 'mnu', 'ef-dd__menu'] : ['dropdown-panel', 'light'], 'place-' + place, { 'k-dd-floating': floating }]"
+          :class="[ef ? ['pop', 'mnu', 'ef-dd__menu'] : ['dropdown-panel', 'light'], 'place-' + place, { 'k-dd-floating': floating, 'k-dd-searchable': searchable }]"
           role="listbox"
           :style="menuStyle"
         >
@@ -49,39 +49,41 @@
               @click.stop
             />
           </div>
-          <template v-for="(item, i) in visibleItems" :key="'kdd' + i">
-            <!-- 分隔线：把一个菜单分成几段（Git 菜单要「分支 / 操作 / 远端」三组）。
-                 不是可选项，键盘导航与点击都会跳过它。 -->
-            <div v-if="item.sep" class="k-dd-sep" role="separator"></div>
-            <button
-              v-else
-              class="k-dd-item"
-              :data-i="i"
-              :disabled="!!item.disabled"
-              :class="[stackedHints && 'k-dd-stacked', ef
-                ? ['mi', { on: isOn(item), danger: item.danger, disabled: item.disabled }]
-                : ['list-item', { on: isOn(item), active: isOn(item), cursor: i === cursor, danger: item.danger, disabled: item.disabled }]]"
-              type="button"
-              role="option"
-              :aria-selected="isOn(item)"
-              @mouseenter="cursor = i"
-              @click="pick(item)"
-            >
-              <span v-if="stackedHints" class="k-dd-stack">
-                <span class="k-dd-stack-label" :title="item.label">{{ item.label }}</span>
-                <span v-if="item.hint" class="k-dd-hint" :title="item.hint">{{ item.hint }}</span>
-              </span>
-              <template v-else>
-                <span :class="ef ? 'ef-dd__label' : ''">{{ item.label }}</span>
-                <span v-if="item.hint" class="k-dd-hint">{{ item.hint }}</span>
-              </template>
-              <!-- 勾 = 母本 .mnu .mi .ck（svg.i 那套 stroke=currentColor / stroke-width 2，选中才 display:block）；
-                   显示与否由母本 CSS 决定，所以这里不再写 v-if -->
-              <svg v-if="ef" class="i ck" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg>
-              <i v-else-if="isOn(item)" class="fas fa-check"></i>
-            </button>
-          </template>
-          <div v-if="!visibleItems.length" class="k-dd-empty">无选项</div>
+          <div ref="optionsEl" class="k-dd-options" :class="{ 'k-dd-options--scroll': searchable }">
+            <template v-for="(item, i) in visibleItems" :key="'kdd' + i">
+              <!-- 分隔线：把一个菜单分成几段（Git 菜单要「分支 / 操作 / 远端」三组）。
+                   不是可选项，键盘导航与点击都会跳过它。 -->
+              <div v-if="item.sep" class="k-dd-sep" role="separator"></div>
+              <button
+                v-else
+                class="k-dd-item"
+                :data-i="i"
+                :disabled="!!item.disabled"
+                :class="[stackedHints && 'k-dd-stacked', ef
+                  ? ['mi', { on: isOn(item), danger: item.danger, disabled: item.disabled }]
+                  : ['list-item', { on: isOn(item), active: isOn(item), cursor: i === cursor, danger: item.danger, disabled: item.disabled }]]"
+                type="button"
+                role="option"
+                :aria-selected="isOn(item)"
+                @mouseenter="cursor = i"
+                @click="pick(item)"
+              >
+                <span v-if="stackedHints" class="k-dd-stack">
+                  <span class="k-dd-stack-label" :title="item.label">{{ item.label }}</span>
+                  <span v-if="item.hint" class="k-dd-hint" :title="item.hint">{{ item.hint }}</span>
+                </span>
+                <template v-else>
+                  <span :class="ef ? 'ef-dd__label' : ''">{{ item.label }}</span>
+                  <span v-if="item.hint" class="k-dd-hint">{{ item.hint }}</span>
+                </template>
+                <!-- 勾 = 母本 .mnu .mi .ck（svg.i 那套 stroke=currentColor / stroke-width 2，选中才 display:block）；
+                     显示与否由母本 CSS 决定，所以这里不再写 v-if -->
+                <svg v-if="ef" class="i ck" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg>
+                <i v-else-if="isOn(item)" class="fas fa-check"></i>
+              </button>
+            </template>
+            <div v-if="!visibleItems.length" class="k-dd-empty">无选项</div>
+          </div>
         </div>
       </Transition>
     </Teleport>
@@ -122,6 +124,7 @@ const cursor = ref(0);
 const rootEl = ref(null);
 const triggerEl = ref(null);
 const menuEl = ref(null);
+const optionsEl = ref(null);
 const place = ref('bottom');
 
 const current = computed(() => props.items.find((x) => isOn(x)) || null);
@@ -381,11 +384,12 @@ function scrollTo(i) {
   if (!menu) return;
   const el = menu.querySelector(`.k-dd-item[data-i="${i}"]`) || menu.querySelector('.k-dd-item.on');
   if (!el) return;
+  const scroller = props.searchable ? optionsEl.value : menu;
+  if (!scroller) return;
   const item = el.getBoundingClientRect();
-  const box = menu.getBoundingClientRect();
-  // 只滚菜单本身；scrollIntoView 会顺带滚动弹窗或右栏，改变触发条的坐标。
+  const box = scroller.getBoundingClientRect();
   if (item.top < box.top || item.bottom > box.bottom) {
-    menu.scrollTop += item.top - box.top - (box.height - item.height) / 2;
+    scroller.scrollTop += item.top - box.top - (box.height - item.height) / 2;
   }
 }
 
@@ -484,13 +488,24 @@ watch(q, () => {
   color: var(--text-3);
   font-size: 12px;
 }
-/* 长列表的过滤框（searchable）。普通下拉不渲染它，所以这里不用管「4 项菜单里多一个框」的问题。 */
-.k-dd-search {
-  padding: 6px 8px 4px;
+/* The search header is outside the only scrolling area. No rows can pass behind it. */
+.k-dd-menu.k-dd-searchable,
+:root[data-theme='endfield'] .k-dropdown.ef-dd.is-open .k-dd-menu.ef-dd__menu.k-dd-searchable,
+:root[data-theme='endfield'] .k-dd-menu.pop.ef-dd__menu.k-dd-searchable.k-dd-floating {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
 }
+.k-dd-options--scroll { min-height: 0; overflow: auto; padding: 0 4px 4px; }
+.k-dd-search { flex: none; min-width: 0; padding: 8px 8px 4px; }
 .k-dd-search input {
+  display: block;
+  box-sizing: border-box;
+  min-width: 0;
   width: 100%;
-  height: 28px;
+  height: 32px;
+  margin: 0;
   padding: 0 8px;
   border: 1px solid var(--border);
   border-radius: var(--radius-xs);
@@ -502,8 +517,8 @@ watch(q, () => {
 .k-dd-search input:focus { border-color: var(--accent); }
 /* 终末地：面板是深灰 .mnu，白底输入框会跳出来。压成同一档深面 + 浅字。 */
 :root[data-theme='endfield'] .mnu .k-dd-search input {
-  height: 28px;
-  padding: 0 10px;
+  height: 32px;
+  padding: 0 8px;
   border: 1px solid #6a6968;
   border-radius: 6px;
   background: #3a3939;

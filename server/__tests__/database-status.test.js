@@ -40,6 +40,16 @@ describe('数据库状态与导入体检分离', () => {
     }
   });
 
+  it('设置首屏不查统计；后台统计与原有计数一致', async () => {
+    const prepare = vi.spyOn(require('better-sqlite3').prototype, 'prepare');
+    try {
+      expect(dbio.status({ counts: false })).toMatchObject({ path: dbPath, counts: null });
+      expect(prepare).not.toHaveBeenCalled();
+    } finally { prepare.mockRestore(); }
+    const { readInBackground } = require('../utils/read-worker-client');
+    expect(await readInBackground(dbPath, 'counts')).toEqual(dbio.status().counts);
+  });
+
   it('只读体检仍检查库格式、表结构与原有计数口径', () => {
     expect(sqlitefile.inspect(dbPath)).toMatchObject({ ok: true, counts: dbio.status().counts });
     const invalid = path.join(dir, 'invalid.db');

@@ -41,6 +41,7 @@ const DEFAULT_SETTINGS = {
   approval_model_row_id: '',
   // 自动审批模式下采用的审批权限等级（strict/default/exempt/fullsend）
   approval_auto_level: 'default',
+  approval_review_prompt: '',
   // 输入框语音输入默认使用的语音模型（「模型 → 语音」里注册的 ai_voice_models.id）
   voice_model_row_id: '',
   // 文字级卡带检测（自动终止死循环）：默认开，阈值 180 字

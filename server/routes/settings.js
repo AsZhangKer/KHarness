@@ -108,6 +108,7 @@ const SETTING_KEYS = {
     const level = String(v || '').trim();
     return ['strict', 'default', 'exempt', 'fullsend'].includes(level) ? level : null;
   },
+  approval_review_prompt: require('../utils/approval-review').normalizeReviewPrompt,
   voice_model_row_id: v => {
     if (v === '') return '';
     if (!['string', 'number'].includes(typeof v) || !/^\d+$/.test(String(v))) return null;

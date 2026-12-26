@@ -415,18 +415,125 @@ describe('⑦ 压缩链路（假上游，不花额度）', () => {
     expect(r.prompt).toContain('不要调用工具');
   });
 
-  it('待压缩部分太小就不压（净收益≈0，别白丢原话）', async () => {
+  it('待压缩部分不足 2000 tok 也正常压缩，不再以内容太少拒绝', async () => {
     const c = mkChat(200000);
-    for (let i = 0; i < 16; i++) mkMsg(c, i % 2 ? 'assistant' : 'user', '字'.repeat(1000));   // 16k
-    let hit = 0;
-    const srv = http.createServer((req, res) => { hit++; res.writeHead(500); res.end('should not be called'); });
+    for (let i = 0; i < 16; i++) mkMsg(c, i % 2 ? 'assistant' : 'user', '字'.repeat(1000));   // 16k，旧逻辑只压 1 条（1000 tok）会跳过
+    const r = await withFakeUpstream('## 目标\n- 干活\n## 下一步\n- 继续', async (base, srv) => {
+      const row = { model_id: 'm', display_name: 'm', api_style: 'openai', base_url: base, api_key: 'k', max_tokens: 8192 };
+      return { out: await ctx.compressChat(c, row, undefined, undefined), prompt: srv.lastPrompt };
+    });
+    expect(r.out.skipped).toBe(false);
+    expect(r.out.archived).toBe(1);
+    expect(r.prompt).toContain('字');
+    expect(db.prepare('SELECT summary FROM ai_chats WHERE id = ?').get(c).summary).toContain('## 目标');
+  });
+
+  it('全部历史都在保留预算内时，也至少归档最早一条并生成摘要', async () => {
+    const c = mkChat(200000);
+    for (let i = 0; i < 5; i++) mkMsg(c, i % 2 ? 'assistant' : 'user', '字'.repeat(1000));   // 共 5000 tok < 15000
+    const r = await withFakeUpstream('## 目标\n- 保留目标\n## 下一步\n- 继续', async (base) => {
+      const row = { model_id: 'm', display_name: 'm', api_style: 'openai', base_url: base, api_key: 'k', max_tokens: 8192 };
+      return ctx.compressChat(c, row, undefined, undefined);
+    });
+    expect(r.archived).toBe(1);
+    expect(db.prepare('SELECT COUNT(*) AS n FROM ai_chat_messages WHERE chat_id = ? AND COALESCE(archived, 0) = 0').get(c).n).toBe(4);
+    expect(db.prepare('SELECT summary FROM ai_chats WHERE id = ?').get(c).summary).toContain('## 目标');
+  });
+
+  it('上下文达到上限时直接开始压缩，保留预算装得下全部历史也归档最早一条', async () => {
+    const express = nodeRequire('express');
+    const routes = nodeRequire('../routes/ai');
+    let summaryHits = 0;
+    const srv = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        const parsed = JSON.parse(body || '{}');
+        const isSummary = String(parsed.messages?.[0]?.content || '').includes('压缩成一份结构化摘要');
+        if (isSummary) {
+          summaryHits++;
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ choices: [{ message: { content: '## 目标\n- 达线压缩\n## 下一步\n- 继续' } }] }));
+        } else {
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: '回答正常' } }] })}\n\ndata: [DONE]\n\n`);
+        }
+      });
+    });
     await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const app = express();
+    app.use(express.json());
+    app.use('/api/ai', routes);
+    let srvApp;
+    await new Promise((r) => { srvApp = app.listen(0, '127.0.0.1', r); });
+    const oldThreshold = db.prepare("SELECT value FROM settings WHERE key = 'compress_threshold'").get()?.value;
     try {
-      const row = { model_id: 'm', display_name: 'm', api_style: 'openai', base_url: `http://127.0.0.1:${srv.address().port}/v1`, api_key: 'k', max_tokens: 8192 };
-      const r = await ctx.compressChat(c, row, undefined, undefined);
-      expect(r.skipped).toBe(true);
-      expect(hit).toBe(0);                     // 连一次摘要请求都没发
+      db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('compress_threshold','10')").run();
+      const prov = Number(db.prepare("INSERT INTO ai_providers(name,base_url,api_key,api_style) VALUES ('threshold','" + `http://127.0.0.1:${srv.address().port}/v1` + "','k','openai')").run().lastInsertRowid);
+      const model = mkModel(prov);
+      const chatId = mkChat(20000, model);
+      for (let i = 0; i < 3; i++) mkMsg(chatId, i % 2 ? 'assistant' : 'user', '字'.repeat(3000));
+      const response = await fetch(`http://127.0.0.1:${srvApp.address().port}/api/ai/chat`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ chat_id: chatId, model_row_id: model, content: '新问题', agent: false }),
+        signal: AbortSignal.timeout(10000),
+      });
+      expect(response.status).toBe(200);
+      const text = await response.text();
+      expect(text).toContain('"t":"compress"');
+      expect(text).toContain('"phase":"done"');
+      expect(text).toContain('回答正常');
+      expect(summaryHits).toBe(1);
+      expect(db.prepare('SELECT summary FROM ai_chats WHERE id = ?').get(chatId).summary).toContain('达线压缩');
+      expect(db.prepare('SELECT COUNT(*) AS n FROM ai_chat_messages WHERE chat_id = ? AND archived = 1').get(chatId).n).toBe(1);
     } finally {
+      if (oldThreshold === undefined) db.prepare("DELETE FROM settings WHERE key = 'compress_threshold'").run();
+      else db.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('compress_threshold',?)").run(oldThreshold);
+      await new Promise((r) => srvApp.close(r));
+      await new Promise((r) => srv.close(r));
+    }
+  });
+
+  it('只有空会话才跳过压缩', async () => {
+    const c = mkChat(200000);
+    const r = await ctx.compressChat(c, { model_id: 'm', api_style: 'openai', base_url: 'http://127.0.0.1:9/v1' }, undefined, undefined);
+    expect(r.skipped).toBe(true);
+  });
+
+  it('手动压缩接口在少量上下文下也实际调用摘要上游并完成归档', async () => {
+    const express = nodeRequire('express');
+    const routes = nodeRequire('../routes/ai');
+    const c = mkChat(200000);
+    for (let i = 0; i < 5; i++) mkMsg(c, i % 2 ? 'assistant' : 'user', '字'.repeat(1000));
+    let hit = 0;
+    const srv = http.createServer((req, res) => {
+      hit++; req.resume(); req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message: { content: '## 目标\n- 手动压缩\n## 下一步\n- 继续' } }] }));
+      });
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const app = express();
+    app.use(express.json());
+    app.use('/api/ai', routes);
+    let srvApp;
+    await new Promise((r) => { srvApp = app.listen(0, '127.0.0.1', r); });
+    try {
+      const prov = Number(db.prepare("INSERT INTO ai_providers(name,base_url,api_key,api_style) VALUES ('manual','" + `http://127.0.0.1:${srv.address().port}/v1` + "','k','openai')").run().lastInsertRowid);
+      const model = mkModel(prov);
+      db.prepare('UPDATE ai_chats SET model_row_id = ? WHERE id = ?').run(model, c);
+      const response = await fetch(`http://127.0.0.1:${srvApp.address().port}/api/ai/chat/press`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ chat_id: c, model_row_id: model }),
+      });
+      expect(response.status).toBe(200);
+      const text = await response.text();
+      expect(hit).toBe(1);
+      expect(text).toContain('"phase":"done"');
+      expect(text).not.toContain('这次不压');
+      expect(db.prepare('SELECT summary FROM ai_chats WHERE id = ?').get(c).summary).toContain('手动压缩');
+    } finally {
+      await new Promise((r) => srvApp.close(r));
       await new Promise((r) => srv.close(r));
     }
   });

@@ -3,9 +3,14 @@
 // 这样 agent 主循环、consumeStream 的 SSE 解析、tool_calls 分片累积、思考拆分、
 // usage 统计、审批与撤销链路都不必为某个协议写特判。
 // 协议挂在提供商上（同一提供商上所有模型同协议），字段 ai_providers.api_style / max_tokens / custom。
-const STYLES = ['openai', 'anthropic', 'custom'];
+const crypto = require('crypto');
+const os = require('os');
+const responses = require('./responses-protocol');
+const STYLES = ['openai', 'responses', 'anthropic', 'custom'];
 const ANTHROPIC_VERSION = '2023-06-01';
 const DEFAULT_MAX_TOKENS = 8192;
+// 与当前官方 Codex CLI 保持同一代客户端标识；部分网关据此放行 Responses 模型。
+const CODEX_CLIENT_VERSION = '0.180.0';
 
 function styleOf(provider) {
   const s = String((provider && provider.api_style) || 'openai').toLowerCase();
@@ -21,6 +26,19 @@ function customConfig(provider) {
 }
 
 function trimBase(url) { return String(url || '').replace(/\/+$/, ''); }
+const fullEndpoint = provider => Number(provider?.full_url) === 1 ? String(provider.base_url || '').trim() : '';
+
+// Only known endpoint suffixes give us a reliable sibling /models; never append /models to an arbitrary POST path.
+function fullEndpointBase(url, style) {
+  try {
+    const endpoint = new URL(url);
+    const suffix = { openai: '/chat/completions', responses: '/responses', anthropic: '/messages' }[style];
+    const pathname = trimBase(endpoint.pathname);
+    if (!suffix || !pathname.toLowerCase().endsWith(suffix)) return null;
+    endpoint.pathname = `${pathname.slice(0, -suffix.length)}/models`;
+    return endpoint.href;
+  } catch { return null; }
+}
 
 /* ── OpenCode Go 的会话头（x-opencode-session）───────────────────────────────
  * 上游从 2026-09-05 起把它设成**强制**要求，缺了直接整包 400：
@@ -45,6 +63,49 @@ function withOpencodeSession(provider, headers, opts) {
   if (!isOpencodeProvider(provider)) return headers;
   const s = opts && opts.sessionId ? String(opts.sessionId) : '';
   return { ...headers, 'x-opencode-session': s || oneshotSessionId() };
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function codexSessionUuid(sessionId) {
+  const s = String(sessionId || '');
+  if (UUID_RE.test(s)) return s.toLowerCase();
+  const bytes = s
+    ? crypto.createHash('sha256').update(`kharness-codex-session:${s}`).digest()
+    : crypto.randomBytes(16);
+  // 与 Codex CLI 的 UUIDv7 形态保持一致，同时让同一会话跨请求稳定复用。
+  bytes[6] = (bytes[6] & 0x0f) | 0x70;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.subarray(0, 16).toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+function codexPlatformLabel() {
+  if (process.platform === 'win32') return `Windows ${os.release()}`;
+  if (process.platform === 'darwin') return `macOS ${os.release()}`;
+  return `Linux ${os.release()}`;
+}
+function codexArchLabel() {
+  if (process.arch === 'x64') return 'x86_64';
+  if (process.arch === 'arm64') return 'aarch64';
+  return process.arch || 'x86_64';
+}
+
+/**
+ * Responses 网关通常只放行官方 Codex CLI。这里补齐它用来识别客户端的请求头
+ * （originator / User-Agent / 版本 / 会话追踪 ID）；其它协议与 opencode 专用上游不受影响。
+ */
+function withCodexClient(provider, headers, opts) {
+  if (styleOf(provider) !== 'responses' || isOpencodeProvider(provider)) return headers;
+  const sid = codexSessionUuid(opts && opts.sessionId);
+  return {
+    ...headers,
+    'User-Agent': `codex_cli_rs/${CODEX_CLIENT_VERSION} (${codexPlatformLabel()}; ${codexArchLabel()}) xterm-256color (codex_cli_rs; ${CODEX_CLIENT_VERSION})`,
+    originator: 'codex_cli_rs',
+    version: CODEX_CLIENT_VERSION,
+    'session-id': sid,
+    'thread-id': sid,
+    'x-client-request-id': sid,
+  };
 }
 
 // max_tokens：0 = 不发送该参数（部分网关允许）；空/未填 = 8192；最小 512
@@ -184,7 +245,7 @@ function openaiRequest(provider, payload, opts) {
     ? { ...payload, messages: projectToolContentForStringWire(payload.messages) }
     : payload;
   return {
-    url: `${trimBase(provider.base_url)}/chat/completions`,
+    url: fullEndpoint(provider) || `${trimBase(provider.base_url)}/chat/completions`,
     method: 'POST',
     headers: withOpencodeSession(provider, { 'Content-Type': 'application/json', Authorization: `Bearer ${provider.api_key}` }, opts),
     body
@@ -318,7 +379,7 @@ function anthropicRequest(provider, payload, opts) {
   if (Array.isArray(payload.stop) && payload.stop.length) body.stop_sequences = payload.stop.map(String).slice(0, 8);
   else if (typeof payload.stop === 'string' && payload.stop) body.stop_sequences = [payload.stop];
   // 明确丢弃：frequency_penalty / presence_penalty / top_p / top_k / reasoning_effort 等 OpenAI 专有键
-  const url = /\/messages$/i.test(trimBase(provider.base_url)) ? trimBase(provider.base_url) : `${trimBase(provider.base_url)}/messages`;
+  const url = fullEndpoint(provider) || (/\/messages$/i.test(trimBase(provider.base_url)) ? trimBase(provider.base_url) : `${trimBase(provider.base_url)}/messages`);
   return {
     url, method: 'POST',
     headers: withOpencodeSession(provider, {
@@ -640,7 +701,7 @@ function buildChatRequest(provider, payload, opts) {
    *
    * Anthropic 走自己的 message 组装（tool_use/tool_result），不吃这个字段，跳过。
    * 就地补齐是幂等的：已经合法字符串的消息不会被改第二次，所以不会每轮重复刷日志。 */
-  if (p && Array.isArray(p.messages) && style !== 'anthropic') {
+  if (p && Array.isArray(p.messages) && !['anthropic', 'responses'].includes(style)) {
     const fixed = ensureReasoningBack(p.messages);
     if (fixed > 0) {
       console.error(`[protocols] 发请求前补齐 reasoning_content ${fixed} 处（带 tool_calls 的 assistant 缺这个字段会被思考模式上游整包 400）`);
@@ -656,6 +717,12 @@ function buildChatRequest(provider, payload, opts) {
       console.error('[protocols] 发请求前修复了工具调用配对（assistant.tool_calls 与 tool 消息不齐，不修的话上游整包 400）');
     }
   }
+  if (style === 'responses') return {
+    url: fullEndpoint(provider) || `${trimBase(provider.base_url)}/responses`,
+    method: 'POST',
+    headers: withCodexClient(provider, withOpencodeSession(provider, { 'Content-Type': 'application/json', Authorization: `Bearer ${provider.api_key}`, Accept: out.stream ? 'text/event-stream' : 'application/json' }, opts), opts),
+    body: responses.requestBody({ ...out, messages: projectToolContentForStringWire(out.messages) }),
+  };
   if (style === 'anthropic') return anthropicRequest(provider, out, opts);
   if (style === 'custom') return customRequest(provider, out, opts);
   return openaiRequest(provider, out, opts);
@@ -664,6 +731,7 @@ function buildChatRequest(provider, payload, opts) {
 // 返回 normalize(obj, rawPayloadText) → OpenAI 形状对象 | null（null = 该事件忽略）
 function createChunkNormalizer(provider) {
   const style = styleOf(provider);
+  if (style === 'responses') return responses.createChunkNormalizer();
   if (style === 'anthropic') return createAnthropicNormalizer();
   if (style === 'custom') return createCustomNormalizer(provider);
   return (obj) => obj || null;
@@ -672,6 +740,7 @@ function createChunkNormalizer(provider) {
 // 非流式响应（测速、压缩用）归一化为 OpenAI 形状
 function normalizeReply(provider, data) {
   const style = styleOf(provider);
+  if (style === 'responses') return responses.normalizeReply(data);
   if (style === 'anthropic') return anthropicReplyToOpenai(data);
   if (style === 'custom') return customReplyToOpenai(provider, data);
   return data;
@@ -680,8 +749,14 @@ function normalizeReply(provider, data) {
 // 模型列表请求：openai/custom 可拉，anthropic 官方是 /v1/models（需 beta 头，多数网关没有）
 function listRequest(provider, opts) {
   const style = styleOf(provider);
+  const endpoint = fullEndpoint(provider);
+  let url = `${trimBase(provider.base_url)}/models`;
+  if (endpoint && style !== 'custom') {
+    url = fullEndpointBase(endpoint, style);
+    if (!url) return null;
+  }
   if (style === 'anthropic') {
-    return { url: `${trimBase(provider.base_url)}/models`, headers: withOpencodeSession(provider, { 'x-api-key': String(provider.api_key || ''), 'anthropic-version': ANTHROPIC_VERSION, accept: 'application/json' }, opts) };
+    return { url, headers: withOpencodeSession(provider, { 'x-api-key': String(provider.api_key || ''), 'anthropic-version': ANTHROPIC_VERSION, accept: 'application/json' }, opts) };
   }
   if (style === 'custom') {
     const cfg = customConfig(provider);
@@ -692,7 +767,7 @@ function listRequest(provider, opts) {
     for (const [k, v] of Object.entries(cfg.headers || {})) { const hv = renderTemplate(String(v), vars); if (hv !== '') headers[k] = String(hv); }
     return { url: /^https?:\/\//i.test(rawUrl) ? rawUrl : `${trimBase(provider.base_url)}${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`, headers: withOpencodeSession(provider, headers, opts) };
   }
-  return { url: `${trimBase(provider.base_url)}/models`, headers: withOpencodeSession(provider, { Authorization: `Bearer ${provider.api_key}`, 'Content-Type': 'application/json' }, opts) };
+  return { url, headers: withCodexClient(provider, withOpencodeSession(provider, { Authorization: `Bearer ${provider.api_key}`, 'Content-Type': 'application/json' }, opts), opts) };
 }
 
 // 列表响应 → 模型 ID 数组
@@ -786,9 +861,9 @@ module.exports = {
   STYLES, DEFAULT_MAX_TOKENS, MAX_IMAGES_PER_REQUEST,
   styleOf, customConfig, maxTokensOf,
   buildChatRequest, createChunkNormalizer, normalizeReply,
-  listRequest, parseModelList, anthropicVariants,
+  listRequest, parseModelList, anthropicVariants, responsesVariants: responses.thinkingVariants,
   assistantToolCallMessage, isReasoningBackError, ensureReasoningBack,
   projectToolContentForStringWire,
   // 暴露给测试
-  _internal: { toAnthropicMessages, anthropicThinking, anthropicRequest, anthropicReplyToOpenai, createAnthropicNormalizer, getPath, renderTemplate, customRequest, customVars, createCustomNormalizer, onlyLatestImage, imageUsable, isOpencodeProvider, withOpencodeSession }
+  _internal: { toAnthropicMessages, anthropicThinking, anthropicRequest, anthropicReplyToOpenai, createAnthropicNormalizer, getPath, renderTemplate, customRequest, customVars, createCustomNormalizer, onlyLatestImage, imageUsable, isOpencodeProvider, withOpencodeSession, withCodexClient, codexSessionUuid, CODEX_CLIENT_VERSION }
 };

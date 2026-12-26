@@ -1,12 +1,32 @@
 <script setup>
 import KDropdown from '../../../ui/KDropdown.vue';
-import {computed, ref} from 'vue';
+import {computed, onMounted, ref} from 'vue';
 import {confirmDialog} from '../../../stores/confirm';
 import {errFull} from '../../../utils/errText';
 import {aiApi} from '../../../api';
 import {toast} from '../../../stores/toast';
 const props=defineProps({skills:Array, refresh:Function, remove:Function});
 const q=ref(''), src=ref(''), edit=ref(false), error=ref(''), busy=ref(false);
+const recycle = ref([]);
+const histories = ref({});
+async function loadRecycle() {
+  try { recycle.value = await aiApi.getSkillRecycle(); }
+  catch (e) { error.value = errFull(e, '读取技能回收站失败'); }
+}
+async function loadHistory(s) {
+  const key = s.key || s.name;
+  try { histories.value = { ...histories.value, [key]: await aiApi.getSkillHistory(key) }; }
+  catch (e) { error.value = errFull(e, '读取技能历史失败'); }
+}
+async function rollback(key, id, skill) {
+  try {
+    await aiApi.rollbackSkill(key, id);
+    await Promise.all([props.refresh(), loadRecycle(), skill ? loadHistory(skill) : null]);
+    toast('技能已恢复', 'success');
+  } catch (e) { error.value = errFull(e, '恢复技能失败'); }
+}
+async function removeSkill(s) { await props.remove(s); await loadRecycle(); }
+onMounted(loadRecycle);
 const draft=ref({name:'',description:'',content:'',filename:''});
 const rows=computed(()=>props.skills.filter(s=>(!src.value || (s.source||'内置')===src.value) && [s.name,s.description,s.parent,s.source_dir].join(' ').toLowerCase().includes(q.value.trim().toLowerCase())));
 function open(){draft.value={name:'',description:'',content:'',filename:''};error.value='';edit.value=true;}
@@ -43,10 +63,16 @@ async function save(){
     </form>
     <template v-else>
       <div class="manage-line filters"><input class="k-input" type="search" aria-label="搜索技能" placeholder="搜索名称、说明或目录" v-model="q"><KDropdown v-model="src" :items="[{value:'',label:'全部来源'},...Array.from(new Set(skills.map(s=>s.source||'内置')),value=>({value,label:value}))]" aria-label="技能来源" width="160px" allow-empty /><small>{{rows.length}} / {{skills.length}} 项</small></div>
+      <p v-if="error" class="bad" role="alert">{{error}}</p>
+      <details class="manage-record">
+        <summary @click="loadRecycle">技能回收站 <small>{{recycle.length}} 项</small></summary>
+        <div v-if="!recycle.length" class="manage-detail"><small>暂无已删除的技能</small></div>
+        <div v-for="r in recycle" :key="r.revision_id" class="manage-line"><span>{{r.key}}</span><small>{{r.created_at}}</small><button class="k-btn sm" @click="rollback(r.key, r.revision_id)">恢复</button></div>
+      </details>
       <p v-if="!rows.length" class="manage-empty">{{skills.length?'没有匹配的技能':'暂无技能，可在此创建，或放进 ~/.agents/skills。'}}</p>
       <div v-else><details class="manage-record" v-for="s in rows" :key="s.key||s.name">
         <summary><b>{{s.name}}</b><small>{{s.source||'内置'}} · {{s.standard?'标准格式':'兼容格式'}}<template v-if="s.parent"> · {{s.parent}} 的子技能</template><template v-else-if="s.children?.length"> · {{s.children.length}} 个子技能</template></small></summary>
-        <div class="manage-detail"><p>{{s.description||'未提供用途说明'}}</p><code v-if="s.source_dir && s.source!=='内置'">{{s.source_dir}}</code><small v-for="note in s.diagnostics" :key="note">{{note}}</small><button class="k-btn sm bad" v-if="s.source==='自定义'" @click="remove(s)">移除技能</button><small v-else>此来源只读</small></div>
+        <div class="manage-detail"><p>{{s.description||'未提供用途说明'}}</p><code v-if="s.source_dir && s.source!=='内置'">{{s.source_dir}}</code><small v-for="note in s.diagnostics" :key="note">{{note}}</small><template v-if="s.source==='自定义'"><div class="manage-line"><button class="k-btn sm" @click="loadHistory(s)">查看修订</button><button class="k-btn sm bad" @click="removeSkill(s)">移入回收站</button></div><template v-if="histories[s.key||s.name]"><small v-if="!histories[s.key||s.name].some(r=>r.action==='update'&&!r.restored)">暂无可回滚的修改</small><div v-for="r in histories[s.key||s.name].filter(r=>r.action==='update'&&!r.restored)" :key="r.id" class="manage-line"><small>{{r.created_at}}</small><button class="k-btn sm" @click="rollback(s.key||s.name,r.id,s)">回滚此修改</button></div></template></template><small v-else>此来源只读</small></div>
       </details></div>
     </template>
   </div>

@@ -10,11 +10,11 @@ function stripLegacyToolLog(content) {
   return content.slice(0, i).trimEnd();
 }
 
-function readHistoryPage(db, id, { limit, before }) {
+function readHistoryPage(db, id, { limit, before, deferSteps = false }) {
   const whereMore = before > 0 ? ' AND msg.id < ?' : '';
   const sql = `SELECT msg.id, msg.role, msg.content, msg.reasoning,
       (typeof(msg.steps_json) = 'text' AND msg.steps_json <> '') AS has_steps,
-      msg.unfinished, msg.created_at, msg.speaker, msg.prompt_bypass, msg.usage_json, am.display_name AS model_name
+      msg.unfinished, msg.created_at, msg.speaker, msg.prompt_bypass, msg.usage_json, msg.turn_context_json, am.display_name AS model_name
     FROM ai_chat_messages msg LEFT JOIN ai_models am ON msg.model_row_id = am.id
     WHERE msg.chat_id = ?${whereMore}
     ORDER BY msg.id ${limit > 0 ? 'DESC' : 'ASC'}${limit > 0 ? ' LIMIT ' + limit : ''}`;
@@ -36,18 +36,20 @@ function readHistoryPage(db, id, { limit, before }) {
    *（GET /chats/:id/messages/:mid/steps，返回原文）。
    * 只按条数（原先是 60 条）不看体积会漏：实测 60 条 × 2MB 仍然是 120MB 的响应，
    * 所以两个条件同时卡，谁先到谁生效。 */
-  const FOLD_KEEP = 60;
-  const FOLD_BYTES = 8 * 1024 * 1024;   // 最近这段轨迹的累计字节上限
+  const FOLD_KEEP = deferSteps ? 8 : 60;
+  const FOLD_BYTES = deferSteps ? 128 * 1024 : 8 * 1024 * 1024;
   let trailBytes = 0;
   const stepsById = new Map();
   const candidateIds = messages.slice(-FOLD_KEEP).filter((m) => m.has_steps).map((m) => m.id);
   if (candidateIds.length) {
     const stmt = db.prepare(`SELECT id, steps_json FROM ai_chat_messages
-      WHERE chat_id = ? AND id IN (${candidateIds.map(() => '?').join(',')}) ORDER BY id DESC`);
-    // 逐行从 SQLite 取值，预算耗尽即停。保留原有 JS 字符串长度口径，不裁剪轨迹原文。
-    for (const { id: mid, steps_json: raw } of stmt.iterate(id, ...candidateIds)) {
-      if (trailBytes + raw.length > FOLD_BYTES) break;
-      trailBytes += raw.length;
+      WHERE chat_id = ? AND id IN (${candidateIds.map(() => '?').join(',')})
+        AND length(CAST(steps_json AS BLOB)) <= ? ORDER BY id DESC`);
+    // SQLite filters oversized rows before transferring JSON to JS. Deferred traces stay intact.
+    for (const { id: mid, steps_json: raw } of stmt.iterate(id, ...candidateIds, FOLD_BYTES)) {
+      const bytes = Buffer.byteLength(raw);
+      if (trailBytes + bytes > FOLD_BYTES) break;
+      trailBytes += bytes;
       try { stepsById.set(mid, JSON.parse(raw)); } catch { stepsById.set(mid, null); }
     }
   }
@@ -65,6 +67,9 @@ function readHistoryPage(db, id, { limit, before }) {
       m.usage = null;
     }
     delete m.usage_json;
+    try { m.turn_context = m.turn_context_json ? JSON.parse(m.turn_context_json) : null; }
+    catch { m.turn_context = null; }
+    delete m.turn_context_json;
   }
   return { messages, hasMore };
 }

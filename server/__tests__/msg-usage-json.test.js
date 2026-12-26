@@ -109,7 +109,7 @@ describe('写入与读回', () => {
   it('回合结束与中断那两处插入都带上了这一列（不能只补正常收尾那条路）', () => {
     const src = fs.readFileSync(path.resolve(__dirname, '../routes/ai.js'), 'utf8');
     const runs = src.match(/insertAssistantMsg\.run\(/g) || [];
-    const withUsage = src.match(/insertAssistantMsg\.run\([\s\S]{0,900}?\bturnUsage \? JSON\.stringify\(turnUsage\) : null\)/g) || [];
+    const withUsage = src.split('\n').filter(line => line.includes('insertAssistantMsg.run(') && line.includes('turnUsage ? JSON.stringify(turnUsage) : null'));
     expect(runs.length).toBe(3);
     expect(withUsage.length).toBe(2);
   });

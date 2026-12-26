@@ -104,7 +104,8 @@ describe('定时任务存储与 Agent 工具', () => {
   });
 
   it('Agent 工具 scheduled_task：create / list / get / update / delete 全链路', () => {
-    const c = store.execTool({
+    const tool = (args) => store.execTool(args, { chatId });
+    const c = tool({
       action: 'create', name: 'Agent 建的任务', prompt: '每天总结', schedule_type: 'daily', time_of_day: '08:30',
       exec_mode: 'new_reuse', model_id: modelId, thinking_level: 'medium', enabled: true,
     });
@@ -113,38 +114,42 @@ describe('定时任务存储与 Agent 工具', () => {
     expect(m).toBeTruthy();
     const id = Number(m[1]);
 
-    const list = store.execTool({ action: 'list' });
+    const list = tool({ action: 'list' });
     const parsed = JSON.parse(list.output);
     expect(parsed.tasks.some((x) => x.id === id && x.name === 'Agent 建的任务')).toBe(true);
 
-    const get = JSON.parse(store.execTool({ action: 'get', id }).output);
+    const get = JSON.parse(tool({ action: 'get', id }).output);
     expect(get.name).toBe('Agent 建的任务');
     expect(get.schedule_desc).toContain('每天 08:30');
 
-    const upd = store.execTool({ action: 'update', id, enabled: false, time_of_day: '09:15' });
+    const upd = tool({ action: 'update', id, enabled: false, time_of_day: '09:15' });
     expect(upd.error).toBeUndefined();
-    const after = JSON.parse(store.execTool({ action: 'get', id }).output);
+    const after = JSON.parse(tool({ action: 'get', id }).output);
     expect(after.enabled).toBe(false);
     expect(after.time_of_day).toBe('09:15');
     expect(after.next_run_at).toBe(null);
 
-    const del = store.execTool({ action: 'delete', id });
+    const del = tool({ action: 'delete', id });
     expect(del.error).toBeUndefined();
-    expect(store.execTool({ action: 'get', id }).error).toContain('不存在');
+    expect(tool({ action: 'get', id }).error).toContain('不存在');
   });
 
-  it('审批接线：定时任务工具除 fullsend 外必须审批，且排在白名单放行之前', () => {
-    const src = fs.readFileSync(path.resolve(__dirname, '../routes/ai.js'), 'utf8');
-    const full = src.indexOf("if (policy === 'fullsend') return");
-    const mandatory = src.indexOf("if (name === 'scheduled_task')");
-    const white = src.indexOf('if (whiteAllowed) return');
-    expect(full).toBeGreaterThan(0);
-    expect(mandatory).toBeGreaterThan(full);
-    expect(white).toBeGreaterThan(mandatory);
-    expect(src).toContain("name: 'scheduled_task'");
-    expect(src).toContain('除「免除审批」模式外都需要你确认');
-    expect(src).toContain('case \'scheduled_task\'');
-    const schemas = fs.readFileSync(path.resolve(__dirname, '../utils/schemas.js'), 'utf8');
-    expect(schemas).toContain('scheduled_task:');
+  it('按创建会话授权，不因编辑、运行目标或模型参数转移', () => {
+    const a = (args) => store.execTool(args, { chatId });
+    const b = (args) => store.execTool(args, { chatId: remoteChatId });
+    const created = a({ action: 'create', prompt: 'private task', enabled: false, creator_chat_uuid: null });
+    const id = Number(/#(\d+)/.exec(created.output)[1]);
+    const uuid = db.prepare('SELECT uuid FROM ai_chats WHERE id = ?').get(chatId).uuid;
+    expect(store.readTask(id).creator_chat_uuid).toBe(uuid);
+    const edited = store.updateTask(id, { name: 'user updated', exec_mode: 'existing', target_chat_id: remoteChatId });
+    expect(edited.task.creator_chat_uuid).toBe(uuid);
+    expect(JSON.parse(b({ action: 'list' }).output).tasks.some(t => t.id === id)).toBe(false);
+    for (const action of ['get', 'update', 'delete']) expect(b({ action, id }).error).toContain('无权');
+    expect(a({ action: 'get', id }).output).toContain('user updated');
+    const shared = store.createTask({ prompt: 'shared', enabled: false, model_id: modelId, creator_chat_uuid: uuid }).task;
+    expect(shared.creator_chat_uuid).toBeNull();
+    expect(b({ action: 'update', id: shared.id, name: 'other editor' }).error).toBeUndefined();
+    expect(a({ action: 'get', id: shared.id }).output).toContain('other editor');
+    expect(JSON.parse(a({ action: 'options' }).output).models[0]).not.toHaveProperty('api_key');
   });
 });

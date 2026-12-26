@@ -1,6 +1,6 @@
 <template>
   <KModal :open="open" title="选择模型" board="panel" tall code="MODEL.BOX" ghost="MODEL" width="640px" ef-width="1080" @close="$emit('close')">
-    <div ref="listEl" class="picker-body">
+    <div class="picker-body">
       <div class="picker-bar">
         <EfSearch v-model="q" class="search" placeholder="搜索模型 / 提供商…" fallback-class="nu-input search" />
         <button
@@ -14,47 +14,49 @@
           {{ showBad ? '收起异常' : `展开异常 (${badCount})` }}
         </button>
       </div>
-      <div class="pinned" v-if="pinnedModels.length">
-        <div class="sec-label">固定</div>
-        <button
-          v-for="m in pinnedModels"
-          :key="'p' + m.id"
-          class="row"
-          :class="{ active: m.id === modelId, err: m.status === 'error' }"
-          type="button"
-          @click="pick(m)"
-          @contextmenu.prevent="togglePin(m, false)"
-        >
-          <i class="fas fa-thumbtack pin"></i>
-          <span class="name">{{ m.display_name || m.model_id }}</span>
-          <span class="prov">{{ m.provider_name }}</span>
-          <span class="lat" :class="latCls(m)">{{ latText(m) }}</span>
-        </button>
-      </div>
+      <div ref="listEl" class="picker-list">
+        <div class="pinned" v-if="pinnedModels.length">
+          <div class="sec-label">固定</div>
+          <button
+            v-for="m in pinnedModels"
+            :key="'p' + m.id"
+            class="row"
+            :class="{ active: m.id === modelId, err: m.status === 'error' }"
+            type="button"
+            @click="pick(m)"
+            @contextmenu.prevent="togglePin(m, false)"
+          >
+            <i class="fas fa-thumbtack pin"></i>
+            <span class="name">{{ m.display_name || m.model_id }}</span>
+            <span class="prov">{{ m.provider_name }}</span>
+            <span class="lat" :class="latCls(m)">{{ latText(m) }}</span>
+          </button>
+        </div>
 
-      <div v-for="g in groups" :key="g.provider" class="group">
-        <div class="sec-label">{{ g.provider }}</div>
-        <button
-          v-for="m in g.items"
-          :key="m.id"
-          class="row"
-          :class="{ active: m.id === modelId, err: m.status === 'error' }"
-          type="button"
-          @click="pick(m)"
-          @contextmenu.prevent="togglePin(m, !m.pinned)"
-        >
-          <i class="fas thumb" :class="m.pinned ? 'fa-thumbtack pin' : 'fa-circle'"></i>
-          <span class="name">{{ m.display_name || m.model_id }}</span>
-          <span class="mid">{{ m.model_id }}</span>
-          <span class="badge" :class="m.status || ''">{{ statusText(m) }}</span>
-          <span class="lat" :class="latCls(m)">{{ latText(m) }}</span>
-        </button>
+        <div v-for="g in groups" :key="g.provider" class="group">
+          <div class="sec-label">{{ g.provider }}</div>
+          <button
+            v-for="m in g.items"
+            :key="m.id"
+            class="row"
+            :class="{ active: m.id === modelId, err: m.status === 'error' }"
+            type="button"
+            @click="pick(m)"
+            @contextmenu.prevent="togglePin(m, !m.pinned)"
+          >
+            <i class="fas thumb" :class="m.pinned ? 'fa-thumbtack pin' : 'fa-circle'"></i>
+            <span class="name">{{ m.display_name || m.model_id }}</span>
+            <span class="mid">{{ m.model_id }}</span>
+            <span class="badge" :class="m.status || ''">{{ statusText(m) }}</span>
+            <span class="lat" :class="latCls(m)">{{ latText(m) }}</span>
+          </button>
+        </div>
+        <p v-if="!groups.length && !pinnedModels.length && badCount" class="muted fold-hint">
+          匹配的 {{ badCount }} 个模型均为异常，已折叠
+          <button class="k-btn sm" type="button" @click="showBad = true">展开异常模型</button>
+        </p>
+        <p v-else-if="!groups.length && !pinnedModels.length" class="muted">无匹配模型</p>
       </div>
-      <p v-if="!groups.length && !pinnedModels.length && badCount" class="muted fold-hint">
-        匹配的 {{ badCount }} 个模型均为异常，已折叠
-        <button class="k-btn sm" type="button" @click="showBad = true">展开异常模型</button>
-      </p>
-      <p v-else-if="!groups.length && !pinnedModels.length" class="muted">无匹配模型</p>
     </div>
   </KModal>
 </template>
@@ -87,8 +89,12 @@ watch(
 );
 
 function scrollToActive() {
-  const el = listEl.value?.querySelector?.('.row.active');
-  if (el) el.scrollIntoView({ block: 'center' });
+  const scroller = listEl.value;
+  const el = scroller?.querySelector('.row.active');
+  if (!el) return;
+  const box = scroller.getBoundingClientRect();
+  const row = el.getBoundingClientRect();
+  scroller.scrollTop += row.top + row.height / 2 - (box.top + box.height / 2);
 }
 
 const matched = computed(() => {
@@ -150,19 +156,19 @@ function latCls(m) {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 10px;
-  /* 搜索框 + 「展开异常」钉在弹窗正上方，列表往下滚也不跟着走。
-     真正的滚动容器是 KModal 的 .k-modal-body（overflow:auto + padding:16px），
-     所以这里用 top:-16px 抵掉那段 padding，再用负 margin 让条子铺满整宽 ——
-     这样滚过来的行是从它底下穿过去的，不会从 padding 缝里露出一截。 */
-  position: sticky;
-  top: -16px;
-  z-index: 2;
-  margin: -16px -16px 10px;
-  padding: 16px 16px 8px;
-  background: var(--surface-pop);
+  flex: none;
+  padding: 4px 4px 8px;
 }
-.search { flex: 1; min-width: 0; margin-bottom: 0; }
+:global(.k-modal-body:has(> .picker-body)),
+:global(:root[data-theme='endfield'] .efd-panel.tall .desc:has(> .picker-body)) {
+  display: flex;
+  min-height: 0;
+  overflow: hidden;
+}
+.picker-body { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
+.picker-list { min-height: 0; overflow: auto; }
+.search { flex: 1; min-width: 0; }
+.search :deep(.nu-input), .search :deep(.ef-search) { height: 32px; margin: 0; }
 .fold { flex-shrink: 0; white-space: nowrap; }
 .fold-hint { display: flex; align-items: center; gap: 10px; }
 .sec-label {

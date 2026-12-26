@@ -54,6 +54,7 @@ beforeEach(() => {
   updateSetting('approval_mode', 'auto');
   updateSetting('approval_auto_level', 'default');
   updateSetting('approval_model_row_id', String(reviewerId));
+  updateSetting('approval_review_prompt', '');
 });
 
 afterAll(async () => {
@@ -132,12 +133,29 @@ it('审批模式列表保持原样，自动审批权限等级单独存放在设�
   expect((await json('/settings', { approval_auto_level: '' }, 'PUT')).status).toBe(400);
 });
 
+it('保存、读取和恢复审批提示词；编辑只进入裁决系统消息', async () => {
+  const guidance = '涉及工作区以外的内容，请由用户确认。';
+  expect((await json('/settings', { approval_review_prompt: `  ${guidance}\n` }, 'PUT')).status).toBe(200);
+  expect((await (await json('/settings', undefined, 'GET')).json()).data.approval_review_prompt).toBe(guidance);
+  expect((await json('/settings', { approval_review_prompt: 'x'.repeat(4001) }, 'PUT')).status).toBe(400);
+  expect((await json('/settings', { approval_review_prompt: {} }, 'PUT')).status).toBe(400);
+  const events = await run('create_dir', { path: 'prompt-test' }, '{"decision":"unknown"}', String(reviewerId), { level: 'strict' });
+  expect(events.some(e => e.t === 'approval')).toBe(true);
+  expect(reviewCalls[0].messages[0].content).toContain(guidance);
+  expect(reviewCalls[0].messages[0].content).toContain('Do not use tools');
+  expect(reviewCalls[0].messages[1].content).not.toContain(guidance);
+  await run('write_file', { path: 'prompt-file.txt', content: 'x' }, '{"decision":"reject"}', String(reviewerId), { level: 'strict' });
+  expect(reviewCalls[0].messages[0].content).toContain(guidance);
+  expect((await json('/settings', { approval_review_prompt: '' }, 'PUT')).status).toBe(200);
+  expect((await (await json('/settings', undefined, 'GET')).json()).data.approval_review_prompt).toBe('');
+});
+
 it('自动审批权限等级按对应模式决定审批范围', () => {
   const outside = path.join(home, 'outside-policy.txt');
   const matrix = [
     ['strict', { writeIn: true, readOutside: true, high: true, scheduled: true, dbReview: false }],
-    ['default', { writeIn: false, readOutside: true, high: true, scheduled: true, dbReview: false }],
-    ['exempt', { writeIn: false, readOutside: true, high: true, scheduled: true, dbReview: false }],
+    ['default', { writeIn: false, readOutside: true, high: true, scheduled: false, dbReview: false }],
+    ['exempt', { writeIn: false, readOutside: true, high: true, scheduled: false, dbReview: false }],
     ['fullsend', { writeIn: false, readOutside: false, high: false, scheduled: false, dbReview: true }],
   ];
   for (const [level, expected] of matrix) {
@@ -148,7 +166,8 @@ it('自动审批权限等级按对应模式决定审批范围', () => {
     expect(readOutside.need, `${level} readOutside`).toBe(expected.readOutside);
     const high = decideApproval2(null, 'screen_capture', {}, cwd, null, true);
     expect(high.need, `${level} high`).toBe(expected.high);
-    const scheduled = decideApproval2(null, 'scheduled_task', { action: 'list' }, cwd, null, true);
+    const scheduled = decideApproval2(null, 'scheduled_task', { action: 'update' }, cwd, null, true);
+    expect(decideApproval2(null, 'scheduled_task', { action: 'list' }, cwd, null, true).need).toBe(false);
     expect(scheduled.need, `${level} scheduled`).toBe(expected.scheduled);
     const db = decideApproval2(null, 'kh_db_read', { table: 'settings' }, cwd, null, true);
     expect(db).toMatchObject({ need: true, level: 'red', isHigh: true, onceOnly: true, autoReview: expected.dbReview });
@@ -236,7 +255,7 @@ it('普通自动审批：工作目录内普通操作不再打扰审批，越界�
   expect(unclear.find(e => e.t === 'tool_result')?.error).toContain('用户拒绝');
 });
 
-it('宽松自动审批：工作目录内修改自动放行，高权限/定时任务交模型裁决', async () => {
+it('宽松自动审批：工作目录内修改和定时任务读操作均不询问', async () => {
   setAutoLevel('exempt');
   const write = await run('write_file', { path: 'loose-free.txt', content: 'ok' }, '{"decision":"reject"}', String(reviewerId), { level: 'exempt' });
   expect(write.some(e => e.t === 'approval')).toBe(false);
@@ -245,8 +264,8 @@ it('宽松自动审批：工作目录内修改自动放行，高权限/定时任
 
   const scheduled = await run('scheduled_task', { action: 'list' }, '{"decision":"approve"}', String(reviewerId), { level: 'exempt' });
   expect(scheduled.some(e => e.t === 'approval')).toBe(false);
-  expect(reviewCalls).toHaveLength(1);
-  expect(reviewInput(reviewCalls[0])).toMatchObject({ autoLevel: 'exempt', tool: 'scheduled_task' });
+  expect(reviewCalls).toHaveLength(0);
+  expect(scheduled.find(e => e.t === 'tool_result')?.output).toContain('tasks');
 });
 
 it('自动免除审批：数据库只读查询和终止进程交给模型裁决；其他等级仍由人工确认', async () => {

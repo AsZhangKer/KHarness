@@ -29,8 +29,20 @@ const TOOL_SCHEMAS = {
   delete_dir: { path: { type: 'string', required: true, desc: '要删除的目录路径（先做整树快照，可撤销恢复；严格模式下进回收站）' } },
   create_dir: { path: { type: 'string', required: true, desc: '要创建的目录路径' } },
   rename_file: { path: { type: 'string', required: true, desc: '原文件路径' }, new_path: { type: 'string', required: true, desc: '新文件路径' } },
+  skill_manage: {
+    action: { type: 'string', required: true, desc: 'list / get / create / update / delete / history / rollback' },
+    key: { type: 'string', desc: '自定义技能存储名称，例如 review-notes' },
+    format: { type: 'string', desc: '创建格式：single 单文件或 standard 标准目录，默认 standard' },
+    content: { type: 'string', desc: 'Markdown 技能正文或含 YAML 元数据的完整入口' },
+    description: { type: 'string', desc: '技能说明；已在 YAML 中提供时可省略' },
+    version: { type: 'string', desc: 'get 返回的版本，用于防止覆盖别人的更新' },
+    revision_id: { type: 'string', desc: 'rollback 要恢复的修订 ID' },
+  },
+  'session-title': { title: { type: 'string', required: true, desc: '当前未命名会话的标题（最多 60 字）' } },
+  context_info: {},
+  context_compress: {},
   scheduled_task: {
-    action: { type: 'string', required: true, desc: '操作：list / get / create / update / delete' },
+    action: { type: 'string', required: true, desc: '操作：list / get / options（列出可选工作区、模型和会话）/ create / update / delete' },
     id: { type: 'number', required: false, desc: '任务 ID（get/update/delete 必填）' },
     name: { type: 'string', required: false, desc: '任务名称' },
     prompt: { type: 'string', required: false, desc: '任务内容/提示词（create 必填）' },
@@ -45,7 +57,9 @@ const TOOL_SCHEMAS = {
     rrule: { type: 'string', required: false, desc: 'rrule 的 DTSTART + RRULE 文本' },
     exec_mode: { type: 'string', required: false, desc: '执行位置：new_reuse / new_each / existing' },
     project_id: { type: 'number', required: false, desc: '关联工作区 ID（不填=默认工作区）' },
+    project_uuid: { type: 'string', desc: '关联工作区 UUID，可替代 project_id' },
     target_chat_id: { type: 'number', required: false, desc: 'exec_mode=existing 时的已有会话 ID' },
+    target_chat_uuid: { type: 'string', desc: '已有会话 UUID，可替代 target_chat_id' },
     model_id: { type: 'number', required: false, desc: '模型行 ID（新会话模式必填）' },
     thinking_level: { type: 'string', required: false, desc: '思考强度：minimal/low/medium/high/xhigh/auto' },
     notify: { type: 'string', required: false, desc: '通知：important/always/fail/none' },
@@ -53,13 +67,25 @@ const TOOL_SCHEMAS = {
   }
 };
 
+const SCHEDULED_ACTIONS = Object.freeze(Object.fromEntries(['list', 'get', 'options', 'create', 'update', 'delete'].map(action => [`scheduled_task_${action}`, action])));
+function scheduledAction(name, args) {
+  if (name === 'scheduled_task') return String(args?.action || '').trim().toLowerCase();
+  return Object.hasOwn(SCHEDULED_ACTIONS, name) ? SCHEDULED_ACTIONS[name] : undefined;
+}
+for (const [name, action] of Object.entries(SCHEDULED_ACTIONS)) {
+  const { action: _, id, ...fields } = TOOL_SCHEMAS.scheduled_task;
+  TOOL_SCHEMAS[name] = action === 'list' || action === 'options' ? {}
+    : action === 'create' ? { ...fields, prompt: { ...fields.prompt, required: true } }
+    : { id: { ...id, required: true }, ...(action === 'update' ? fields : {}) };
+}
+
 // 旧工具名 → 新工具名：模型沿用旧调用习惯（或历史轨迹重放）时仍然可用，但不再出现在工具清单里
 // agent_spawn 自第七十五轮起与 agent_run 是同一件事（run 已改成派完立刻返回），留个口子给老习惯
-const TOOL_ALIASES = { search_files: 'grep', find_files: 'glob', agent_spawn: 'agent_run' };
+const TOOL_ALIASES = { search_files: 'grep', find_files: 'glob', agent_spawn: 'agent_run', session_title: 'session-title' };
 
 function resolveToolName(name) {
   const n = String(name || '');
   return TOOL_ALIASES[n] || n;
 }
 
-module.exports = { TOOL_SCHEMAS, TOOL_ALIASES, resolveToolName };
+module.exports = { TOOL_SCHEMAS, TOOL_ALIASES, resolveToolName, scheduledAction, SCHEDULED_ACTIONS };

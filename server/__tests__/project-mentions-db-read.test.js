@@ -65,6 +65,7 @@ describe('项目、点名与 KH 数据访问', () => {
     expect((await match('@demo @$demo @solo，@"nested @tool" @tool:foo @demo\\file')).map(s=>s.name)).toEqual(['demo','solo']);
     expect(await match('@demo')).toEqual([]);
     expect(await match('@$demo')).toEqual([skills[0]]);
+    expect(await match('@tool:read_file，@$demo@$solo @session:tool')).toEqual([skills[0], skills[1]]);
     expect(await match('@demo/path @demo\\path @tool:foo @"nested @tool"')).toEqual([]);
   });
   it.each(['default','strict','auto','exempt','fullsend'])('%s 及自动放行都需要每次批准', async mode => {
@@ -72,8 +73,47 @@ describe('项目、点名与 KH 数据访问', () => {
     expect(decideApproval2(null,'kh_db_read',{table:'settings'},dir,null,true)).toMatchObject({need:true,isHigh:true,onceOnly:true,level:'red'});
     expect(await execTool('kh_db_read',{table:'settings'},dir,{},null,false,mode,null,{approveSoftSelfKill:true})).toMatchObject({denied:true});
     expect(await execTool('read_file',{path:'kh.db'},dir,{},null,false,mode)).toHaveProperty('error');
-    expect(await execTool('run_command',{command:'echo kh.db'},dir,{},null,false,mode)).toMatchObject({denied:true});
-    expect(await execTool('run_background',{command:'echo ./kh.db'},dir,{},null,false,mode)).toMatchObject({denied:true});
+    expect(decideApproval2(null,'run_command',{command:'cat kh.db'},dir,null,true)).toMatchObject({denied: expect.any(String)});
+    expect(await execTool('run_command',{command:'cat kh.db'},dir,{},null,false,mode)).toMatchObject({denied:true});
+    expect(await execTool('run_background',{command:'echo x > ./kh.db'},dir,{},null,false,mode)).toMatchObject({denied:true});
+  });
+  it('命令里的 kh.db 搜索词与普通文本不误判；真正的文件参数和重定向仍拦截', async () => {
+    setMode('default');
+    const harmless = [
+      'export https_proxy=http://127.0.0.1:7897 http_proxy=http://127.0.0.1:7897 grep',
+      'export https_proxy=http://127.0.0.1:7897 http_proxy=http://127.0.0.1:7897 grep -rn "kh.db" .',
+      'export https_proxy=http://127.0.0.1:7897 http_proxy=http://127.0.0.1:7897; grep -rn "kh.db" .',
+      'rg kh.db .',
+      'grep -e kh.db file.txt',
+      'git grep -n kh.db',
+      'git -C . --no-pager grep kh.db',
+      'findstr /c:"kh.db" *.js',
+      'echo kh.db',
+      'echo ./kh.db',
+      'echo "note > kh.db"',
+      "echo 'x >> ./kh.db'",
+      'grep "kh.db > x" notes.txt',
+      'echo hi && grep "kh.db" notes.txt',
+    ];
+    for (const command of harmless) {
+      const d = decideApproval2(null, 'run_command', { command }, dir, null, false);
+      expect(d.denied, command).toBeUndefined();
+      expect(d.need, command).toBe(false);
+    }
+    const run = await execTool('run_command', { command: 'echo kh.db' }, dir, {}, null, false, 'default', null, { approveSoftSelfKill: true });
+    expect(run.denied).toBeUndefined();
+    expect(run.output).toContain('kh.db');
+
+    const blocked = [
+      'cat kh.db', 'cat ./kh.db', 'cat kh.db-wal', 'cp source kh.db',
+      'grep foo kh.db', 'git grep foo kh.db', 'grep -f kh.db notes', 'grep --file=kh.db notes',
+      'grep -fkh.db notes', 'rg foo kh.db', 'findstr foo kh.db', 'findstr /g:kh.db notes',
+      'echo x > kh.db', 'echo x >> ./kh.db', 'echo x >kh.db', 'echo x > "kh.db"', 'cat 2> kh.db', 'cat < kh.db',
+      'sqlite3 kh.db select', 'echo kh.db && cat kh.db', 'dd if=kh.db of=copy',
+    ];
+    for (const command of blocked) {
+      expect(decideApproval2(null, 'run_command', { command }, dir, null, true).denied, command).toBeTruthy();
+    }
   });
   it('免除模式的真实对话：先审批才返回，两次查询各有一张审批卡', async () => {
     let upstreamCalls = 0;

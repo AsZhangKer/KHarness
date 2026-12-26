@@ -97,7 +97,7 @@ describe('设置页按需加载', () => {
     expect(calls.database).not.toHaveBeenCalled();
     await select('隐私');
     await vi.waitFor(() => expect(host.textContent).toContain('test.db'));
-    expect(calls.database).toHaveBeenCalledTimes(1);
+    expect(calls.database).toHaveBeenCalledExactlyOnceWith({ counts: 0 });
   });
 
   it('搜索支持多词和键盘跳转，且网络与环境共用代理表单状态', async () => {

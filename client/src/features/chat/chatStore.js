@@ -11,6 +11,7 @@ import { running } from '../../stores/running';
 import { soundDone, soundError, soundApproval, soundQuestion } from '../../utils/sound';
 import { logErr } from '../../utils/errlog';
 import { errReport, toastErr } from '../../utils/errText';
+import { readMentions } from '../../utils/mentions';
 import { sourceMarker } from '../../utils/dropped-files';
 import { isCollapsed, setCollapsed } from '../../utils/collapse';
 
@@ -150,6 +151,7 @@ const streams = new Map();
    现在事件只写**自己那条会话**的桶，人正在看的那条才镜像进 state 供界面显示。 */
 const tasksByChat = {};      // chatId（新会话是 'tmp'）→ 侧栏 plan 任务清单
 const subagentsByChat = {};  // chatId → { 子智能体 id → 状态 }
+let usageRequest;
 let openSeq = 0;             // openChat 的序号：几条切换同时在飞时只让最后那次的响应落地
 const earlierByChat = new Map(); // 和各会话的消息缓冲对应，生成中切回时恢复游标状态
 
@@ -306,6 +308,7 @@ function normMessage(m) {
     // 界面点「加载轨迹」时走 getMsgSteps 单独取。
     steps_folded: !!m.steps_folded,
     usage: m.usage || null,
+    turn_context: Array.isArray(m.turn_context) ? m.turn_context : null,
     model_name: m.model_name || '',
     // 托管模式：监工与工作者的话在同一条会话里，靠这个字段分气泡
     speaker: m.speaker || '',
@@ -437,6 +440,7 @@ export function useChatStore() {
     if (item.bypassSystem) { toast('忽略系统提示词的消息不能作为插话，请等待自动发送。', 'warn', 4000); return false; }
     const text = String(item.text || '').trim();
     if (!text) return false;
+    if (readMentions(text).length) { toast('含 @ 引用的消息请等待队列自动发送，插话不会展开引用。', 'warn'); return false; }
     if (text.length > 20000) { toast('插话内容最多 20000 字，请缩短后再试。', 'warn', 4000); return false; }
     const key = item.chatId || 'tmp';
     if (!state.chatId || key !== queueOwner()) return false;
@@ -462,7 +466,7 @@ export function useChatStore() {
     // 列表页也要订阅事件流：以前只有 openChat 才建，人停在列表页时
     // 另一端新建/删掉的会话根本推不过来（他报的「电脑上建了会话，手机/另一端要刷新才看见」）
     ensurePeerStream();
-    const [ps, cs] = await Promise.all([aiApi.getProjects(), aiApi.getChats()]);
+    const [ps, cs] = await Promise.all([aiApi.getProjects(), aiApi.getChats({ lean: 1 })]);
     let pinnedSet = new Set();
     try {
       pinnedSet = new Set(JSON.parse(localStorage.getItem('nu_pinned_chats') || '[]'));
@@ -625,19 +629,39 @@ export function useChatStore() {
    * 快路径（这条会话还在生成）也回服务端读配置：只取那一小份，不拖整段消息。
    * 老后端没这条路由（404）就退回整份 GET —— 宁可多拉一次消息，也不能让界面留着别条会话的模型。
    */
-  async function loadChatMeta(id) {
+  async function loadChatMeta(id, seq) {
     let chat = null;
     try {
-      chat = await aiApi.getChatSettings(id);
+      chat = await aiApi.getChatSettings(id, { defer_usage: 1 });
     } catch (e) {
-      try { chat = (await aiApi.getChat(id))?.chat || null; } catch { /* 读不到就保持现状，别把切换卡住 */ }
+      try { chat = (await aiApi.getChat(id, { limit: 1, defer_steps: 1, defer_usage: 1 }))?.chat || null; } catch { /* 读不到就保持现状，别把切换卡住 */ }
     }
     // 等回来时人可能已经切到别的会话了 —— 别把这条会话的配置写到别人身上
-    if (state.chatId === id) applyChatMeta(chat);
+    if (seq === openSeq && state.chatId === id) applyChatMeta(chat);
   }
 
   /** 首屏取多少条：够铺满十几屏、也够「展开更早」翻几批；更早的走 loadEarlier 补 */
-  const OPEN_LIMIT = 200;
+  const OPEN_LIMIT = 32;
+
+  function refreshOpenContextUsage(id, seq) {
+    if (typeof aiApi.getChatContextUsage !== 'function') return;
+    const request = usageRequest = new AbortController();
+    const tick = state.streamTick;
+    const before = state.contextUsed;
+    void aiApi.getChatContextUsage(id, request.signal).then(({ usage } = {}) => {
+      if (!usage || request.signal.aborted || seq !== openSeq || id !== state.chatId
+          || state.streamTick !== tick || state.contextUsed !== before) return;
+      applyContextUsage(usage);
+    }).catch(() => {}).finally(() => { if (usageRequest === request) usageRequest = null; });
+  }
+
+  function applyContextUsage(usage) {
+    state.contextLimit = usage.limit || 0;
+    state.contextConfigured = usage.configured_limit || 0;
+    state.contextUsed = usage.used || 0;
+    state.contextNext = usage.next_request || 0;
+    state.contextLive = usage.live || 0;
+  }
 
   /** 历史页只读消息；同一页在途时不重复请求，快速切走再切回也不接收旧结果。 */
   async function loadEarlier(n = 20) {
@@ -648,7 +672,7 @@ export function useChatStore() {
     const seq = openSeq;
     state.loadingEarlier = true;
     try {
-      const res = await aiApi.getChat(id, { limit: n, before: cursor, history_only: 1 });
+      const res = await aiApi.getChat(id, { limit: n, before: cursor, history_only: 1, defer_steps: 1 });
       if (seq !== openSeq || state.chatId !== id) return;
       const list = state.messages;
       if (list.find((m) => Number.isSafeInteger(m.id) && m.id > 0)?.id !== cursor) return;
@@ -671,6 +695,7 @@ export function useChatStore() {
     // 谁后回来谁覆盖 —— 于是「自由会话切去某个项目再切回来，工作目录变成了那个项目的根」
     // 这种只在手快时才出现、Ctrl+R 又好回去的毛病（第七十三轮 ①，不稳定复现的正是竞态的形状）。
     const seq = ++openSeq;
+    usageRequest?.abort();
     // 载入中：界面据此显示「正在载入会话…」，而不是先闪一下空态再突然冒出消息
     if (id) state.loading = true;
     try {
@@ -684,7 +709,7 @@ export function useChatStore() {
       if (String(state.draft || '').trim()) state.drafts[state.chatId] = state.draft;
       else delete state.drafts[state.chatId];
     }
-    state.draft = id && state.drafts[id] ? state.drafts[id] : '';
+    if (state.chatId !== id) state.draft = id && state.drafts[id] ? state.drafts[id] : '';
     // 附件同草稿一个口径：切走时存进这条会话的桶，切回来原样取出来。
     if (state.chatId !== id) {
       const key = state.chatId || 'tmp';
@@ -692,6 +717,14 @@ export function useChatStore() {
       else delete state.attachmentsByChat[key];
     }
     if (state.chatId !== id) state.attachments = (state.attachmentsByChat[id || 'tmp'] || []).slice();
+    if (state.chatId !== id) {
+      applyContextUsage({});
+      state.usage = {};
+      state.messages = [];
+      state.cwd = '';
+      state.insertItems = [];
+      state.loadedSkills = [];
+    }
     state.chatId = id;
     state.loadingEarlier = false;
     // 生成中快路径复用会话的消息缓冲，同时恢复这份缓冲对应的分页状态。
@@ -714,12 +747,12 @@ export function useChatStore() {
       if (!state.messages.includes(inflight.live)) state.messages.push(inflight.live);
       // 消息可以不重新拉，**配置与用量必须回服务端读一次** —— 以前这条快路径整段省了，
       // 于是模型/开关/工作目录/百分比全留着上一条会话的值
-      await Promise.all([loadChatMeta(id), refreshTasks(id)]);
+      await Promise.all([loadChatMeta(id, seq), refreshTasks(id, seq)]);
       if (seq !== openSeq) return;
     } else {
       // 只取最近一段：几百条消息一次性回传 + 解析 + 建响应式代理，就是「切会话卡一下」的主因。
       // 更早的在人点「加载更早」时再按 before 往前翻（服务端支持 limit/before，见 routes/ai.js）。
-      const res = await aiApi.getChat(id, { limit: OPEN_LIMIT });
+      const res = await aiApi.getChat(id, { limit: OPEN_LIMIT, defer_steps: 1, defer_usage: 1 });
       if (seq !== openSeq) return;   // 迟到的上一条会话的响应：一个字都不许再写
       const chat = res?.chat || {};
       state.messages = (res?.messages || []).map(normMessage);
@@ -729,14 +762,7 @@ export function useChatStore() {
       tasksByChat[id] = state.tasks;
       if (seq === openSeq) state.loading = false;
       applyChatMeta(chat);
-      if (res?.usage) {
-        state.usage = res.usage;
-        state.contextLimit = res.usage.limit || 0;
-        state.contextConfigured = res.usage.configured_limit || 0;
-        state.contextUsed = res.usage.used || 0;
-        state.contextNext = res.usage.next_request || 0;
-        state.contextLive = res.usage.live || 0;
-      }
+      if (res?.usage) applyContextUsage(res.usage);
       // 流式中的 live 回复挂回列表
       if (inflight?.live && !state.messages.includes(inflight.live)) {
         state.messages.push(inflight.live);
@@ -745,8 +771,10 @@ export function useChatStore() {
     }
     // 右栏那四格换成这条会话自己的「上一轮明细」（两条路径都要，见 syncTurnUsage）
     syncTurnUsage();
-    await refreshSidecar(id);
+    void refreshSidecar(id, seq);
+    refreshOpenContextUsage(id, seq);
     // 切回来时这条会话空闲、队列里还攒着它自己的话：补发出去（切走时没发的那半）
+    if (seq === openSeq) state.loading = false;
     if (flush) flushQueue(id);
     } finally {
       // 异常、seq 不符、正常结束都复位：否则一条读失败的会话会让界面永远停在「载入中」
@@ -755,25 +783,26 @@ export function useChatStore() {
   }
 
   /** 侧栏 plan 清单：按会话读，回来时人可能已经切走了 —— 只写给原来那条会话 */
-  async function refreshTasks(chatId) {
+  async function refreshTasks(chatId, seq = openSeq) {
     if (!chatId) return;
     try {
       const t = await aiApi.getTasks(chatId);
       const list = Array.isArray(t) ? t : (t?.tasks || []);
+      if (seq !== openSeq) return;
       tasksByChat[chatId] = list;
       if (state.chatId === chatId) state.tasks = list;
     } catch { /* 读不到保持现状，别把切换卡住 */ }
   }
 
-  async function refreshSidecar(chatId) {
+  async function refreshSidecar(chatId, seq = openSeq) {
     if (!chatId) return;
     try {
       const [ins, sk] = await Promise.all([
         aiApi.getInsert(chatId),
-        aiApi.getChatSkills(chatId),
+        aiApi.getChatSkills(chatId, { loaded_only: 1 }),
       ]);
       // 这两格也是「正在看的那条会话」的：等回来时人切走了就不写（否则侧栏显示别条会话的待注入项）
-      if (state.chatId === chatId) {
+      if (seq === openSeq && state.chatId === chatId) {
         state.insertItems = ins?.items || [];
         state.loadedSkills = sk?.loaded || [];
       }
@@ -1065,6 +1094,12 @@ export function useChatStore() {
           }
         }
       }
+      refreshTree();
+    } else if (t === 'turn_context') {
+      reply.turn_context = Array.isArray(evt.entries) ? evt.entries : null;
+    } else if (t === 'session_title') {
+      const row = state.chats.find(x => Number(x.id) === Number(evt.chat_id || c.chatId));
+      if (row && evt.title) row.title = evt.title;
       refreshTree();
     } else if (t === 'model') {
       reply.model_name = evt.name;
@@ -1370,6 +1405,7 @@ export function useChatStore() {
   }
 
   async function send(content, opts = {}) {
+    if (state.loading && !opts.fromQueue) return;
     const continueMode = !!opts.continue;
     let text = continueMode ? '' : String(content ?? state.draft ?? '').trim();
     const rawInput = text;
@@ -1527,7 +1563,7 @@ export function useChatStore() {
     // 要在**这条流自己那份**消息数组里做：人可能已经切到别的会话，state.messages 是别人的列表
     const ownerArr = state.msgBuf[finalKey] || state.msgBuf[runId] || state.messages;
     let liveIdx = ownerArr.indexOf(live);
-    if (!accepted && attachments.length) {
+    if (!accepted && !continueMode) {
       if (liveIdx > 0 && ownerArr[liveIdx - 1].role === 'user' && !ownerArr[liveIdx - 1].id) {
         ownerArr.splice(liveIdx - 1, 1);
         liveIdx--;
@@ -2020,11 +2056,6 @@ export function useChatStore() {
     }
   }
 
-  async function updateTask(id, patch) {
-    await aiApi.updateTask(id, patch);
-    await refreshTasks(state.chatId);
-  }
-
   function historyFromMessages() {
     const list = [];
     for (const m of state.messages) {
@@ -2274,7 +2305,6 @@ export function useChatStore() {
     pressChat,
     cancelPress,
     setContext,
-    updateTask,
     historyFromMessages,
   };
   return _storeInstance;

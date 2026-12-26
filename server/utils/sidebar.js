@@ -146,7 +146,7 @@ function appendMessage(threadId, role, content, steps) {
 const MODEL_SELECT = `
   SELECT m.id AS row_id, m.model_id, m.display_name,
          p.base_url, p.api_key, p.proxy_enabled, p.proxy_host, p.proxy_port,
-         p.api_style, p.max_tokens, p.custom
+         p.api_style, p.full_url, p.max_tokens, p.custom
   FROM ai_models m JOIN ai_providers p ON m.provider_id = p.id
 `;
 

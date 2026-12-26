@@ -196,6 +196,7 @@
             :steps="m.steps"
             :timeline="m.timeline"
             :usage="m.usage"
+            :turn-context="m.turn_context"
             :model_name="m.model_name"
             :speaker="m.speaker"
             :prompt-bypass="!!m.prompt_bypass"
@@ -353,7 +354,6 @@
       :dock-w="dockW"
       :drawer-open="dockOpen"
       @undo="onUndo"
-      @update-task="onUpdateTask"
       @press="store.pressChat"
       @cancel-press="store.cancelPress"
       @set-context="store.setContext"
@@ -1202,11 +1202,12 @@ onMounted(async () => {
   // 「返回」按钮走的是 /chat（不带 id），但 store 里还是刚才那段会话，这一屏渲染出来的就是它。
   // 先按现状贴一次底，别等下面四个请求：它们跑完之前那一屏停在会话顶部（他就是从这儿进来的）。
   if (id || store.state.messages.length) scrollBottomAfterSettle();
-  await Promise.all([store.refreshTree(), store.refreshModels(), remote.refresh(), store.loadGlobalApproval()]);
-  loadLanbridge();
+  const init = Promise.allSettled([store.refreshTree(), store.refreshModels(), remote.refresh(), store.loadGlobalApproval()]);
+  void loadLanbridge();
   // 直接以 /chat/:id 打开（或刷新）时没人滚过：切会话那条路只在路由参数变化时跑，
   // 首屏就停在最上面。和切会话同一套「跟到内容长齐」。
   if (id) { await store.openChat(id); scrollBottomAfterSettle(); }
+  await init;
   // query.model 预选
   const mid = Number(route.query.model);
   if (mid) {
@@ -2306,10 +2307,6 @@ async function onApprove(allow) {
 
 async function onAnswer(payload) {
   await store.answerQuestion(payload);
-}
-
-async function onUpdateTask(id, patch) {
-  await store.updateTask(id, patch);
 }
 
 function cycleModel() {

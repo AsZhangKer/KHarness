@@ -38,7 +38,7 @@ function stageImport(buffer, originalName) {
   return { staged: true, file, bytes: buffer.length, tables: info.tables, counts: info.counts };
 }
 
-function status() {
+function status({ counts = true } = {}) {
   let bytes = 0;
   try { bytes = fs.statSync(DB_PATH).size; } catch (e) { /* 还没建库 */ }
   let imports = [];
@@ -48,7 +48,7 @@ function status() {
   } catch (e) { /* 目录还没建 */ }
   // 这是当前库的展示状态，不是导入体检。不要在打开「关于」时同步扫描全库做完整性校验。
   let current = null;
-  try { current = sqlitefile.tableCounts(db); } catch { /* 无法读取计数时仍返回路径及导入状态 */ }
+  if (counts) try { current = sqlitefile.tableCounts(db); } catch { /* 无法读取计数时仍返回路径及导入状态 */ }
   return {
     path: DB_PATH,
     data_dir: DATA_DIR,

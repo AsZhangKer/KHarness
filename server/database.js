@@ -451,6 +451,8 @@ const MIGRATIONS = [
   // 右栏「用量信息」那四格以前只活在 SSE done 帧的内存里，一刷新就归零，
   // 也从来没有「上一轮的结果」可看（他第七十四轮报的那条）。回合末随 assistant 消息落库。
   'ALTER TABLE ai_chat_messages ADD COLUMN usage_json TEXT',
+  'ALTER TABLE ai_chat_messages ADD COLUMN turn_context_json TEXT',
+  'ALTER TABLE ai_chat_messages ADD COLUMN session_refs_json TEXT',
   // 这条用户消息是用 /prompt-bypass（/pb）发的：状态保留在消息行上，刷新后气泡旁仍能标出黄色感叹号
   'ALTER TABLE ai_chat_messages ADD COLUMN prompt_bypass INTEGER DEFAULT 0',
   // 定时任务：自定义重复（按周多选 / 按月多选日期）与关闭新聊天时绑定的执行器会话
@@ -471,6 +473,7 @@ const MIGRATIONS = [
 // max_tokens 仅 anthropic 用（0 = 不发送该参数，空 = 8192）；custom 存自定义协议的 JSON 配置
 const PROTOCOL_MIGRATIONS = [
   'ALTER TABLE ai_providers ADD COLUMN api_style TEXT DEFAULT \'openai\'',
+  'ALTER TABLE ai_providers ADD COLUMN full_url INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE ai_providers ADD COLUMN max_tokens INTEGER DEFAULT 0',
   'ALTER TABLE ai_providers ADD COLUMN custom TEXT DEFAULT \'\''
 ];
@@ -677,6 +680,8 @@ function initDatabase() {
   require('./utils/approval-upgrade').retireApprovalLab(db);
   // 放在 runMigrations 之后：重建用的是「补齐所有历史列之后」的那份原文
   migrateChatModelNullable();
+  require('./utils/entity-uuid').migrateEntityUuids(db);
+  require('./utils/history-revision').initHistoryRevision(db);
   insertDefaultData();
   backfillThinkingSupport();
   fixFreeChatDefaultCwd();

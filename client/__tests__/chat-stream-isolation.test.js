@@ -218,8 +218,8 @@ describe('队列按会话分桶：切走时不许把话发到别处', () => {
 describe('接线：切会话与发请求不再带着别人那份', () => {
   it('openChat 有序号守卫，两趟 GET 错身而过时只让最后那次落地', () => {
     expect(SRC).toMatch(/const seq = \+\+openSeq;/);
-    expect(SRC).toMatch(/const res = await aiApi\.getChat\(id, \{ limit: OPEN_LIMIT \}\);\s*if \(seq !== openSeq\) return;/);
-    expect(SRC).toMatch(/await Promise\.all\(\[loadChatMeta\(id\), refreshTasks\(id\)\]\);\s*\n\s*if \(seq !== openSeq\) return;/);
+    expect(SRC).toMatch(/const res = await aiApi\.getChat\(id, \{ limit: OPEN_LIMIT, defer_steps: 1, defer_usage: 1 \}\);\s*if \(seq !== openSeq\) return;/);
+    expect(SRC).toMatch(/await Promise\.all\(\[loadChatMeta\(id, seq\), refreshTasks\(id, seq\)\]\);\s*\n\s*if \(seq !== openSeq\) return;/);
   });
 
   it('已有会话的请求体不再带界面上那份 cwd（会话行是唯一事实源）', () => {

@@ -81,7 +81,7 @@ function pickThinking(raw, fallback = 'medium') {
 }
 
 function chatOptions() {
-  return db.prepare(`SELECT c.id, c.title, c.project_id, c.model_row_id, c.thinking_level, c.remote_id, c.updated_at,
+  return db.prepare(`SELECT c.id, c.uuid, c.title, c.project_id, c.model_row_id, c.thinking_level, c.remote_id, c.updated_at,
       p.name AS project_name, p.remote_id AS project_remote_id,
       COALESCE(c.remote_id, p.remote_id, 0) AS effective_remote_id,
       COALESCE(rh.name, ph.name, '') AS remote_host_name,
@@ -156,7 +156,9 @@ function parseTask(body, existing = null) {
   let target_chat_id = null;
   let project_id = null;
   if (exec_mode === 'existing') {
-    const raw = b.target_chat_id ?? existing?.target_chat_id;
+    const selected = b.target_chat_uuid ? db.prepare('SELECT id FROM ai_chats WHERE uuid = ? AND user_id = 1').get(String(b.target_chat_uuid)) : null;
+    if (b.target_chat_uuid && (!selected || (b.target_chat_id != null && Number(b.target_chat_id) !== selected.id))) return { error: '执行会话 UUID 无效或与 ID 不一致' };
+    const raw = selected?.id ?? b.target_chat_id ?? existing?.target_chat_id;
     const cid = parseInt(raw, 10);
     if (!Number.isInteger(cid) || cid < 1) {
       return { error: '执行位置为「使用已有会话」时，必须选择一个已有会话作为执行器' };
@@ -181,7 +183,9 @@ function parseTask(body, existing = null) {
     model_id = Number(chat.model_row_id);
     thinking_level = pickThinking(chat.thinking_level, 'medium');
   } else {
-    const rawPid = b.project_id !== undefined ? b.project_id : existing?.project_id;
+    const selected = b.project_uuid ? db.prepare('SELECT id FROM projects WHERE uuid = ?').get(String(b.project_uuid)) : null;
+    if (b.project_uuid && (!selected || (b.project_id != null && Number(b.project_id) !== selected.id))) return { error: '工作区 UUID 无效或与 ID 不一致' };
+    const rawPid = selected?.id ?? (b.project_id !== undefined ? b.project_id : existing?.project_id);
     if (rawPid !== undefined && rawPid !== null && rawPid !== '' && Number(rawPid) !== 0) {
       const pid = parseInt(rawPid, 10);
       if (!Number.isInteger(pid) || pid < 1) return { error: '关联工作区无效' };
@@ -224,18 +228,18 @@ function nextRequiredMessage(v) {
   return '该重复规则没有可执行的下一次时间';
 }
 
-function createTask(body) {
+function createTask(body, creatorChatUuid = null) {
   const v = parseTask(body);
   if (v.error) return { error: v.error };
   const next = v.enabled ? st.nextRunMs(v, Date.now()) : null;
   if (v.enabled && next == null) return { error: nextRequiredMessage(v) };
   const r = db.prepare(`INSERT INTO scheduled_tasks
     (name, prompt, schedule_type, time_of_day, weekday, custom_mode, weekdays, month_days, run_date, timezone, rrule,
-     exec_mode, project_id, target_chat_id, model_id, thinking_level, new_chat, notify, enabled, next_run_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+     exec_mode, project_id, target_chat_id, model_id, thinking_level, new_chat, notify, enabled, next_run_at, creator_chat_uuid)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
     .run(v.name, v.prompt, v.schedule_type, v.time_of_day, v.weekday, v.custom_mode, v.weekdays, v.month_days,
       v.run_date, v.timezone, v.rrule, v.exec_mode, v.project_id, v.target_chat_id, v.model_id, v.thinking_level,
-      v.new_chat, v.notify, v.enabled, next);
+      v.new_chat, v.notify, v.enabled, next, creatorChatUuid);
   return { task: readTask(r.lastInsertRowid) };
 }
 
@@ -306,21 +310,31 @@ function publicTask(t) {
 function execTool(rawArgs, ctx = {}) {
   const args = rawArgs && typeof rawArgs === 'object' ? { ...rawArgs } : {};
   const action = String(args.action || '').trim().toLowerCase();
-  if (!['list', 'get', 'create', 'update', 'delete'].includes(action)) {
-    return { error: 'action 必须是 list / get / create / update / delete 之一' };
+  if (!['list', 'get', 'options', 'create', 'update', 'delete'].includes(action)) {
+    return { error: 'action 必须是 list / get / options / create / update / delete 之一' };
+  }
+  // 从宿主会话取身份，不接受工具参数中的创建者或编辑者。
+  const caller = db.prepare('SELECT uuid, model_row_id FROM ai_chats WHERE id = ? AND user_id = 1').get(Number(ctx.chatId) || 0);
+  if (!caller?.uuid) return { error: '仅可从有效会话管理定时任务' };
+  const canManage = (task) => task && (task.creator_chat_uuid == null || task.creator_chat_uuid === caller.uuid);
+  if (action === 'options') {
+    const projects = db.prepare('SELECT id, uuid, name, root_path, remote_id FROM projects ORDER BY sort_order, id').all();
+    const models = db.prepare('SELECT id, model_id, display_name, disabled FROM ai_models ORDER BY id').all();
+    const chats = chatOptions();
+    return { output: JSON.stringify({ projects, models, chats }, null, 2) };
   }
   if (action === 'list') {
-    return { output: JSON.stringify({ tasks: listTasks().map(publicTask) }, null, 2) };
+    return { output: JSON.stringify({ tasks: listTasks().filter(canManage).map(publicTask) }, null, 2) };
   }
   let id = 0;
   if (action !== 'create') {
     id = parseInt(args.id, 10);
     if (!Number.isInteger(id) || id < 1) return { error: `${action} 需要提供有效的任务 id` };
   }
-  if (action === 'get') {
-    const t = readTask(id);
-    if (!t) return { error: `定时任务 #${id} 不存在` };
-    return { output: JSON.stringify(publicTask(t), null, 2) };
+  if (action !== 'create') {
+    const task = readTask(id);
+    if (!canManage(task)) return { error: `定时任务 #${id} 不存在或当前会话无权管理` };
+    if (action === 'get') return { output: JSON.stringify(publicTask(task), null, 2) };
   }
   const payload = { ...args };
   delete payload.action;
@@ -337,19 +351,12 @@ function execTool(rawArgs, ctx = {}) {
   }
   if (action === 'create') {
     // 模型没指定时默认沿用当前会话的模型，避免 AI 还要先问模型行 ID（显式传入时以传入为准）
-    if (payload.model_id === undefined || payload.model_id === null || payload.model_id === '') {
-      const cid = Number(ctx && ctx.chatId);
-      if (Number.isInteger(cid) && cid > 0) {
-        const own = db.prepare('SELECT model_row_id FROM ai_chats WHERE id = ?').get(cid);
-        if (own && own.model_row_id) payload.model_id = own.model_row_id;
-      }
-    }
-    const r = createTask(payload);
+    if (payload.model_id == null || payload.model_id === '') payload.model_id = caller.model_row_id;
+    const r = createTask(payload, caller.uuid);
     if (r.error) return { error: r.error };
     return { output: `已创建定时任务 #${r.task.id}（${r.task.name}）\n${JSON.stringify(publicTask(r.task), null, 2)}` };
   }
   if (action === 'update') {
-    if (!db.prepare('SELECT id FROM scheduled_tasks WHERE id = ?').get(id)) return { error: `定时任务 #${id} 不存在` };
     const r = updateTask(id, payload);
     if (r.error) return { error: r.error };
     return { output: `已更新定时任务 #${r.task.id}（${r.task.name}）\n${JSON.stringify(publicTask(r.task), null, 2)}` };

@@ -19,7 +19,8 @@ let models, calls;
 
 vi.mock('../src/api', () => ({
   aiApi: {
-    getProviders: async () => [{ id: 1, name: '假上游', base_url: 'http://127.0.0.1:1/v1', api_style: 'openai', model_count: 2 }],
+    getProviders: async () => [{ id: 1, name: '假上游', base_url: 'http://127.0.0.1:1/v1', api_key: 'fixture-key', api_style: 'openai', model_count: 2, ...calls.provider }],
+    updateProvider: async (id, body) => { calls.providerUpdates.push({ id, ...body }); calls.provider = body; },
     getModels: async () => models,
     getRemoteModels: async () => ({ list: REMOTE }),
     batchCreateModels: async (b) => {
@@ -105,7 +106,36 @@ beforeEach(() => {
     { id: 11, provider_id: 1, model_id: 'mock-a', display_name: 'A 模型', disabled: 0 },
     { id: 12, provider_id: 1, model_id: 'mock-b', display_name: 'mock-b', disabled: 0 },
   ];
-  calls = { create: [], remove: [], createErrors: [] };
+  calls = { create: [], remove: [], createErrors: [], providerUpdates: [], provider: {} };
+});
+
+describe('提供商完整 URL', () => {
+  it('旧设置默认不勾，完整 /responses 按原地址保存并自动选协议', async () => {
+    const host = mountPage();
+    await wait();
+    [...host.querySelectorAll('nav[aria-label="模型管理分类"] button')].find(b => b.textContent.trim() === '提供商').click();
+    await wait();
+    const open = async () => {
+      [...host.querySelectorAll('button')].find(b => b.textContent.trim() === '编辑').click();
+      await wait();
+    };
+    await open();
+    const box = dialog().querySelector('.provider-url-toggle input');
+    expect(box.checked).toBe(false);
+    box.checked = true;
+    box.dispatchEvent(new Event('change', { bubbles: true }));
+    const url = 'https://example.invalid/gateway/v1/responses?api-version=preview';
+    const input = dialog().querySelector('input[type=url]');
+    input.value = url;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await wait();
+    expect(dialog().textContent).toContain('Responses API');
+    await clickBtn('保存');
+    expect(calls.providerUpdates[0]).toMatchObject({ base_url: url, full_url: 1, api_style: 'responses' });
+    await open();
+    expect(dialog().querySelector('.provider-url-toggle input').checked).toBe(true);
+    expect(dialog().querySelector('input[type=url]').value).toBe(url);
+  });
 });
 
 describe('管理模型弹窗', () => {

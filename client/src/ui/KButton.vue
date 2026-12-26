@@ -32,7 +32,7 @@
 <script setup>
 /**
  * 动作按钮。终末地主题下它换的是母本 .ef-pill 的解剖件，六套原主题保持 .k-btn 原样。
- * 图标只有母本三颗（设计稿/ai/WINDOW/*.html body 行内）：
+ * 图标只有母本三颗（D:/粥味数据库/ai/WINDOW/*.html body 行内）：
  *   取消/危险 = 两条 3.6 描边的叉；确认 = 6.7 半径的双弧循环箭。
  */
 import { computed } from 'vue';

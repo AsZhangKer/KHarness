@@ -69,13 +69,14 @@ export const aiApi = {
   deleteProject: (id, confirm) =>
     http.delete(`/ai/projects/${id}`, { params: confirm ? { confirm: 1 } : {} }).then(pick),
   reorderProjects: (ids) => http.post('/ai/projects/reorder', { ids }).then(pick),
-  getChats: () => http.get('/ai/chats').then(pick),
+  getChats: (params) => http.get('/ai/chats', { params }).then(pick),
   createChat: (b) => http.post('/ai/chats', b).then(pick),
   // opts 透传查询参数：手机端跑的那一轮电脑端看不到，靠定时的轻量探测（limit=3）发现变化
   getChat: (id, opts) => http.get(`/ai/chats/${id}`, opts ? { params: opts } : {}).then(pick),
   // 只要会话那一小份配置（模型/开关/审批/思考/工作目录）：切回一条正在生成的会话时用，
   // 别把整段消息拖过来。silent：老后端没这条路由，404 不该弹红条。
-  getChatSettings: (id) => http.get(`/ai/chats/${id}/settings`, { silent: true }).then(pick),
+  getChatSettings: (id, opts) => http.get(`/ai/chats/${id}/settings`, { silent: true, params: opts }).then(pick),
+  getChatContextUsage: (id, signal) => http.get(`/ai/chats/${id}/context-usage`, { silent: true, signal, timeout: 10000 }).then(pick),
   deleteChat: (id) => http.delete(`/ai/chats/${id}`).then(pick),
   // 回收站（会话 / 项目快照）
   trashList: () => http.get('/ai/trash').then(pick),
@@ -121,8 +122,9 @@ export const aiApi = {
   getAgentInfo: () => http.get('/ai/agent/info').then(pick),
   setCwd: (path, chat_id, base) => http.post('/ai/chat/cwd', { path, chat_id, base }).then(pick),
   // @文件提及的候选：本地列 fs、远程列 SFTP，只列一层（输入框补全用）
-  fsLs: (params) => http.get('/ai/fs/ls', { params, timeout: 15000 }).then(pick),
+  fsLs: (params, { silent = false } = {}) => http.get('/ai/fs/ls', { params, timeout: 15000, silent }).then(pick),
   mentionTools: (plan) => http.get('/ai/mentions/tools', { params: { plan: plan ? '1' : '0' }, silent: true }).then(pick),
+  mentionSessions: (params) => http.get('/ai/mentions/sessions', { params, silent: true, timeout: 5000 }).then(pick),
   // silent：审批/回答点下去却撞上 404（已超时）时，store 自己会说一句「已超时」，
   // 不该每次都甩一版含堆栈和台账的全量报错窗（他报的那串 404 就是这么来的）
   approve: (b, silent) => http.post('/ai/chat/approve', b, { timeout: 60000, silent: !!silent }).then(pick),
@@ -181,7 +183,7 @@ export const aiApi = {
   bulkTools: (names, enabled) => http.post('/ai/tools/bulk', { names, enabled }).then(pick),
 
   // 整库导出 / 导入（导入只是暂存，重启才应用）
-  getDatabase: () => http.get('/ai/database').then(pick),
+  getDatabase: (params) => http.get('/ai/database', { params }).then(pick),
   importDatabase: (file) => http.post('/ai/database/import', file, {
     headers: { 'content-type': 'application/octet-stream', 'x-file-name': encodeURIComponent(file.name || 'import.db') },
     timeout: 600000,
@@ -222,16 +224,18 @@ export const aiApi = {
   clearInsert: (chatId) => http.delete(`/ai/chats/${chatId}/insert`).then(pick),
   removeInsert: (chatId, index) => http.delete(`/ai/chats/${chatId}/insert/${index}`).then(pick),
   interject: (chatId, text) => http.post(`/ai/chats/${chatId}/interject`, { text }).then(pick),
-  getChatSkills: (chatId) => http.get(`/ai/chats/${chatId}/skills`).then(pick),
+  getChatSkills: (chatId, params) => http.get(`/ai/chats/${chatId}/skills`, { params }).then(pick),
   setChatSkills: (chatId, loaded) => http.put(`/ai/chats/${chatId}/skills`, { loaded }).then(pick),
   unloadChatSkill: (chatId, name) => http.post(`/ai/chats/${chatId}/skills/unload`, { name }).then(pick),
   getSkills: () => http.get('/ai/skills').then(pick),
   importSkill: (b) => http.post('/ai/skills', b).then(pick),
   deleteSkill: (name) => http.delete(`/ai/skills/${encodeURIComponent(name)}`).then(pick),
+  getSkillRecycle: () => http.get('/ai/skills/recycle').then(pick),
+  getSkillHistory: (name) => http.get(`/ai/skills/${encodeURIComponent(name)}/history`).then(pick),
+  rollbackSkill: (name, revision_id) => http.post(`/ai/skills/${encodeURIComponent(name)}/rollback`, { revision_id }).then(pick),
 
   // tasks / usage / trace / secrets / shell
   getTasks: (chat_id) => http.get('/ai/tasks', { params: { chat_id } }).then(pick),
-  updateTask: (id, b) => http.patch(`/ai/tasks/${id}`, b).then(pick),
   getUsage: (days) => http.get('/ai/usage/summary', { params: { days }, timeout: 30000 }).then(pick),
   searchTrace: (params) => http.get('/ai/trace/search', { params, timeout: 30000 }).then(pick),
   getSecrets: () => http.get('/ai/secrets').then(pick),

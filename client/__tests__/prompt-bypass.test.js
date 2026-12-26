@@ -28,8 +28,8 @@ describe('/prompt-bypass（/pb）忽略系统提示词', () => {
   it('服务端丢弃系统提示词、不进入工具循环，并把标记随消息持久化', () => {
     expect(ai).toContain('const promptBypass = !continueMode && req.body?.prompt_bypass === true;');
     expect(ai).toContain('const agent = !promptBypass && !!req.body?.agent;');
-    expect(ai).toMatch(/const plainAgentsBlock = async \(\) => \{\s*if \(promptBypass\) return '';/);
-    expect(ai).toContain('insertBypassMsg');
+    expect(ai).toMatch(/const plainAgentsBlock = async \(\) => \{\s*if \(promptBypass\) \{ setTurnContext\(\{\}\); return '';/);
+    expect(ai).toContain('insertUserMsg.run(chatId, content, userSpeaker, promptBypass ? 1 : 0,');
     expect(ai).toContain('user_prompt_bypass: promptBypass ? 1 : 0');
     expect(database).toContain('ALTER TABLE ai_chat_messages ADD COLUMN prompt_bypass INTEGER DEFAULT 0');
     expect(history).toContain('msg.prompt_bypass');

@@ -24,6 +24,16 @@
       >从此回退</button>
     </div>
 
+    <details v-if="role !== 'user' && turnContext?.length" class="turn-context">
+      <summary>已注入上下文 <span>{{ turnContext.length }} 项</span></summary>
+      <div class="turn-context-items">
+        <section v-for="(entry, i) in turnContext" :key="i">
+          <div>{{ entry.label }}</div>
+          <pre v-if="entry.content">{{ entry.content }}</pre>
+          <small v-if="entry.truncated">仅显示部分内容</small>
+        </section>
+      </div>
+    </details>
     <!-- 时间线：工具 / 思考 / 正文交错 -->
     <template v-if="role !== 'user'">
       <!-- 老消息的轨迹在打开会话时是折叠的（一条会话几百条 × 几十 KB，全量回传要十几兆）。
@@ -228,9 +238,9 @@
           v-if="sg.at"
           class="at-chip"
           type="button"
-          :title="`点击复制：${sg.abs}${sg.hint || ''}`"
+          :title="sg.session ? `复制会话引用 · ${sg.session}` : `点击复制：${sg.abs}${sg.hint || ''}`"
           @click="copyMention(sg.abs)"
-        ><i class="fas fa-at"></i>{{ sg.name }}</button>
+        >{{ sg.name }}<small v-if="sg.session" class="chip-session-id">{{ sg.session.slice(0, 8) }}…{{ sg.session.slice(-4) }}</small></button>
         <div
           v-else-if="sg.img"
           class="step-shot user-shot"
@@ -313,6 +323,7 @@ const props = defineProps({
   loadingSteps: { type: Boolean, default: false },
   timeline: { type: Array, default: null },
   usage: { type: Object, default: null },
+  turnContext: { type: Array, default: null },
   model_name: { type: String, default: '' },
   // 托管模式：同一条会话里监工与工作者各说各的，空 = 普通对话
   speaker: { type: String, default: '' },
@@ -365,6 +376,11 @@ function mentionSegments(text) {
   let last = 0;
   for (const mention of readMentions(text)) {
     if (mention.start > last) segs.push({ text: text.slice(last, mention.start) });
+    if (mention.session) {
+      segs.push({ at: true, name: '@' + mention.value, abs: text.slice(mention.start, mention.end), session: mention.session });
+      last = mention.end;
+      continue;
+    }
     const token = mention.tool ? mention.value.slice(5) : mention.value;
     const abs = mention.tool ? token : mention.skill ? `@${token}` : joinPath(props.cwd, token);
     segs.push({ at: true, name: '@' + token, abs, tool: mention.tool,
@@ -474,6 +490,8 @@ const timeline = computed(() => {
     if (!hasSeg && props.content) out.push({ kind: 'text', text: props.content });
     items = out;
   }
+  // 旧版本写入的历史压缩跳过卡不再展示；手动压缩与达线触发都会直接执行压缩。
+  items = items.filter((item) => !(item.kind === 'step' && item.type === 'compress' && item.phase === 'skipped'));
   // 工具调用行与它的结果行成对出现时，只留结果行（编辑卡一张就够）——
   // 但**调用参数不能跟着一起消失**：run_command 的卡片以前只剩「run_command + 输出」，
   // 命令原文（ls）压根没地方看，刷新后也一样（他第七十四轮报的那条）。这里把 args 并进结果卡。
@@ -880,6 +898,12 @@ function preview(s) {
 </script>
 
 <style scoped>
+.turn-context { margin: 0 0 8px; color: var(--text-2); font-size: 12px; }
+.turn-context summary { width: fit-content; cursor: pointer; }
+.turn-context summary span, .turn-context small { margin-left: 4px; color: var(--text-3); }
+.turn-context-items { margin-top: 8px; padding-inline-start: 12px; border-inline-start: 1px solid var(--border); }
+.turn-context-items section + section { margin-top: 8px; }
+.turn-context-items pre { margin: 4px 0 0; padding: 8px; max-height: 200px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg-panel); }
 .msg {
   /* 布局隔离：一条消息内部的重排/重绘不外溢（流式时每条都在长，这一步省下大量整页 reflow）。
      刻意只隔离 layout/style，不用 contain-size / content-visibility —— 那会把屏外高度估错，
@@ -964,6 +988,7 @@ function preview(s) {
   vertical-align: baseline;
   cursor: pointer;
 }
+.chip-session-id { color: var(--text-3); font-size: 10px; }
 .at-chip i { font-size: 10px; color: var(--text-3); }
 .at-chip:hover { background: var(--bg-hover); border-color: var(--border-strong, var(--border)); }
 .at-chip:hover i { color: var(--text-2); }
