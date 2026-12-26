@@ -66,6 +66,7 @@ export const aiApi = {
   getProjects: () => http.get('/ai/projects').then(pick),
   createProject: (b) => http.post('/ai/projects', b).then(pick),
   updateProject: (id, b) => http.put(`/ai/projects/${id}`, b).then(pick),
+  pinProject: (id, pinned) => http.post(`/ai/projects/${id}/pin`, { pinned }).then(pick),
   deleteProject: (id, confirm) =>
     http.delete(`/ai/projects/${id}`, { params: confirm ? { confirm: 1 } : {} }).then(pick),
   reorderProjects: (ids) => http.post('/ai/projects/reorder', { ids }).then(pick),
@@ -73,6 +74,10 @@ export const aiApi = {
   createChat: (b) => http.post('/ai/chats', b).then(pick),
   // opts 透传查询参数：手机端跑的那一轮电脑端看不到，靠定时的轻量探测（limit=3）发现变化
   getChat: (id, opts) => http.get(`/ai/chats/${id}`, opts ? { params: opts } : {}).then(pick),
+  // 快速定位条用：整条会话的轻量轮次索引（只有 id + 问题/回答短片段），不把全部历史消息拉进界面
+  getChatTurns: (id) => http.get(`/ai/chats/${id}/turns`, { silent: true, timeout: 20000 }).then(pick),
+  // 聊天页 Ctrl+F 历史搜索：跨全部会话搜正文，返回带上下文的短片段
+  searchMessages: (q, opts) => http.get('/ai/search/messages', { params: { q, ...(opts || {}) }, silent: true, timeout: 15000 }).then(pick),
   // 只要会话那一小份配置（模型/开关/审批/思考/工作目录）：切回一条正在生成的会话时用，
   // 别把整段消息拖过来。silent：老后端没这条路由，404 不该弹红条。
   getChatSettings: (id, opts) => http.get(`/ai/chats/${id}/settings`, { silent: true, params: opts }).then(pick),
@@ -221,6 +226,7 @@ export const aiApi = {
   // insert / skills
   getInsert: (chatId) => http.get(`/ai/chats/${chatId}/insert`).then(pick),
   addInsert: (chatId, text) => http.post(`/ai/chats/${chatId}/insert`, { text }).then(pick),
+  setInserts: (chatId, items) => http.put(`/ai/chats/${chatId}/insert`, { items }).then(pick),
   clearInsert: (chatId) => http.delete(`/ai/chats/${chatId}/insert`).then(pick),
   removeInsert: (chatId, index) => http.delete(`/ai/chats/${chatId}/insert/${index}`).then(pick),
   interject: (chatId, text) => http.post(`/ai/chats/${chatId}/interject`, { text }).then(pick),
@@ -326,6 +332,7 @@ export const settingsApi = {
   appInfo: () => http.get('/settings/app-info').then(pick),
   debugUnlock: () => http.post('/settings/debug/unlock', {}, { silent: true }).then(pick),
   lanbridge: () => http.get('/settings/lanbridge').then(pick),
+  lanbridgePair: (id, accept) => http.post('/settings/lanbridge/pairing', { id, accept: !!accept }).then(pick),
 };
 
 export const voiceApi = {

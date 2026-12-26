@@ -7,13 +7,15 @@ const { ok, fail, wrap } = require('../utils/respond');
 
 const router = express.Router();
 
-// 公开设置（桌面端 harness 无鉴权，全部可读）
+// 公开设置（桌面端 harness 无鉴权，但凭据类键不回传正文）
+const SECRET_SETTING_KEY = /(?:^|_)(?:api_?key|token|secret|password)$/i;
 router.get('/', wrap((req, res) => {
   const settings = db.prepare('SELECT key, value FROM settings').all();
   const settingsObj = {};
-  settings.forEach(s => {
+  for (const s of settings) {
+    if (SECRET_SETTING_KEY.test(String(s.key || ''))) continue;
     settingsObj[s.key] = s.value;
-  });
+  }
   ok(res, settingsObj);
 }));
 
@@ -48,7 +50,15 @@ router.post('/lanbridge/reset-pairing', wrap((req, res) => {
   const lb = require('../utils/lanbridge');
   lb.resetPairing();
   try { lb.sync(); } catch (e) { /* 重启失败不影响已清掉的配对 */ }
-  ok(res, lb.status(), '已解除配对，手机 App 重新连接即可（会自动绑定这台电脑）');
+  ok(res, lb.status(), '已解除配对。手机重新连接时，需要在电脑上确认。');
+}));
+
+router.post('/lanbridge/pairing', wrap((req, res) => {
+  const lb = require('../utils/lanbridge');
+  const accept = req.body?.accept === true;
+  const r = lb.decidePairing(req.body?.id, accept);
+  if (!r?.ok) return fail(res, 404, r?.error || '配对请求已失效');
+  ok(res, lb.status(), accept ? '已允许这台手机连接' : '已拒绝这台手机');
 }));
 
 // 局域网手机桥「测试推送」：推一条演示审批给手机，验证协议闭环（联调/自检用）。
@@ -109,6 +119,7 @@ const SETTING_KEYS = {
     return ['strict', 'default', 'exempt', 'fullsend'].includes(level) ? level : null;
   },
   approval_review_prompt: require('../utils/approval-review').normalizeReviewPrompt,
+  show_background_approval: boolSetting,
   voice_model_row_id: v => {
     if (v === '') return '';
     if (!['string', 'number'].includes(typeof v) || !/^\d+$/.test(String(v))) return null;
@@ -120,7 +131,23 @@ const SETTING_KEYS = {
   reasoning_default_open: boolSetting,
   long_reply_collapse: boolSetting,
   tool_call_collapse: boolSetting,
+  // 工作步骤详细程度：只影响前端显示，完整轨迹照常入库
+  step_detail_level: v => (['full', 'compact', 'minimal'].includes(String(v ?? '').trim()) ? String(v).trim() : null),
   sidebar_hover_expand: boolSetting,
+  // 每日一言：一行一条，去掉首尾空白与空行；允许清空（清空后不显示随机句子）
+  thinking_lines: v => {
+    const lines = String(v ?? '').replace(/\r\n?/g, '\n').split('\n').map((s) => s.trim()).filter(Boolean);
+    if (lines.length > 500) return null;
+    const out = lines.join('\n');
+    return out.length <= 20000 ? out : null;
+  },
+  // 会话定位条长度：基准 100%，允许 60%–200%
+  locator_length: v => { const n = parseInt(v); return Number.isInteger(n) && n >= 60 && n <= 200 ? String(n) : null; },
+  // 聊天框自动延长开关与上限：100% = 默认基准高度，最高 450%
+  composer_auto_grow: boolSetting,
+  composer_grow_max: v => { const n = parseInt(v); return Number.isInteger(n) && n >= 100 && n <= 450 ? String(n) : null; },
+  // 繁忙时两个发送快捷键互斥：queue=enter → 插话=ctrl-enter；queue=ctrl-enter → 插话=enter
+  busy_queue_shortcut: v => (['enter', 'ctrl-enter'].includes(String(v ?? '').trim()) ? String(v).trim() : null),
   // 全局代理总闸：打开后所有提供商即使勾了「代理」也走直连（判定点见 utils/proxy.js）
   proxy_disabled: boolSetting,
   system_proxy_url: require('../utils/system-proxy').normalizeProxy,

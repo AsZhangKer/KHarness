@@ -39,6 +39,11 @@ const TOOL_SCHEMAS = {
     revision_id: { type: 'string', desc: 'rollback 要恢复的修订 ID' },
   },
   'session-title': { title: { type: 'string', required: true, desc: '当前未命名会话的标题（最多 60 字）' } },
+  session_read: {
+    session: { type: 'string', required: false, desc: '被 @ 引用会话的 UUID（也可用项目/会话名；推荐用 UUID）' },
+    uuid: { type: 'string', required: false, desc: '被 @ 引用会话的 UUID（与 session 二选一）' },
+    rounds: { type: 'number', required: false, desc: '读取最近多少轮对话（1–20，默认 6）' },
+  },
   context_info: {},
   context_compress: {},
   scheduled_task: {
@@ -81,7 +86,8 @@ for (const [name, action] of Object.entries(SCHEDULED_ACTIONS)) {
 
 // 旧工具名 → 新工具名：模型沿用旧调用习惯（或历史轨迹重放）时仍然可用，但不再出现在工具清单里
 // agent_spawn 自第七十五轮起与 agent_run 是同一件事（run 已改成派完立刻返回），留个口子给老习惯
-const TOOL_ALIASES = { search_files: 'grep', find_files: 'glob', agent_spawn: 'agent_run', session_title: 'session-title' };
+const TOOL_ALIASES = { search_files: 'grep', find_files: 'glob', agent_spawn: 'agent_run', session_title: 'session-title',
+  session_context: 'session_read', 'session-context': 'session_read', 'session-read': 'session_read', read_session: 'session_read', session_context_read: 'session_read' };
 
 function resolveToolName(name) {
   const n = String(name || '');

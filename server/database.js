@@ -365,6 +365,8 @@ const MIGRATIONS = [
   'ALTER TABLE ai_chat_messages ADD COLUMN unfinished INTEGER DEFAULT 0',
   'ALTER TABLE ai_chats ADD COLUMN sort_order INTEGER DEFAULT 0',
   'ALTER TABLE projects ADD COLUMN sort_order INTEGER DEFAULT 0',
+  'ALTER TABLE projects ADD COLUMN pinned INTEGER DEFAULT 0',
+  'ALTER TABLE ai_chats ADD COLUMN pinned INTEGER DEFAULT 0',
   // 工具调用风格：auto 自动（原生 function calling，失败回退文本协议）/ native 仅原生 / text 强制文本 JSON 协议
   'ALTER TABLE ai_models ADD COLUMN tool_style TEXT DEFAULT \'auto\'',
   'ALTER TABLE ai_models ADD COLUMN tool_fail_count INTEGER DEFAULT 0',
@@ -450,6 +452,7 @@ const MIGRATIONS = [
   // 本轮 token 明细（{prompt,completion,cached,reasoning,rounds} 一份 JSON）：
   // 右栏「用量信息」那四格以前只活在 SSE done 帧的内存里，一刷新就归零，
   // 也从来没有「上一轮的结果」可看（他第七十四轮报的那条）。回合末随 assistant 消息落库。
+  'ALTER TABLE ai_chat_messages ADD COLUMN work_ms INTEGER DEFAULT 0',
   'ALTER TABLE ai_chat_messages ADD COLUMN usage_json TEXT',
   'ALTER TABLE ai_chat_messages ADD COLUMN turn_context_json TEXT',
   'ALTER TABLE ai_chat_messages ADD COLUMN session_refs_json TEXT',

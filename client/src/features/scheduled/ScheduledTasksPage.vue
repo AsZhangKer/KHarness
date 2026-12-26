@@ -24,7 +24,7 @@
         <path d="m24 41 6 6 11-12" />
       </svg>
       <h2>安排任务</h2>
-      <p>KHarness 可以帮你处理持续性任务，让你不必亲自动手。</p>
+      <p>设置时间和提示词后，KHarness 会按时运行并保存结果。</p>
       <button class="k-btn primary" type="button" @click="openCreate">新建任务</button>
     </div>
     <div v-else-if="!filtered.length" class="sched-empty muted">没有匹配「{{ query.trim() }}」的定时任务</div>

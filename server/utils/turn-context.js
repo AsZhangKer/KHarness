@@ -15,7 +15,14 @@ function describeTurnContext({ text = '', redactor = String, agent = false, inst
     rows.push({ kind, label: redactor(String(label)).slice(0, 300), content, truncated: safe.length > cap });
   };
   for (const ref of sessionReferences) {
-    const notes = [ref.summary && `已有摘要\n${ref.summary}`,
+    const rounds = Array.isArray(ref.roundIndexes)
+      ? ref.roundIndexes
+      : (Number.isInteger(ref.roundIndex) ? [ref.roundIndex] : []);
+    const roundNote = ref.roundOnly && (rounds.length > 1
+      ? `按引用参数仅发送所选 ${rounds.length} 轮原文`
+      : `按引用参数仅发送倒数第 ${(Number(rounds[0]) || 0) + 1} 轮原文`);
+    const notes = [roundNote,
+      ref.summary && `已有摘要\n${ref.summary}`,
       ...ref.messages.map(m => `${m.role === 'user' ? '用户' : '助手'}\n${m.text}`),
       ref.omittedMessages && `未附上 ${ref.omittedMessages} 条消息`,
       ref.truncated && '部分内容因上下文预算被截短'].filter(Boolean);

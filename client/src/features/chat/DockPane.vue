@@ -1,0 +1,1074 @@
+<template>
+  <section
+    class="dock-panel is-active dock-pane"
+    :class="{ 'is-split-pane': split }"
+    :style="paneStyle"
+    :data-tab="tab"
+  >
+    <header
+      v-if="split || closable"
+      class="dock-pane-head"
+      title="拖动调整面板上下顺序"
+      @pointerdown="onPaneHeadPointerDown"
+    >
+      <span class="dock-pane-grip" aria-hidden="true"><i class="fas fa-grip-lines"></i></span>
+      <span class="dock-pane-title"><i class="fas" :class="tabMeta.icon"></i>{{ tabMeta.label }}</span>
+      <button v-if="closable" type="button" class="dock-pane-close" :title="'关闭' + tabMeta.label" :aria-label="'关闭' + tabMeta.label" @click="$emit('close')">
+        <i class="fas fa-xmark"></i>
+      </button>
+    </header>
+
+      <!-- 计划 -->
+    <template v-if="tab === 'plan'">
+        <h4>计划任务</h4>
+        <div v-if="!tasks.length" class="muted">{{ txt('chat.dock.planEmpty') }}</div>
+        <div v-for="t in tasks" :key="t.id" class="task" :class="'is-' + t.status">
+          <BusyIcon v-if="t.status === 'doing'" class="task-icon" :size="13" />
+          <i v-else :class="taskIcon(t.status)" class="task-icon"></i>
+          <div
+            class="t"
+            :class="{ open: expandedPlan.has(t.id) }"
+            :title="t.error_summary || t.content"
+            @click="toggleExpand(expandedPlan, t.id)"
+          >{{ t.content }}</div>
+          <span class="task-status">{{ taskStatusLabel(t.status) }}</span>
+        </div>
+    </template>
+
+      <!-- 后台任务 -->
+    <template v-if="tab === 'bg'">
+        <h4>
+          后台任务
+          <button class="k-btn sm ghost refresh" type="button" @click="loadBg">刷新</button>
+        </h4>
+        <div v-if="bgErr" class="muted">{{ bgErr }}</div>
+        <div v-else-if="bgLoading && !bgTasks.length" class="muted loading-row">
+          <BusyIcon :size="12" /> 加载中…
+        </div>
+        <div v-else-if="!bgTasks.length" class="muted">
+          {{ txt('chat.dock.bgEmpty') }}
+        </div>
+        <div v-for="t in bgTasks" :key="t.id" class="bg-item">
+          <div class="row">
+            <span class="badge" :class="t.state === 'running' ? 'on' : ''">{{ bgState(t.state) }}</span>
+            <span
+              class="mono grow cmd"
+              :class="{ open: expandedCmd.has(t.id) }"
+              :title="t.command"
+              @click="toggleExpand(expandedCmd, t.id)"
+            >{{ t.command }}</span>
+            <button
+              v-if="t.state === 'running'"
+              class="k-btn sm danger"
+              type="button"
+              @click="killBg(t.id)"
+            >终止</button>
+          </div>
+          <div class="row muted small">
+            <span>{{ t.id }}</span><span>PID {{ t.pid }}</span><span>{{ fmtDur(t.runtime_ms) }}</span>
+            <span v-if="t.exit != null">退出码 {{ t.exit }}</span>
+          </div>
+          <pre
+            v-if="t.tail"
+            class="bg-tail"
+            :class="{ open: expandedTail.has(t.id) }"
+            :title="expandedTail.has(t.id) ? '收起' : '展开全部'"
+            @click="toggleExpand(expandedTail, t.id)"
+          >{{ t.tail }}</pre>
+        </div>
+        <div v-if="bgHidden" class="muted small">{{ txt('chat.dock.bgHidden', { n: bgHidden }) }}</div>
+    </template>
+
+      <!-- 电脑操作（Computer Use）：总开关和急停快捷键在「设置 → 实验室功能」，
+           这一栏看的是「屏幕上现在有什么、已经放行了什么」，并留一颗急停。 -->
+    <template v-if="tab === 'cu'">
+        <!-- 只在这一页开着时挂着：面板自己 3 秒一轮状态 + 一条长轮询，切走就该把定时器和轮询一起停 -->
+        <ComputerUsePanel v-if="tab === 'cu'" :chat-id="store.state.chatId || 0" :paused="paused" />
+    </template>
+
+      <!-- 子智能体 -->
+    <template v-if="tab === 'agents'">
+        <h4>
+          子智能体
+          <button class="k-btn sm ghost refresh" type="button" @click="loadAgents">刷新</button>
+          <button v-if="runningAgents" class="k-btn sm danger" type="button" @click="killAllAgents">
+            {{ txt('chat.agent.stopAll') }}
+          </button>
+        </h4>
+        <div v-if="!agents.length" class="muted">{{ txt('chat.dock.agentEmpty') }}</div>
+        <!-- 一行一路：只剩状态图标和名称（工作=转圈，完成=对勾圆，其他结束=红色圈）：
+             名称不换行、超出用省略号；点一下开执行步骤弹窗；右键出「停止 / 删除」。
+             状态文字与任务全文都在 title 里，不占版面。 -->
+        <div
+          v-for="a in agents"
+          :key="a.id"
+          class="ag-row"
+          :title="`${a.name || a.id} · ${agentState(a.status)}\n${a.task || ''}`"
+          @click="emit('open-agent', a.id)"
+          @contextmenu.prevent="openAgMenu(a, $event)"
+        >
+          <BusyIcon v-if="agentVisual(a) === 'run'" :size="12" class="ag-state run" />
+          <i v-else-if="agentVisual(a) === 'done'" class="fas fa-circle-check ag-state done" aria-hidden="true"></i>
+          <i v-else class="ag-ring err" aria-hidden="true"></i>
+          <span class="ag-name">{{ a.name || a.id }}</span>
+        </div>
+    </template>
+
+      <!-- 修改历史 -->
+    <template v-if="tab === 'history'">
+        <h4>修改历史</h4>
+        <div class="card">
+          <div v-if="!history.length" class="muted">暂无修改记录。</div>
+          <!-- 标题只显文件名（路径行单独放不下），第二行是它所在路径：都不换行，长了省略号。
+               「展开」改成「审阅」：点开弹窗看彩色 diff（新增绿/删除红 + 语法高亮），撤销那颗红键在弹窗里。 -->
+          <div v-for="(h, i) in history" :key="i" class="row hist">
+            <div class="grow">
+              <div class="hist-name" :title="h.path || h.tool">{{ baseName(h.path) || h.tool }}</div>
+              <div class="mono muted hist-path" :title="h.path">{{ h.path || h.undo_id }}</div>
+            </div>
+            <div class="col">
+              <button class="k-btn sm ghost" type="button" @click="$emit('review', h)">{{ txt('chat.hist.review') }}</button>
+            </div>
+          </div>
+        </div>
+    </template>
+
+      <!-- 用量 + 参数 -->
+    <template v-if="tab === 'usage'">
+        <h4>用量信息</h4>
+        <div class="card">
+          <div v-if="themeState.id !== 'endfield'" class="turn-meter">
+            <div v-for="m in turnMetrics" :key="m.key" tabindex="0" class="turn-metric" :class="{ secondary:m.secondary }">
+              <div class="row"><span class="muted">{{m.label}}</span><span>{{turnTokens(m.key)}}</span></div>
+              <div class="turn-track"><i :style="{width:`${m.width}%`}" /></div>
+              <span class="turn-tip">{{m.note}} · {{turnTokens(m.key)}}</span>
+            </div>
+            <router-link v-if="router" class="k-btn sm" to="/usage">打开用量统计</router-link>
+          </div>
+          <template v-else>
+          <!-- 这四格是**单个回合**的 token 明细（第七十四轮起随消息落库，所以刷新、切回来都还在）：
+               没在跑的时候显示的是上一轮的数字，标错成「本轮」就是假话，所以跟着 busy 换词。 -->
+          <div class="row" :title="turnNote"><span class="muted">{{ turnWord }}输入</span><span>{{ turnTokens('prompt_tokens') }}</span></div>
+          <div class="row" :title="turnNote"><span class="muted">{{ turnWord }}输出</span><span>{{ turnTokens('completion_tokens') }}</span></div>
+          <div class="row" :title="turnNote"><span class="muted">缓存</span><span>{{ turnTokens('cached_tokens') }}</span></div>
+          <div class="row" :title="turnNote"><span class="muted">思考</span><span>{{ turnTokens('reasoning_tokens') }}</span></div>
+          </template>
+          <div class="row" :title="ctxTitle"><span class="muted">上下文</span><span>{{ fmt(contextUsed) }} / {{ fmt(contextLimit) || '—' }}</span></div>
+          <div class="actions ctx-actions">
+            <button
+              class="btn"
+              type="button"
+              :title="pressing ? '取消压缩（历史保留）' : '压缩较早的历史'"
+              @click="$emit(pressing ? 'cancel-press' : 'press')"
+            >
+              <i class="fas" :class="pressing ? 'fa-xmark' : 'fa-compress'"></i>
+              {{ pressing ? '取消压缩' : '压缩上下文' }}
+            </button>
+            <button class="btn" type="button" @click="ctxOpen = true">设定窗口</button>
+          </div>
+        </div>
+        <!-- 上下文体检 / 修复：针对历史上几个 bug 留下的库内损伤（半截摘要、归档半套、工具回执缺失）。
+             体检只读；修复必须用户点按钮，且按钮是两段式（点一下变成「再点一次确认」），不弹原生 confirm。 -->
+        <h4>上下文修复</h4>
+        <div class="card">
+          <div class="actions ctx-actions">
+            <button class="btn" type="button" :disabled="cuHealthLoading" @click="runContextHealth">
+              <BusyIcon v-if="cuHealthLoading" :size="12" />
+              <i v-else class="fas fa-stethoscope"></i>
+              {{ cuHealthLoading ? '体检中…' : '上下文体检' }}
+            </button>
+          </div>
+          <div v-if="cuHealthError" class="ck-bad">{{ cuHealthError }}</div>
+          <template v-if="cuHealth">
+            <div class="row"><span class="muted">消息</span><span>{{ cuHealth.total }} 条（归档 {{ cuHealth.archived }}）</span></div>
+            <div class="row"><span class="muted">摘要</span><span>{{ cuHealth.summary_len ? cuHealth.summary_len + ' 字' : '无' }}</span></div>
+            <div v-for="(f, fi) in cuHealth.findings" :key="fi" class="row" :class="{ 'ck-bad': f.type !== 'ok' }">
+              <span class="muted">{{ f.type }}</span><span>{{ f.message }}</span>
+            </div>
+            <div v-if="cuHealth.findings.some((f) => f.type !== 'ok')" class="actions ctx-actions">
+              <button class="btn" type="button" :class="{ warn: armedRepair === 'restore' }" @click="doContextRepair('restore')">
+                {{ armedRepair === 'restore' ? '再次点击确认：恢复全部历史' : '恢复全部历史（清空摘要）' }}
+              </button>
+              <button v-if="cuHealth.dangling_tool_calls" class="btn" type="button" :class="{ warn: armedRepair === 'fill-tool-results' }" @click="doContextRepair('fill-tool-results')">
+                {{ armedRepair === 'fill-tool-results' ? '再次点击确认：补齐缺失回执' : '补齐缺失工具回执' }}
+              </button>
+              <button class="btn" type="button" :class="{ warn: armedRepair === 'restore-press' }" @click="doContextRepair('restore-press')">
+                {{ armedRepair === 'restore-press' ? '再次点击确认：恢复并重新压缩' : '恢复并重新压缩' }}
+              </button>
+            </div>
+            <p class="field-note" title="取消全部归档并清空摘要，原始对话将完整回到上下文；建议随后重新压缩。">恢复后会清空摘要并取消归档，上下文用量随之上升；建议随后重新压缩。</p>
+          </template>
+        </div>
+    </template>
+
+      <!-- 参数 -->
+    <template v-if="tab === 'usage'">
+        <h4>会话参数</h4>
+        <div class="card">
+          <div class="row"><span class="muted">模型</span><span>{{ modelName || '未选择' }}</span></div>
+          <div class="row"><span class="muted">Agent</span><span>{{ agentMode ? '开' : '关' }}</span></div>
+          <div class="row"><span class="muted">Plan</span><span>{{ planMode ? '开' : '关' }}</span></div>
+          <div class="row"><span class="muted">只读</span><span>{{ readonlyMode ? '开' : '关' }}</span></div>
+          <div class="row"><span class="muted">审批</span><span>{{ approvalLabel }}</span></div>
+          <div class="row"><span class="muted">目录</span><span class="mono">{{ cwd || '—' }}</span></div>
+        </div>
+        <h4>已加载技能</h4>
+        <div class="card chips">
+          <span v-if="!loadedSkills.length" class="muted">无</span>
+          <span v-for="s in loadedSkills" :key="s" class="chip">{{ s }}</span>
+        </div>
+        <h4>待注入提示词</h4>
+        <div class="card">
+          <div v-if="!insertItems.length" class="muted">{{ txt('chat.dock.insertEmpty1') }}<code>/insert</code>{{ txt('chat.dock.insertEmpty2') }}</div>
+          <!-- 每条一颗删除键：写错一条不该把整堆清掉（他要的「单条删除」） -->
+          <div v-for="(it, i) in insertItems" :key="`${i}-${it}`" class="insert-item">
+            <span class="insert-text">{{ it }}</span>
+            <button class="insert-x" type="button" title="只删这一条" @click="$emit('remove-insert', i)">×</button>
+          </div>
+          <button v-if="insertItems.length" class="btn" type="button" @click="$emit('clear-insert')">
+            全部清空
+          </button>
+        </div>
+    </template>
+
+
+    <KModal :open="ctxOpen" title="设定上下文窗口" @close="ctxOpen = false">
+      <KInput v-model="ctxLimit" label="context limit（token）" type="number" block />
+      <template #footer>
+        <KButton variant="ghost" @click="ctxOpen = false">取消</KButton>
+        <KButton variant="primary" @click="saveCtx">确定</KButton>
+      </template>
+    </KModal>
+
+    <!-- 子智能体卡片的右键菜单：一行一路，卡片上不放按钮（几路并排时太挤），停止/删除收在这里 -->
+    <Teleport to="body">
+      <div v-if="agMenu" class="ctx-mask" @mousedown="agMenu = null" @contextmenu.prevent="agMenu = null"></div>
+      <div
+        v-if="agMenu"
+        class="ctx-menu ag-menu"
+        :style="{ left: agPos.x + 'px', top: agPos.y + 'px' }"
+        @contextmenu.prevent="agMenu = null"
+      >
+        <div class="dtm-hint ellip">{{ agMenu.name || agMenu.id }}</div>
+        <button v-if="agMenu.running" type="button" @click="stopFromMenu">
+          <i class="fas fa-stop"></i> <span class="grow">{{ txt('chat.agent.stop') }}</span>
+        </button>
+        <button type="button" @click="removeFromMenu">
+          <i class="fas fa-trash"></i> <span class="grow">{{ txt('chat.agent.remove') }}</span>
+        </button>
+      </div>
+    </Teleport>
+  </section>
+</template>
+
+<script setup>
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { txt } from '../../copy';
+import { approvalLabels } from '../../utils/approval-modes';
+import KModal from '../../ui/KModal.vue';
+import BusyIcon from '../../ui/BusyIcon.vue';
+import KButton from '../../ui/KButton.vue';
+import KInput from '../../ui/KInput.vue';
+import ComputerUsePanel from './ComputerUsePanel.vue';
+import { baseName } from '../../utils/diffview';
+import { formatTokens } from '../../utils/format';
+import { aiApi } from '../../api';
+import { useRouter } from 'vue-router';
+import { themeState } from '../../stores/theme';
+import { useChatStore } from './chatStore';
+import { toast } from '../../stores/toast';
+import { confirmDialog } from '../../stores/confirm';
+
+const store = useChatStore();
+
+
+const TASK_STATUS = [
+  { value: 'pending', label: '待办' },
+  { value: 'doing', label: '进行' },
+  { value: 'done', label: '完成' },
+  { value: 'failed', label: '失败' },
+];
+
+const props = defineProps({
+  tab: { type: String, default: 'plan' },
+  tasks: { type: Array, default: () => [] },
+  history: { type: Array, default: () => [] },
+  usage: { type: Object, default: () => ({}) },
+  planMode: Boolean,
+  agentMode: Boolean,
+  readonlyMode: Boolean,
+  approvalMode: { type: String, default: 'default' },
+  modelName: { type: String, default: '' },
+  loadedSkills: { type: Array, default: () => [] },
+  insertItems: { type: Array, default: () => [] },
+  contextUsed: { type: Number, default: 0 },
+  contextNext: { type: Number, default: 0 },
+  contextLive: { type: Number, default: 0 },
+  contextLimit: { type: Number, default: 0 },
+  contextConfigured: { type: Number, default: 0 },
+  pressing: { type: Boolean, default: false },
+  paused: Boolean,
+  split: Boolean,
+  closable: Boolean,
+  ratio: { type: Number, default: 1 },
+});
+const emit = defineEmits(['press', 'cancel-press', 'set-context', 'clear-insert', 'remove-insert', 'open-agent', 'review', 'close', 'pane-drag-start']);
+
+function onPaneHeadPointerDown(e) {
+  if (e.button !== 0 || !e.isPrimary) return;
+  if (e.target instanceof Element && e.target.closest('button, a, input, textarea, select')) return;
+  emit('pane-drag-start', e);
+}
+
+const TAB_META = {
+  plan: { label: '计划', icon: 'fas fa-list-check' },
+  bg: { label: '后台', icon: 'fas fa-gears' },
+  cu: { label: '电脑', icon: 'fas fa-arrow-pointer' },
+  agents: { label: '子智能体', icon: 'fas fa-diagram-project' },
+  history: { label: '历史', icon: 'fas fa-clock-rotate-left' },
+  usage: { label: '用量参数', icon: 'fas fa-chart-simple' },
+};
+const tabMeta = computed(() => TAB_META[props.tab] || { label: props.tab, icon: 'fas fa-table-columns' });
+const paneStyle = computed(() => (props.split ? { flexGrow: props.ratio } : null));
+
+
+const ctxOpen = ref(false);
+const ctxLimit = ref(0);
+
+/* ---------- 上下文体检 / 修复（用户手动触发） ---------- */
+const cuHealth = ref(null);
+const cuHealthLoading = ref(false);
+const cuHealthError = ref('');
+const armedRepair = ref('');
+let armedTimer = null;
+
+async function runContextHealth() {
+  if (!store.state.chatId) { cuHealthError.value = '请先选择会话'; return; }
+  cuHealthLoading.value = true;
+  cuHealthError.value = '';
+  try {
+    cuHealth.value = await aiApi.contextHealth(store.state.chatId);
+  } catch (e) {
+    cuHealthError.value = String(e?.message || e);
+  } finally { cuHealthLoading.value = false; }
+}
+
+function armRepair(mode) {
+  armedRepair.value = mode;
+  if (armedTimer) clearTimeout(armedTimer);
+  armedTimer = setTimeout(() => { armedRepair.value = ''; }, 4000);   // 4 秒不点就解除
+}
+
+async function doContextRepair(mode) {
+  // 两段式确认：第一下只武装按钮，第二下才真的执行 —— 修复会动库，不能一碰就动
+  if (armedRepair.value !== mode) { armRepair(mode); return; }
+  armedRepair.value = '';
+  const chatId = store.state.chatId;
+  if (!chatId) return;
+  try {
+    if (mode === 'restore-press') {
+      const r = await aiApi.contextRepair({ chat_id: chatId, mode: 'restore' });
+      toast(r?.message || '已恢复全部历史', 'success', 6000);
+      await store.openChat(chatId);
+      emit('press');   // 接着走流式压缩（看得见进度、能取消）
+      return;
+    }
+    const r = await aiApi.contextRepair({ chat_id: chatId, mode });
+    toast(r?.message || '已修复', 'success', 6000);
+    armedRepair.value = '';
+    cuHealth.value = null;      // 修复后旧体检结果作废，让用户重新体检
+    await store.openChat(chatId);
+  } catch (e) {
+    toast(String(e?.message || e), 'error', 6000);
+  }
+}
+
+/**
+ * 上下文那一格的说明文字。
+ *
+ * 显示的那个数 = 「下一发真正要发的那一包」（不含本轮工具结果）：
+ * 生成中不涨、回合结束不掉，始终是同一个数 —— 这就是「不再过山车」。
+ * 而生成中那一发可能大得多（刚读进来的文件都在里面），压缩判定正是按它算的，
+ * 所以整包明显更大时把那个数一并说出来，用户才不会在「才 9%」的时候被一次压缩搞懵。
+ */
+const ctxTitle = computed(() => {
+  const conf = Number(props.contextConfigured) || 0;
+  // 分母比设定值小只有一种原因：上游真的以「输入超长」拒过某一包（实测天花板），
+  // 那是既成事实而不是推断（不再从「历史最大一发」反推能力）。
+  const tail = (conf > 0 && conf > props.contextLimit)
+    ? `
+你设的窗口 ${fmt(conf)} tok，已被上游实测上限 ${fmt(props.contextLimit)} tok 封顶（撞过一次输入超长才会这样；改大不会再有第二次）`
+    : '';
+  return '当前上下文占用 / 窗口上限（按「下一次请求要发出去的那一包」计，含历史工具结果；和上面四格不是一把尺）' + tail;
+});
+
+/* 右栏这几栏都是窄条：标题/命令/日志默认只占一行，超出省略号，点一下看全文。
+   三个 Set 各自独立 —— 一条任务想把命令摊开、日志还收着，互不影响。 */
+const expandedPlan = reactive(new Set());
+const expandedCmd = reactive(new Set());
+const expandedTail = reactive(new Set());
+function toggleExpand(set, id) {
+  if (id == null) return;
+  if (set.has(id)) set.delete(id); else set.add(id);
+}
+
+/* 后台任务：切到该页才拉，页内每 5s 自动刷新。
+   按会话取（他第七十四轮报的「后台任务串会话」）：整张表所有会话共用时，
+   A 起的 dev server 会列进 B 的面板、B 还能一颗键杀掉它。 */
+const bgTasks = ref([]);
+const bgLoading = ref(false);   // 首次拉取中：显示「加载中…」而不是空白
+const bgHidden = ref(0);
+const bgErr = ref('');
+let bgTimer = null;
+
+/* 用量那四格的说法：跑动中才是「本轮」，静止时展示的是上一轮落库的那份（数字来源不同，别糊弄） */
+const router = useRouter();
+const turnWord = computed(() => (store.state.busy ? '本轮' : '上轮'));
+function turnTokens(key) {
+  if (!store.state.busy) return `${fmt(props.usage[key])} tok`;
+  const current = store.state.messages.at(-1)?.usage;
+  return current?.[key] != null ? `${fmt(current[key])} tok` : '待统计';
+}
+const turnMetrics = computed(() => {
+  const u = store.state.busy ? store.state.messages.at(-1)?.usage : props.usage;
+  const rows = [
+    ['prompt_tokens', `${turnWord.value}输入`, '发送给模型的输入'],
+    ['completion_tokens', `${turnWord.value}输出`, '模型返回的输出'],
+    ['cached_tokens', '缓存', '缓存读取单独展示'],
+    ['reasoning_tokens', '思考', '上游回执中的推理用量'],
+  ];
+  const top = Math.max(1, ...rows.map(([key]) => Number(u?.[key]) || 0));
+  return rows.map(([key,label,note],i)=>({key,label,note,secondary:i>1,width:100*Math.max(0,Number(u?.[key]) || 0)/top}));
+});
+const turnNote = computed(() => (store.state.busy
+  ? '这一回合的 token 明细（跑完随消息落库）'
+  : '上一回合的 token 明细（从这条会话最近一条回复的落库记录读，刷新与切回来都还在）'));
+
+function bgState(s) {
+  return { running: '运行中', exited: '已退出', 'exited-error': '异常退出', killed: '已终止', failed: '启动失败' }[s] || s;
+}
+
+function fmtDur(ms) {
+  const sec = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+  if (sec < 60) return `${sec}s`;
+  if (sec < 3600) return `${Math.floor(sec / 60)}m${String(sec % 60).padStart(2, '0')}s`;
+  return `${Math.floor(sec / 3600)}h${String(Math.floor((sec % 3600) / 60)).padStart(2, '0')}m`;
+}
+
+async function loadBg() {
+  const chatId = store.state.chatId;
+  if (!bgTasks.value.length) bgLoading.value = true;   // 首次拉取：显示「加载中…」而不是一片空白
+  try {
+    const res = await aiApi.getBackground(chatId || undefined);
+    // 等回来时人可能已经切走了：别把上一条会话的清单写进这一条的页面
+    if (store.state.chatId !== chatId) return;
+    bgTasks.value = res?.tasks || [];
+    bgHidden.value = res?.hidden || 0;
+    bgErr.value = '';
+  } catch (e) {
+    if (store.state.chatId !== chatId) return;
+    bgErr.value = e?.response?.data?.message || '后台任务列表读取失败';
+  } finally {
+    bgLoading.value = false;
+  }
+}
+
+async function killBg(id) {
+  try {
+    await aiApi.killBackground(id, store.state.chatId || undefined);
+    await loadBg();
+  } catch (e) {
+    bgErr.value = e?.response?.data?.message || '终止失败';
+  }
+}
+
+watch(() => props.tab, (t) => {
+  if (t === 'bg') loadBg();
+  if (t === 'agents') loadAgents();
+});
+// 切会话：清单立刻换成空（等 loadBg 回来），不然会有几秒挂着上一条会话的任务
+watch(() => store.state.chatId, () => {
+  bgTasks.value = [];
+  bgHidden.value = 0;
+  agents.value = [];
+  agMenu.value = null;
+  ++agentsRequest;
+  if (props.tab === 'bg') loadBg();
+  if (props.tab === 'agents') loadAgents();
+});
+/* 子智能体：一行一路的紧凑清单。SSE 推来的实时进度合并进列表，
+   所以主 Agent 正在派活时不用刷新也能看到步数在涨。
+   卡片本身只承担两件事：点 = 看执行步骤弹窗，右键 = 停止/删除。人工下发已经撤掉
+   （第七十六轮他定的：派发是 AI 的活，侧栏不再替人派）。 */
+const agents = ref([]);
+const agMenu = ref(null);
+const agPos = ref({ x: 0, y: 0 });
+let agTimer = null;
+
+function agentState(s) {
+  return { queued: '排队中', running: '运行中', done: '已交回', failed: '失败', killed: '已停止' }[s] || s;
+}
+
+/** 右栏子智能体只分三态：工作中（排队/运行）转圈；正常交回对勾圆；失败/被停等意外结束红圈 */
+function agentVisual(a) {
+  const s = String(a?.status || '');
+  if (s === 'done') return 'done';
+  if (s === 'failed' || s === 'killed') return 'err';
+  if (a?.running || s === 'running' || s === 'queued') return 'run';
+  return 'err';
+}
+
+function mergeLive(list) {
+  const live = store.state.subagents || {};
+  const byId = new Map(list.map((a) => [a.id, { ...a }]));
+  for (const [id, l] of Object.entries(live)) {
+    const row = byId.get(id) || { id, name: l.name, task: l.task || '', steps: 0, iter: 0, running: true };
+    if (l.iter != null) row.iter = l.iter;
+    if (l.phase) row.status = l.phase === 'tool' || l.phase === 'start' ? 'running' : l.phase;
+    if (l.result) row.result_preview = String(l.result).slice(0, 160);
+    if (l.error) row.error = l.error;
+    row.running = row.status === 'running' || row.status === 'queued';
+    byId.set(row.id, row);
+  }
+  return [...byId.values()].sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+}
+
+let agentsRequest = 0;
+async function loadAgents() {
+  const chatId = store.state.chatId;
+  const request = ++agentsRequest;
+  try {
+    const res = await aiApi.getSubagents(chatId || undefined);
+    if (request !== agentsRequest || chatId !== store.state.chatId) return;
+    agents.value = mergeLive(Array.isArray(res) ? res : []);
+  } catch (e) {
+    /* 列表读不到不影响其它面板，静默 */
+  }
+}
+
+async function killAgent(id) {
+  // chat_id 带上：归属在服务端判，别的会话的分身这颗键停不动（与后台任务同一口径）
+  const r = await aiApi.killSubagent(id, store.state.chatId || undefined);
+  toast(r?.message || '已请求停止', 'info');
+  await loadAgents();
+}
+
+const runningAgents = computed(() => agents.value.filter((a) => a.running).length);
+
+async function killAllAgents() {
+  const n = runningAgents.value;
+  if (!n) return;
+  if (!(await confirmDialog(txt('chat.agent.stopAllConfirm', { n }), { okText: txt('chat.agent.stop'), danger: true }))) return;
+  try {
+    const r = await aiApi.killSubagentsByChat(store.state.chatId);
+    toast(r?.message || `已请求停止 ${n} 个`, 'info');
+  } catch (e) {
+    /* 拦截器已提示 */
+  }
+  await loadAgents();
+}
+
+async function delAgent(id) {
+  if (!(await confirmDialog('删除这个子智能体的记录？正在跑的会被停掉。'))) return;
+  const r = await aiApi.deleteSubagent(id, store.state.chatId || undefined);
+  toast(r?.message || '已删除', 'success');
+  await loadAgents();
+}
+
+/** 右键菜单：贴着光标往下长，底部放不下就往上收（和标签条那份菜单同一算法） */
+function openAgMenu(a, e) {
+  agMenu.value = a;
+  agPos.value = {
+    x: Math.max(6, Math.min(e.clientX, window.innerWidth - 200)),
+    y: Math.max(6, Math.min(e.clientY, window.innerHeight - 108)),
+  };
+}
+async function stopFromMenu() {
+  const a = agMenu.value;
+  agMenu.value = null;
+  if (a) await killAgent(a.id);
+}
+async function removeFromMenu() {
+  const a = agMenu.value;
+  agMenu.value = null;
+  if (a) await delAgent(a.id);
+}
+
+// 主 Agent 派了新分身时立刻同步一次，避免等 5s 轮询
+watch(
+  () => Object.keys(store.state.subagents || {}).length,
+  () => { if (props.tab === 'agents') loadAgents(); }
+);
+
+onMounted(() => {
+  if (props.tab === 'bg') loadBg();
+  if (props.tab === 'agents') loadAgents();
+  bgTimer = setInterval(() => { if (props.tab === 'bg' && !props.paused) loadBg(); }, 5000);
+  agTimer = setInterval(() => { if (props.tab === 'agents' && !props.paused) loadAgents(); }, 5000);
+});
+watch(() => props.paused, (paused) => {
+  if (paused) return;
+  if (props.tab === 'bg') loadBg();
+  if (props.tab === 'agents') loadAgents();
+});
+onUnmounted(() => {
+  if (bgTimer) clearInterval(bgTimer);
+  if (agTimer) clearInterval(agTimer);
+});
+
+
+const approvalLabel = computed(
+  () => approvalLabels[props.approvalMode] || props.approvalMode
+);
+
+function taskStatusLabel(s) {
+  return TASK_STATUS.find((x) => x.value === s)?.label || s || '待办';
+}
+
+function taskIcon(status) {
+  return {
+    pending: 'fas fa-circle',
+    doing: 'fas fa-circle',   // 实际渲染用 BusyIcon 伸缩圆环，这里只是兜底
+    done: 'fas fa-circle-check',
+    failed: 'fas fa-circle-xmark',
+  }[status] || 'fas fa-circle';
+}
+
+function fmt(n) {
+  return formatTokens(n || 0);
+}
+
+// 打开「设定窗口」时回填**你自己设的那个数**（props.contextConfigured），不是分母。
+// 分母可能是被上游实测天花板封顶后的值（撞过超长才会），拿它回填等于把你的设置
+// 悄悄改小 —— 用户一按确定就丢掉了原来那个数。
+watch(ctxOpen, (v) => {
+  if (v) ctxLimit.value = Number(props.contextConfigured) || Number(props.contextLimit) || 0;
+});
+
+function saveCtx() {
+  emit('set-context', Number(ctxLimit.value) || 0);
+  ctxOpen.value = false;
+}
+
+</script>
+
+<style scoped>
+.dock-pane.is-split-pane { flex: 1 1 0; min-height: 0; overflow: auto; padding: 12px; }
+.dock-pane-head {
+  display: flex; align-items: center; gap: 6px;
+  margin: -2px 0 10px; padding: 0 0 7px; border-bottom: 1px solid var(--border-soft);
+  color: var(--text-3); font-size: 11px; font-weight: 600;
+  cursor: grab; user-select: none; touch-action: none;
+}
+.dock-pane-head:active { cursor: grabbing; }
+.dock-pane-grip { flex: none; width: 14px; display: inline-flex; align-items: center; justify-content: center; color: var(--text-3); opacity: 0.65; font-size: 10px; }
+.dock-pane-title { flex: 1; display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dock-pane-title i { width: 13px; text-align: center; font-size: 11px; }
+.dock-pane-close { flex: none; width: 22px; height: 22px; display: grid; place-items: center; border-radius: 6px; color: var(--text-3); }
+.dock-pane-close:hover { color: var(--text); background: var(--bg-hover); }
+.task-status { flex: none; color: var(--text-3); font-size: 11px; white-space: nowrap; }
+.turn-meter { display:grid; gap:8px; margin-bottom:8px; font-variant-numeric:tabular-nums; }
+.turn-metric { position:relative; }
+.turn-track { height:5px; border-radius:3px; background:var(--border-soft); overflow:hidden; }
+.turn-track i { display:block; height:100%; border-radius:3px; background:color-mix(in srgb,var(--accent) 72%,var(--text-2)); }
+.turn-metric.secondary i { opacity:.55; }
+.turn-tip { display:none; position:absolute; z-index:3; right:0; top:100%; padding:8px; border-radius:8px; background:var(--bg-panel); box-shadow:var(--shadow); color:var(--text); font-size:11px; }
+.turn-metric:is(:hover,:focus-visible) .turn-tip { display:block; }
+.turn-meter > a { justify-self:start; text-decoration:none; }
+
+/* 右栏：对齐参考图环境信息/任务清单面板 */
+/* 面板切换动画：DOM 保留（懒渲染 + 状态不丢），显示交给 is-active，
+   切过来时淡入并向上 4px 收位 —— 之前是硬切，切标签时视觉上会「跳」一下。 */
+.dock-panel { display: none; }
+.dock-panel.is-active { display: block; animation: dock-panel-in 0.16s var(--ease, ease-out) both; }
+@keyframes row-in {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes dock-panel-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+html[data-motion='off'] .dock-panel.is-active,
+html[data-motion='off'] .bg-item,
+html[data-motion='off'] .task { animation: none; }
+
+.dock {
+  width: var(--dock-w, 300px);
+  flex-shrink: 0;
+  border-left: 0;
+  background: transparent;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 10px 10px 10px 0;
+  position: relative;
+  transition: width var(--dur) var(--ease);
+}
+.dock.collapsed { width: 36px; padding-right: 0; }
+/* 贴边临时探出：占排版位置把消息区推过去（浮层盖法在半透明主题下会让两层文字叠在一起） */
+.dock.collapsed.peek { width: var(--dock-w, 300px); padding: 10px; }
+.dock.collapsed.peek .dock-toggle { left: -14px; }
+.dock-inner {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-soft);
+  overflow: hidden;
+}
+.dock-toggle {
+  position: absolute;
+  left: -14px;
+  top: 18px;
+  z-index: 5;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--text-2);
+  display: grid;
+  place-items: center;
+}
+.dock-toggle:hover { color: var(--text); background: var(--bg-hover); }
+.dock.collapsed .dock-toggle { left: 2px; }
+.dock-body {
+  flex: 1;
+  overflow: auto;
+  padding: 12px;
+}
+h4 {
+  margin: 0 0 8px;
+  font-size: 11px;
+  color: var(--text-3);
+  font-weight: 600;
+}
+section + section,
+section h4 + .card { margin-bottom: 14px; }
+section h4 + h4 { margin-top: 14px; }
+.card {
+  background: var(--bg-panel);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  padding: 10px;
+}
+.muted { color: var(--text-3); font-size: 12px; }
+.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border-soft);
+  font-size: 12px;
+}
+.row:last-child { border-bottom: 0; }
+.grow { flex: 1; min-width: 0; }
+/* 标签条右键菜单：勾选态用对勾方块，未选用空方块 */
+.dock-tabs-menu { min-width: 168px; }
+.dtm-hint { padding: 6px 10px 4px; font-size: 11px; color: var(--text-3); }
+.dtm-sep { height: 1px; margin: 4px 2px; background: var(--border-soft); }
+.dock-tabs-menu i.fa-square-check { color: var(--accent); }
+.dock-tabs-menu i.fa-square { color: var(--text-3); }
+.mono {
+  font-family: var(--mono);
+  font-size: 11px;
+  word-break: break-all;
+}
+/* 后台任务列表 */
+section h4 .refresh { margin-left: auto; }
+.loading-row { display: flex; align-items: center; gap: 6px; padding: 8px 0; }
+.bg-item {
+  animation: row-in 0.16s var(--ease, ease-out) both;
+  padding: 8px 0; border-bottom: 1px solid var(--border-soft); }
+.bg-item:last-child { border-bottom: 0; }
+.bg-item .row { border-bottom: 0; padding: 2px 0; }
+.bg-item .small { font-size: 11px; gap: 10px; justify-content: flex-start; }
+/* 后台命令：和计划标题一样，单行省略、点了摊开（窄栏里长命令会把整行挤爆） */
+.bg-item .cmd {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.bg-item .cmd.open { white-space: normal; overflow: visible; word-break: break-all; }
+/* 返回日志：默认只有一行（多出来用省略号），点一下整段铺开；再点收回。
+   以前是 140px 的滚动框 —— 一条任务就把面板占掉一半，几条叠起来谁也看不清。 */
+.bg-tail {
+  margin: 6px 0 0;
+  padding: 6px 8px;
+  max-height: 1.6em;
+  overflow: hidden;
+  background: var(--bg-elev);
+  border-radius: var(--radius-sm);
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-3);
+  white-space: pre;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.bg-tail.open { max-height: 320px; overflow: auto; white-space: pre-wrap; }
+/* 子智能体：一行一路。名称不换行、超出省略号；状态只留一枚图标 ——
+   工作中=转圈，正常完成=对勾圆，其他结束=红色圈。
+   整行可点（开执行步骤弹窗），右键出停止/删除，所以这里不放按钮 —— 几路并排时一排键比名字还长。 */
+.ag-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  min-width: 0;
+}
+.ag-row + .ag-row { margin-top: 2px; }
+.ag-row:hover { background: var(--bg-elev); }
+.ag-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.ag-state {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  line-height: 1;
+}
+.ag-state.run { color: var(--accent); }
+.ag-state.done { color: var(--ok, var(--success, var(--diff-add))); }
+.ag-ring {
+  width: 10px;
+  height: 10px;
+  margin: 1px;
+  flex: none;
+  box-sizing: border-box;
+  border: 1.6px solid var(--danger);
+  border-radius: 50%;
+}
+/* 修改历史：标题是文件名，下面那行才是路径，两行都不换行 */
+.hist-name { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hist-path { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bg-tail.err-text { color: var(--danger); }
+.badge.err {
+  color: var(--danger);
+  border-color: var(--danger-line);
+}
+.badge {
+  font-size: 10px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  color: var(--text-3);
+}
+.badge.on {
+  color: var(--ok);
+  border-color: var(--ok);
+  background: var(--ok-soft);
+}
+.ellip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.actions { display: flex; gap: 8px; margin-top: 8px; }
+.task {
+  animation: row-in 0.16s var(--ease, ease-out) both;
+  display: flex;
+  gap: 8px;
+  align-items: center;      /* 图标和文字上下对齐（原来顶对齐，图标比文字高半行） */
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border-soft);
+  font-size: 12px;
+}
+.task:last-child { border-bottom: 0; }
+.task .task-icon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  line-height: 1;
+}
+.task .t {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;             /* 点一下摊开全文，再点收起 */
+}
+.task .t.open { white-space: normal; overflow: visible; word-break: break-word; }
+.task.is-done .t {
+  color: var(--text-3);
+  text-decoration: line-through;
+}
+.task.is-failed .t { color: var(--danger); }
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.chip {
+  background: var(--bg-hover);
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  padding: 3px 8px;
+  font-size: 11px;
+}
+.insert-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-2);
+  padding: 4px 0;
+  border-bottom: 1px solid var(--border-soft);
+}
+.insert-item .insert-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.insert-item .insert-x {
+  flex: 0 0 auto;
+  border: 0;
+  background: none;
+  color: var(--text-3);
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+  border-radius: 4px;
+}
+.insert-item .insert-x:hover {
+  color: var(--danger);
+  background: var(--bg-2);
+}
+.actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+.btn {
+  border: 1px solid var(--border);
+  background: var(--bg-hover);
+  color: var(--text);
+  border-radius: var(--radius-xs);
+  padding: 6px 12px;
+  font-size: 12px;
+}
+.btn:disabled { opacity: 0.45; }
+.mini-select {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  border-radius: 4px;
+  font-size: 11px;
+  padding: 2px 4px;
+}
+
+/* 监工页 */
+.ck-tpl {
+  margin: 8px 0 0;
+  padding: 8px;
+  max-height: 220px;
+  overflow: auto;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-xs);
+  background: var(--bg-panel);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  color: var(--text-2);
+}
+.ck-file { font-family: var(--mono); font-size: 11px; word-break: break-all; margin-bottom: 6px; }
+.ck-case { padding: 6px 0; border-top: 1px solid var(--border-soft); }
+.ck-case:first-of-type { border-top: 0; }
+.ck-name { font-size: 12.5px; }
+.ck-asserts { font-size: 11px; line-height: 1.6; margin-top: 2px; }
+.ck-errs { margin-top: 8px; display: flex; flex-direction: column; gap: 3px; }
+.ck-bad { color: var(--danger); font-size: 11.5px; }
+.ck-run { padding: 6px 0; border-top: 1px solid var(--border-soft); }
+.ck-run:first-child { border-top: 0; }
+.ck-hd { display: flex; align-items: center; gap: 6px; font-size: 12.5px; }
+.ck-hd .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ck-run.is-pass i { color: var(--ok, #3fb950); }
+.ck-run.is-fail i { color: var(--danger); }
+.ck-run.is-run i { color: var(--accent); }
+.ck-line { font-size: 11.5px; line-height: 1.6; padding-left: 18px; word-break: break-word; }
+.ck-line.bad { color: var(--danger); }
+.ck-acts { margin-top: 8px; }
+
+/* ---------------- 监工控制台 ---------------- */
+.sup-console { display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
+.sup-input {
+  width: 100%;
+  resize: vertical;
+  min-height: 62px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  background: var(--surface-2, transparent);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.sup-input:focus { outline: none; border-color: var(--accent); }
+.sup-acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.sup-hint { font-size: 11px; color: var(--text-3); margin-left: auto; }
+.sup-status { font-size: 11.5px; color: var(--text-3); line-height: 1.6; }
+.sup-status i { margin-right: 5px; color: var(--accent); }
+.sup-turns { display: flex; flex-direction: column; gap: 8px; }
+.sup-turn { font-size: 12.5px; line-height: 1.65; word-break: break-word; }
+.sup-turn.is-user {
+  align-self: flex-end;
+  max-width: 92%;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: var(--surface-2, rgba(255, 255, 255, .06));
+  color: var(--text-2);
+}
+.sup-turn.is-sup { padding: 2px 0 2px 9px; border-left: 2px solid var(--accent); }
+.sup-turn.is-cmd { color: var(--text-2); }
+.sup-turn.is-cmd .t { font-size: 11.5px; color: var(--text-3); }
+.sup-turn.is-cmd pre {
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  max-height: 132px;
+  overflow: auto;
+  border-radius: 8px;
+  background: var(--surface-2, rgba(255, 255, 255, .04));
+  font-size: 11.5px;
+  white-space: pre-wrap;
+}
+.sup-turn.is-note { font-size: 11.5px; color: var(--text-2); line-height: 1.7; }
+.sup-turn.is-ok { color: var(--ok); }
+.sup-turn.is-bad { color: var(--danger); }
+.s-steps { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 4px; }
+.s-chip {
+  padding: 1px 6px;
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--text-3);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.s-chip.bad { color: var(--danger); border-color: var(--danger); }
+.s-chip.note { border-style: dashed; }
+.s-text { color: var(--text); }
+.s-caret { color: var(--accent); animation: sup-blink 1s steps(2) infinite; }
+@keyframes sup-blink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
+.sup-manual { margin-top: 12px; border-top: 1px solid var(--border-soft); padding-top: 8px; }
+.sup-manual > summary { cursor: pointer; font-size: 11.5px; color: var(--text-3); }
+ html[data-motion='off'] .s-caret{ animation: none; } 
+</style>

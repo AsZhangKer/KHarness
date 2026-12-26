@@ -9,6 +9,7 @@ import { settingsApi } from '../api';
 import { configureSound } from '../utils/sound';
 import { toastErr } from '../utils/errText';
 import { bootMark } from '../utils/boot';
+import { THINKING_LINES } from '../copy/thinking-lines';
 
 const state = reactive({
   loaded: false,
@@ -16,12 +17,25 @@ const state = reactive({
   volume: 1,      // 默认 100%（上限 200%，见设置页音量滑块）
   compressKeep: 2,
   approvalTimeout: 180,
-  // 默认语音输入模型（模型 → 语音 中注册的 ai_voice_models.id）；空 = 未配置
+  // 后台会话审批是否也显示在当前聊天框上方（默认开启）
+  showBackgroundApproval: true,
+  // 默认语音输入模型（模型 → 语音模型 中注册的 ai_voice_models.id）；空 = 未配置
   voiceModelId: '',
   reasonOpen: false,
   longCollapse: false,
   toolCollapse: true,
+  // 工作步骤详细程度：'full' 完全展开 / 'compact' 默认折叠 / 'minimal' 完全折叠（只影响显示）
+  stepDetail: 'full',
   sidebarHoverExpand: true,
+  // AI 回复状态下方随机显示的每日一言：一行一条，可在 设置 → 环境 编辑
+  thinkingLines: THINKING_LINES.join('\n'),
+  // 会话定位条长度（%）：默认 100%，范围 60–200
+  locatorLength: 100,
+  // 聊天输入框自动延长（默认开，保持旧行为）；上限为基准高度的百分比（100–450）
+  composerAutoGrow: true,
+  composerGrowMax: 150,
+  // 繁忙（回复中）时加入队列的快捷键：'enter' 或 'ctrl-enter'；立即插话固定用另一个
+  busyQueueShortcut: 'enter',
   // 禁用模型代理：为 true 时忽略提供商单独配置的代理，不关闭全局系统代理
   proxyDisabled: false,
   // 内置浏览器 UA 形态：'desktop' / 'mobile'（界面开关与 AI 工具共用）
@@ -80,11 +94,18 @@ function apply(s) {
   state.volume = Math.min(2, Math.max(0, num(s.sound_volume, state.volume)));
   state.compressKeep = num(s.compress_keep_messages, state.compressKeep);
   state.approvalTimeout = num(s.approval_timeout_seconds, state.approvalTimeout);
+  state.showBackgroundApproval = bool(s.show_background_approval, state.showBackgroundApproval);
   state.voiceModelId = /^\d+$/.test(String(s.voice_model_row_id ?? '')) ? String(s.voice_model_row_id) : '';
   state.reasonOpen = bool(s.reasoning_default_open, state.reasonOpen);
   state.longCollapse = bool(s.long_reply_collapse, state.longCollapse);
   state.toolCollapse = bool(s.tool_call_collapse, state.toolCollapse);
+  if (['full', 'compact', 'minimal'].includes(s.step_detail_level)) state.stepDetail = s.step_detail_level;
   state.sidebarHoverExpand = bool(s.sidebar_hover_expand, state.sidebarHoverExpand);
+  if (s.thinking_lines !== undefined) state.thinkingLines = String(s.thinking_lines ?? '');
+  state.locatorLength = clamp(Math.round(num(s.locator_length, state.locatorLength)), 60, 200);
+  state.composerAutoGrow = bool(s.composer_auto_grow, state.composerAutoGrow);
+  state.composerGrowMax = clamp(Math.round(num(s.composer_grow_max, state.composerGrowMax)), 100, 450);
+  if (['enter', 'ctrl-enter'].includes(s.busy_queue_shortcut)) state.busyQueueShortcut = s.busy_queue_shortcut;
   state.proxyDisabled = bool(s.proxy_disabled, state.proxyDisabled);
   if (s.browser_ua_mode === 'mobile' || s.browser_ua_mode === 'desktop') state.browserUa = s.browser_ua_mode;
   if (s.term_font !== undefined) state.termFont = String(s.term_font || '');
@@ -135,9 +156,14 @@ async function load(force = false) {
 /** 保存并即时生效（先改本地、界面马上动；写库失败就回服务端重读一次，回到真实值） */
 const FIELD_TO_KEY = {
   sound: 'sound_enabled', volume: 'sound_volume', compressKeep: 'compress_keep_messages',
-  approvalTimeout: 'approval_timeout_seconds', voiceModelId: 'voice_model_row_id', reasonOpen: 'reasoning_default_open',
-  longCollapse: 'long_reply_collapse', toolCollapse: 'tool_call_collapse',
+  approvalTimeout: 'approval_timeout_seconds', showBackgroundApproval: 'show_background_approval', voiceModelId: 'voice_model_row_id', reasonOpen: 'reasoning_default_open',
+  longCollapse: 'long_reply_collapse', toolCollapse: 'tool_call_collapse', stepDetail: 'step_detail_level',
   sidebarHoverExpand: 'sidebar_hover_expand',
+  thinkingLines: 'thinking_lines',
+  locatorLength: 'locator_length',
+  composerAutoGrow: 'composer_auto_grow',
+  composerGrowMax: 'composer_grow_max',
+  busyQueueShortcut: 'busy_queue_shortcut',
   proxyDisabled: 'proxy_disabled',
   browserUa: 'browser_ua_mode',
   termFont: 'term_font', termSize: 'term_size', termHeight: 'term_height',

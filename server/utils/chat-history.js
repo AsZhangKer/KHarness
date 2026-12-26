@@ -14,7 +14,7 @@ function readHistoryPage(db, id, { limit, before, deferSteps = false }) {
   const whereMore = before > 0 ? ' AND msg.id < ?' : '';
   const sql = `SELECT msg.id, msg.role, msg.content, msg.reasoning,
       (typeof(msg.steps_json) = 'text' AND msg.steps_json <> '') AS has_steps,
-      msg.unfinished, msg.created_at, msg.speaker, msg.prompt_bypass, msg.usage_json, msg.turn_context_json, am.display_name AS model_name
+      msg.unfinished, msg.created_at, msg.speaker, msg.prompt_bypass, msg.usage_json, msg.turn_context_json, msg.work_ms, am.display_name AS model_name
     FROM ai_chat_messages msg LEFT JOIN ai_models am ON msg.model_row_id = am.id
     WHERE msg.chat_id = ?${whereMore}
     ORDER BY msg.id ${limit > 0 ? 'DESC' : 'ASC'}${limit > 0 ? ' LIMIT ' + limit : ''}`;

@@ -291,6 +291,7 @@ async function handleChat(req, res) {
     proxy_host: route.proxy_host,
     proxy_port: route.proxy_port,
     api_style: route.api_style,
+    full_url: route.full_url,
     max_tokens: route.max_tokens,
     custom: route.custom,
   };

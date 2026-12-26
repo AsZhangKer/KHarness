@@ -172,121 +172,42 @@
           <input class="k-check" type="checkbox" :checked="prefs.toolCollapse" @change="savePref({ toolCollapse: $event.target.checked })" />
           <span>工具调用自动折叠</span>
         </label>
+        <label class="field">
+          <span>工作步骤详细程度</span>
+          <KDropdown
+            :items="stepDetailItems"
+            :model-value="prefs.stepDetail"
+            width="180px"
+            @change="savePref({ stepDetail: $event })"
+          />
+          <p class="field-note">完全展开：当前完整卡片；默认折叠：每步只显示“工具名 参数”的单行摘要，过长省略，可点击展开；完全折叠：只留固定一行显示当前动作，结束后显示“该段已完成，用时…”。只影响显示，完整工作记录始终保留，可随时切回完全展开查看。</p>
+        </label>
       </div>
     </section>
 
-    <!-- Agent · Computer Use -->
-    <section v-if="(tab === 'agent' || searching)" :hidden="tab !== 'agent'" data-tab="agent" class="card cu-card">
-      <h3>Computer Use</h3>
+    <section v-if="(tab === 'chat' || searching)" :hidden="tab !== 'chat'" data-tab="chat" class="card">
+      <h3>繁忙时的发送行为</h3>
       <div class="form">
-        <div class="k-row-card">
-          <div class="cu-head">
-            <div class="grow">
-              <div class="k-row-title">启用 Computer Use</div>
-              <div class="k-row-desc">
-                {{ !cu.supported
-                  ? '仅 Windows 可用。'
-                  : (cu.enabled
-                      ? 'AI 可查看屏幕并操作鼠标、窗口；默认逐步批准。'
-                      : txt('settings.lab.cu.desc')) }}
-              </div>
-            </div>
-            <button
-              type="button"
-              class="k-switch"
-              :class="{ on: cu.enabled }"
-              :disabled="cuBusy || !cu.supported"
-              :title="!cu.supported ? '仅 Windows 可用' : (cu.enabled ? '关闭 Computer Use' : '启用 Computer Use')"
-              @click.prevent="setComputerEnabled(!cu.enabled)"
-            ></button>
-            <button v-if="cu.enabled && cu.supported" class="link-btn" type="button" @click="cuOpen = !cuOpen">
-              {{ cuOpen ? '收起设置' : '展开设置' }}
-            </button>
-          </div>
-
-          <p v-if="cuError" class="cu-err">{{ cuError }}</p>
-
-          <div v-if="cu.supported && cu.enabled && cuOpen" class="cu-body">
-            <div class="cu-sec">引擎状态</div>
-            <div class="cu-line">
-              <span class="cu-k">netwright（上位引擎）</span>
-              <span class="tag" :class="netTagClass">{{ netwrightText }}</span>
-              <span v-if="cu.netwright.status === 'live'" class="muted">{{ cu.netwright.tools }} 个工具</span>
-            </div>
-            <pre v-if="cu.netwright.error" class="cu-err mono">{{ cu.netwright.error }}</pre>
-            <p v-if="cu.netwright.status === 'absent'" class="field-note">将全程使用坐标引擎（会真的移动系统鼠标）。</p>
-            <div class="cu-line">
-              <span class="cu-k">坐标引擎守护进程</span>
-              <span class="tag" :class="cu.daemon ? 'cu-ok' : 'cu-off'">{{ cu.daemon ? '在跑' : '不在' }}</span>
-            </div>
-            <div class="row-actions">
-              <button class="btn sm" type="button" :disabled="cuDetecting" @click="reDetectNetwright">
-                {{ cuDetecting ? '检测中…' : '重新检测' }}
-              </button>
-              <span class="muted">安装后无需重启。</span>
-            </div>
-
-            <div class="cu-sec">引擎偏好</div>
-            <KDropdown :items="CU_ENGINES" :model-value="cu.engine_pref" width="280px" @change="setComputerEngine" />
-
-            <div class="cu-sec">全部开放</div>
-            <div class="cu-line cu-danger-line">
-              <div class="grow">
-                <div class="cu-k strong">全部开放（危险）</div>
-                <div class="k-row-desc">
-                  AI 全部操作免批准，直接作用于本机；出错无法撤销，重启后仍保持开启。
-                </div>
-              </div>
-              <button
-                type="button"
-                class="k-switch danger"
-                :class="{ on: cu.open_all }"
-                :disabled="cuBusy"
-                @click.prevent="setComputerOpenAll(!cu.open_all)"
-              ></button>
-            </div>
-
-            <div class="cu-sec">全局急停快捷键</div>
-            <div class="cu-line">
-              <button
-                type="button"
-                class="btn sm cu-capture"
-                :class="{ listening: cuCapturing }"
-                @click="toggleHotkeyCapture"
-              >
-                <i class="fas fa-key"></i>
-                {{ cuCapturing ? '按下组合键…' : (cu.hotkey ? hotkeyDisplay(cu.hotkey) : '录入快捷键') }}
-              </button>
-              <button v-if="cu.hotkey && !cuCapturing" class="btn sm" type="button" @click="clearHotkey">清除</button>
-              <button v-if="cuCapturing" class="btn sm" type="button" @click="stopHotkeyCapture">取消</button>
-              <span class="tag" :class="hotkeyActiveTag.class">{{ hotkeyActiveTag.text }}</span>
-              <button class="link-btn" type="button" :disabled="hotkeyChecking" @click="checkHotkeyActive">
-                {{ hotkeyChecking ? '检查中…' : '复查' }}
-              </button>
-            </div>
-            <p class="field-note" title="任意场合按下即撤销全部授权（含其他程序在前台时）；F1–F16 可单独使用，其余键盘组合需含 Ctrl / Alt / Shift / Win 之一，鼠标侧键可单按。">
-              任意场合按下即撤销全部授权。
-            </p>
-            <p v-if="cuHotkeyNote" class="warn-text">{{ cuHotkeyNote }}</p>
-
-            <div class="cu-sec">已放行目标<span class="muted">　{{ (cu.grants || []).length }} 个</span></div>
-            <p v-if="!(cu.grants || []).length" class="muted">当前没有放行中的目标。</p>
-            <div v-for="g in cu.grants" :key="g.id" class="cu-line">
-              <span class="mono cu-exe" :title="g.exe || ''">{{ g.exe || '（按窗口放行）' }}</span>
-              <span class="muted">PID {{ g.pid || '—' }}</span>
-              <span class="muted grow cu-ellip" :title="g.title || ''">{{ g.title }}</span>
-              <button class="btn sm" type="button" @click="revokeGrant(g)">撤销</button>
-            </div>
-            <p v-if="cu.last_stop_ts" class="muted">
-              上次急停：{{ fmtTs(cu.last_stop_ts) }}（{{ stopReasonText(cu.last_stop_reason) }}）
-            </p>
-            <div class="row-actions">
-              <button class="k-btn sm danger" type="button" :disabled="cuBusy" @click="emergencyStop">
-                <i class="fas fa-hand"></i> 急停：撤销全部授权
-              </button>
-            </div>
-          </div>
-        </div>
+        <p class="field-note">AI 回复进行中，按下面两个快捷键分别处理输入框内容。两者不能相同，选定一个后另一个自动切换到另一快捷键；空闲时 Enter 仍正常发送。</p>
+        <label class="field">
+          <span>加入队列的快捷键</span>
+          <KDropdown
+            :items="busyShortcutItems"
+            :model-value="prefs.busyQueueShortcut"
+            width="160px"
+            @change="setBusyQueueShortcut"
+          />
+        </label>
+        <label class="field">
+          <span>立即插话的快捷键</span>
+          <KDropdown
+            :items="busyShortcutItems"
+            :model-value="busyInterjectShortcut"
+            width="160px"
+            @change="setBusyInterjectShortcut"
+          />
+        </label>
+        <p class="field-note">当前：繁忙时 {{ prefs.busyQueueShortcut === 'enter' ? 'Enter 加入队列' : 'Ctrl + Enter 加入队列' }}，{{ busyInterjectShortcut === 'enter' ? 'Enter 立即插话' : 'Ctrl + Enter 立即插话' }}。</p>
       </div>
     </section>
 
@@ -295,7 +216,14 @@
         <SecurityWorkspace v-model:secret="secretForm" :mode="approvalMode" :choices="approvalChoices" :labels="approvalLabels" :help="approvalHelp" :set-mode="setApproval"
           :secrets="secrets" :add-secret="addSecret" :remove-secret="removeSecret" :perms="perms" :remove-perm="removePerm" :perm-form="permForm" :perm-test-form="permTestForm"
           :perm-test-result="permTestResult" :kinds="kindItems" :lists="listItems" :matches="matchItems" :summary="permSummary" :add-perm="addPerm" :run-test="runPermTest">
-          <template #approval-review><ApprovalReviewSettings v-if="tab === 'privacy'" /></template>
+          <template #approval-review>
+            <label class="field line approval-bg-toggle">
+              <input class="k-check" type="checkbox" :checked="prefs.showBackgroundApproval" @change="savePref({ showBackgroundApproval: $event.target.checked })" />
+              <span>展示后台审批弹窗</span>
+              <span class="muted">其他会话在后台触发审批时，也在当前聊天框上方显示；按先后排队处理</span>
+            </label>
+            <ApprovalReviewSettings v-if="tab === 'privacy'" />
+          </template>
         </SecurityWorkspace>
       </section>
       <section v-if="tab === 'skills' || searching" :hidden="tab !== 'skills'" data-tab="skills" class="card manage-pane">
@@ -321,6 +249,11 @@
         >{{ approvalLabels[m] }}</button>
       </div>
       <p class="field-note">{{ txt('settings.approval.note') }}</p>
+      <label class="field line approval-bg-toggle">
+        <input class="k-check" type="checkbox" :checked="prefs.showBackgroundApproval" @change="savePref({ showBackgroundApproval: $event.target.checked })" />
+        <span>展示后台审批弹窗</span>
+        <span class="muted">其他会话在后台触发审批时，也在当前聊天框上方显示；按先后排队处理</span>
+      </label>
       <ApprovalReviewSettings v-if="tab === 'privacy'" />
     </section>
 
@@ -400,7 +333,7 @@
         <input v-model="skillQ" class="k-input" type="search" placeholder="搜索技能" />
         <span class="muted">{{ filteredSkills.length }} / {{ skills.length }} 个</span>
       </div>
-      <div v-for="s in filteredSkills" :key="s.name" class="row">
+      <div v-for="s in filteredSkills" :key="s.name" class="row skill-row" @contextmenu.prevent.stop="openLegacySkillMenu(s, $event)">
         <div class="grow">
           <div class="name">
             {{ s.name }}
@@ -418,6 +351,28 @@
         <span v-else class="muted tiny">只读</span>
       </div>
       <p v-if="!filteredSkills.length" class="muted">{{ skills.length ? '没有匹配的技能' : '暂无技能。可在此创建，或将标准技能目录放入 ~/.agents/skills。' }}</p>
+      <Teleport to="body">
+        <div v-if="legacySkillMenu" class="ctx-mask" @mousedown="legacySkillMenu = null" @contextmenu.prevent="legacySkillMenu = null"></div>
+        <div
+          v-if="legacySkillMenu"
+          class="ctx-menu skill-ctx-menu"
+          :style="{ left: legacySkillMenu.x + 'px', top: legacySkillMenu.y + 'px' }"
+          role="menu"
+          @contextmenu.prevent="legacySkillMenu = null"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            class="danger"
+            :disabled="legacySkillMenu.s.source !== '自定义'"
+            :title="legacySkillMenu.s.source === '自定义' ? '移入技能回收站' : '内置或外部技能只读，不能在这里删除'"
+            @click="deleteLegacySkillFromMenu"
+          ><i class="fas fa-trash" aria-hidden="true"></i><span>删除</span></button>
+          <button type="button" role="menuitem" @click="revealLegacySkillFromMenu">
+            <i class="fas fa-folder-open" aria-hidden="true"></i><span>在文件资源管理器中打开</span>
+          </button>
+        </div>
+      </Teleport>
     </section>
 
     <!-- 工具 -->
@@ -516,6 +471,121 @@
       <McpManager :active="tab === 'agent'" :tools="tools" :refresh-tools="loadTools" @loaded="scanHits" />
     </section>
 
+    <!-- Agent · Computer Use -->
+    <section v-if="(tab === 'agent' || searching)" :hidden="tab !== 'agent'" data-tab="agent" class="card cu-card">
+      <h3>Computer Use</h3>
+      <div class="form">
+        <div class="k-row-card">
+          <div class="cu-head">
+            <div class="grow">
+              <div class="k-row-title">启用 Computer Use</div>
+              <div class="k-row-desc">
+                {{ !cu.supported
+                  ? '仅 Windows 可用。'
+                  : (cu.enabled
+                      ? 'AI 可查看屏幕并操作鼠标、窗口；默认逐步批准。'
+                      : txt('settings.lab.cu.desc')) }}
+              </div>
+            </div>
+            <button
+              type="button"
+              class="k-switch"
+              :class="{ on: cu.enabled }"
+              :disabled="cuBusy || !cu.supported"
+              :title="!cu.supported ? '仅 Windows 可用' : (cu.enabled ? '关闭 Computer Use' : '启用 Computer Use')"
+              @click.prevent="setComputerEnabled(!cu.enabled)"
+            ></button>
+            <button v-if="cu.enabled && cu.supported" class="link-btn" type="button" @click="cuOpen = !cuOpen">
+              {{ cuOpen ? '收起设置' : '展开设置' }}
+            </button>
+          </div>
+
+          <p v-if="cuError" class="cu-err">{{ cuError }}</p>
+
+          <div v-if="cu.supported && cu.enabled && cuOpen" class="cu-body">
+            <div class="cu-sec">引擎状态</div>
+            <div class="cu-line">
+              <span class="cu-k">netwright（上位引擎）</span>
+              <span class="tag" :class="netTagClass">{{ netwrightText }}</span>
+              <span v-if="cu.netwright.status === 'live'" class="muted">{{ cu.netwright.tools }} 个工具</span>
+            </div>
+            <pre v-if="cu.netwright.error" class="cu-err mono">{{ cu.netwright.error }}</pre>
+            <p v-if="cu.netwright.status === 'absent'" class="field-note">将全程使用坐标引擎（会真的移动系统鼠标）。</p>
+            <div class="cu-line">
+              <span class="cu-k">坐标引擎守护进程</span>
+              <span class="tag" :class="cu.daemon ? 'cu-ok' : 'cu-off'">{{ cu.daemon ? '在跑' : '不在' }}</span>
+            </div>
+            <div class="row-actions">
+              <button class="btn sm" type="button" :disabled="cuDetecting" @click="reDetectNetwright">
+                {{ cuDetecting ? '检测中…' : '重新检测' }}
+              </button>
+              <span class="muted">安装后立即生效，不用重启。</span>
+            </div>
+
+            <div class="cu-sec">引擎偏好</div>
+            <KDropdown :items="CU_ENGINES" :model-value="cu.engine_pref" width="280px" @change="setComputerEngine" />
+
+            <div class="cu-sec">全部开放</div>
+            <div class="cu-line cu-danger-line">
+              <div class="grow">
+                <div class="cu-k strong">全部开放（危险）</div>
+                <div class="k-row-desc">
+                  AI 全部操作免批准，直接作用于本机；出错无法撤销，重启后仍保持开启。
+                </div>
+              </div>
+              <button
+                type="button"
+                class="k-switch danger"
+                :class="{ on: cu.open_all }"
+                :disabled="cuBusy"
+                @click.prevent="setComputerOpenAll(!cu.open_all)"
+              ></button>
+            </div>
+
+            <div class="cu-sec">全局急停快捷键</div>
+            <div class="cu-line">
+              <button
+                type="button"
+                class="btn sm cu-capture"
+                :class="{ listening: cuCapturing }"
+                @click="toggleHotkeyCapture"
+              >
+                <i class="fas fa-key"></i>
+                {{ cuCapturing ? '按下组合键…' : (cu.hotkey ? hotkeyDisplay(cu.hotkey) : '录入快捷键') }}
+              </button>
+              <button v-if="cu.hotkey && !cuCapturing" class="btn sm" type="button" @click="clearHotkey">清除</button>
+              <button v-if="cuCapturing" class="btn sm" type="button" @click="stopHotkeyCapture">取消</button>
+              <span class="tag" :class="hotkeyActiveTag.class">{{ hotkeyActiveTag.text }}</span>
+              <button class="link-btn" type="button" :disabled="hotkeyChecking" @click="checkHotkeyActive">
+                {{ hotkeyChecking ? '检查中…' : '复查' }}
+              </button>
+            </div>
+            <p class="field-note" title="任意场合按下即撤销全部授权（含其他程序在前台时）；F1–F16 可单独使用，其余键盘组合需含 Ctrl / Alt / Shift / Win 之一，鼠标侧键可单按。">
+              任意场合按下即撤销全部授权。
+            </p>
+            <p v-if="cuHotkeyNote" class="warn-text">{{ cuHotkeyNote }}</p>
+
+            <div class="cu-sec">已放行目标<span class="muted">　{{ (cu.grants || []).length }} 个</span></div>
+            <p v-if="!(cu.grants || []).length" class="muted">当前没有放行中的目标。</p>
+            <div v-for="g in cu.grants" :key="g.id" class="cu-line">
+              <span class="mono cu-exe" :title="g.exe || ''">{{ g.exe || '（按窗口放行）' }}</span>
+              <span class="muted">PID {{ g.pid || '—' }}</span>
+              <span class="muted grow cu-ellip" :title="g.title || ''">{{ g.title }}</span>
+              <button class="btn sm" type="button" @click="revokeGrant(g)">撤销</button>
+            </div>
+            <p v-if="cu.last_stop_ts" class="muted">
+              上次急停：{{ fmtTs(cu.last_stop_ts) }}（{{ stopReasonText(cu.last_stop_reason) }}）
+            </p>
+            <div class="row-actions">
+              <button class="k-btn sm danger" type="button" :disabled="cuBusy" @click="emergencyStop">
+                <i class="fas fa-hand"></i> 急停：撤销全部授权
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- 外观 -->
     <section v-if="(tab === 'interface' || searching)" :hidden="tab !== 'interface'" data-tab="interface" class="card">
       <h3>界面</h3>
@@ -558,6 +628,56 @@
           <span>{{ field.label }}</span>
           <KDropdown :items="fontList" :model-value="fontChoices[field.id]" placeholder="默认" block width="100%" @update:model-value="saveFont(field.id, $event)" />
         </label>
+        <p class="field-note font-note">「聊天输入字体」只改聊天输入框与用户消息中的文字，不改变界面字体。</p>
+        <div ref="locatorRowEl" class="field locator-setting-row">
+          <span>定位条长度 · {{ prefs.locatorLength }}%</span>
+          <div class="locator-slider-wrap">
+            <span class="slider-line ui-slider">
+              <input
+                class="ui-slider__input"
+                type="range" min="60" max="200" step="5"
+                :value="prefs.locatorLength"
+                :style="{ '--ui-slider-percent': Math.round((prefs.locatorLength - 60) / 1.4) + '%' }"
+                aria-label="定位条长度"
+                @pointerdown="showLocatorPreview"
+                @input="onLocatorInput"
+                @change="saveLocatorLength"
+                @pointerup="hideLocatorPreviewSoon()"
+                @pointercancel="hideLocatorPreviewSoon()"
+                @blur="hideLocatorPreviewSoon()"
+              />
+            </span>
+            <span class="locator-range-hint">60% – 200%（默认 100%）</span>
+          </div>
+          <Teleport to="body">
+            <div v-if="locatorPreview" ref="locatorPopEl" class="locator-preview-pop" :style="locatorPopStyle" aria-hidden="true" inert>
+              <div class="locator-preview-title">定位条预览 · {{ prefs.locatorLength }}%</div>
+              <div class="locator-preview-stage">
+                <JumpRail :messages="LOCATOR_PREVIEW_MESSAGES" :scale="prefs.locatorLength / 100" />
+              </div>
+            </div>
+          </Teleport>
+        </div>
+        <label class="field line">
+          <input class="k-check" type="checkbox" :checked="prefs.composerAutoGrow" @change="savePref({ composerAutoGrow: $event.target.checked })" />
+          <span>聊天框高度自动延长</span>
+          <span class="muted">换行溢出时升高，内容减少自动回缩</span>
+        </label>
+        <div class="field composer-grow-row">
+          <span>聊天框最高自动延长值 · {{ prefs.composerGrowMax }}%</span>
+          <span class="slider-line ui-slider">
+            <input
+              class="ui-slider__input"
+              type="range" min="100" max="450" step="5"
+              :value="prefs.composerGrowMax"
+              :style="{ '--ui-slider-percent': Math.round((prefs.composerGrowMax - 100) / 3.5) + '%' }"
+              aria-label="聊天框最高自动延长值"
+              @input="prefs.composerGrowMax = clampComposerGrow($event.target.value)"
+              @change="saveComposerGrow($event.target.value)"
+            />
+          </span>
+          <p class="field-note">聊天框默认高度为 100% 基准值，可设置到最高 450%；关闭自动延长后保持基准高度并在框内滚动。</p>
+        </div>
         <label class="field">
           <span>消息区最大宽度</span>
           <KDropdown :items="widthItems" v-model="contentWidth" block width="100%" @change="applyWidth" />
@@ -609,6 +729,28 @@
               <i class="fas fa-pen"></i> 编辑
             </button>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <section v-if="(tab === 'environment' || searching)" :hidden="tab !== 'environment'" data-tab="environment" class="card">
+      <h3>编辑每日一言功能</h3>
+      <div class="form">
+        <p class="field-note">AI 回复状态下方随机显示的句子，默认沿用原有每日一言。每行一条，可增删修改；全部删空后不再显示随机句子。</p>
+        <label class="field">
+          <span>随机句子（一行一条）</span>
+          <textarea
+            v-model="prefs.thinkingLines"
+            class="textarea"
+            rows="10"
+            aria-label="每日一言列表"
+            placeholder="每行一条随机句子"
+            spellcheck="false"
+          ></textarea>
+        </label>
+        <div class="daily-lines-actions">
+          <span class="muted">当前 {{ dailyLineCount }} 条 · 一行一条</span>
+          <button class="k-btn sm primary" type="button" @click="saveDailyLines">保存每日一言</button>
         </div>
       </div>
     </section>
@@ -729,7 +871,7 @@
     <section v-if="(tab === 'network' || searching)" :hidden="tab !== 'network'" data-tab="network" class="card">
       <h3>基于 KHarness 的 API 中转</h3>
       <p class="muted">
-        开启后，KHarness 会在本机（同时监听局域网）提供一个 OpenAI 兼容 API 中转服务，可在左侧「模型 → 中转」页面配置端口、API Key 与模型映射。默认关闭。
+        开启后，KHarness 会在本机提供 OpenAI 兼容的 API 中转服务（同时监听局域网）。端口、API Key 和模型映射在左侧「模型 → 模型中转」配置。默认关闭。
       </p>
       <div class="row relay-switch-row">
         <div class="grow">
@@ -926,6 +1068,7 @@ import { visibleThemes, themeState, setTheme } from '../../stores/theme';
 import { UI_STYLES, uiStyle, setUiStyle } from '../../stores/ui-style';
 import { motionState, setMotion } from '../../stores/motion';
 import { uiPrefs } from '../../stores/prefs';
+import JumpRail from '../../components/chat/JumpRail.vue';
 import { relayStore } from '../../stores/relay';
 import { soundApproval } from '../../utils/sound';
 import { promptDialog } from '../../stores/prompt';
@@ -1116,6 +1259,34 @@ const skillBody = ref('');
 const skillFilename = ref('');
 const skillBusy = ref(false);
 const skillQ = ref('');
+const legacySkillMenu = ref(null);
+function openLegacySkillMenu(s, e) {
+  const w = 228, h = 94;
+  legacySkillMenu.value = {
+    s,
+    x: Math.max(6, Math.min(e.clientX, window.innerWidth - w - 6)),
+    y: Math.max(6, Math.min(e.clientY, window.innerHeight - h - 6)),
+  };
+}
+function closeLegacySkillMenu() { legacySkillMenu.value = null; }
+async function revealLegacySkillFromMenu() {
+  const s = legacySkillMenu.value?.s;
+  closeLegacySkillMenu();
+  if (!s) return;
+  const p = s.entry_path || s.source_dir;
+  if (!p) return toast('这个技能没有可打开的本机路径', 'warn');
+  try {
+    const r = await aiApi.revealPath(p);
+    toast(r?.note || '已在文件资源管理器中打开', 'success');
+  } catch (e) { toastErr(e, '打开技能目录失败'); }
+}
+async function deleteLegacySkillFromMenu() {
+  const s = legacySkillMenu.value?.s;
+  closeLegacySkillMenu();
+  if (!s) return;
+  if (s.source !== '自定义') return toast('此来源的技能为只读，不能在这里删除', 'warn');
+  await removeSkill(s);
+}
 const skills = ref([]);
 /** 技能名/描述/来源三者任一命中即留下 —— 外部技能一多，19 条列表不筛就找不到 */
 const filteredSkills = computed(() => {
@@ -1751,7 +1922,112 @@ async function loadTools() {
 /** 常规页这几项（显示、提示音、Agent 行为阈值）：改动即存即生效（数字先夹到合法区间，免得把服务端校验挡下的值发上去） */
 const prefs = uiPrefs.state;
 const canFloat = typeof window.khDesktop?.publishFloating === 'function';
+const busyShortcutItems = [
+  { value: 'enter', label: 'Enter' },
+  { value: 'ctrl-enter', label: 'Ctrl + Enter' },
+];
+const stepDetailItems = [
+  { value: 'full', label: '完全展开' },
+  { value: 'compact', label: '默认折叠' },
+  { value: 'minimal', label: '完全折叠' },
+];
+const busyInterjectShortcut = computed(() => (prefs.busyQueueShortcut === 'ctrl-enter' ? 'enter' : 'ctrl-enter'));
+async function setBusyQueueShortcut(v) {
+  const next = v === 'ctrl-enter' ? 'ctrl-enter' : 'enter';
+  if (next === prefs.busyQueueShortcut) return;
+  prefs.busyQueueShortcut = next;
+  await savePref({ busyQueueShortcut: next });
+}
+async function setBusyInterjectShortcut(v) {
+  const interject = v === 'ctrl-enter' ? 'ctrl-enter' : 'enter';
+  const queue = interject === 'enter' ? 'ctrl-enter' : 'enter';
+  if (queue === prefs.busyQueueShortcut) return;
+  prefs.busyQueueShortcut = queue;
+  await savePref({ busyQueueShortcut: queue });
+}
+const dailyLineCount = computed(() => String(prefs.thinkingLines || '').split(/\r?\n/).filter((s) => s.trim()).length);
+function normalizeDailyLines(v) {
+  return String(v ?? '').replace(/\r\n?/g, '\n').split('\n').map((s) => s.trim()).filter(Boolean).join('\n');
+}
+async function saveDailyLines() {
+  prefs.thinkingLines = normalizeDailyLines(prefs.thinkingLines);
+  const okk = await savePref({ thinkingLines: prefs.thinkingLines });
+  if (okk) toast('每日一言已保存', 'success', 2200);
+}
+
+/* ---- 定位条长度：60%–200%，调节时在旁边显示会话定位条作为长度参考 ---- */
+const LOCATOR_PREVIEW_MESSAGES = Array.from({ length: 30 }, (_, i) => [
+  { id: -(i * 2 + 1), role: 'user', content: `问题 ${i + 1}：检查这一步的定位` },
+  { id: -(i * 2 + 2), role: 'assistant', content: `回答 ${i + 1}：这是对应位置。` },
+]).flat();
+const locatorPreview = ref(false);
+const locatorRowEl = ref(null);
+const locatorPopEl = ref(null);
+const locatorPopStyle = ref({});
+let locatorPreviewTimer = null;
+function clearLocatorPreviewTimer() {
+  if (locatorPreviewTimer) { clearTimeout(locatorPreviewTimer); locatorPreviewTimer = null; }
+}
+function clampLocatorLength(v) {
+  const n = Math.round(Number(v) || 100);
+  return Math.min(200, Math.max(60, n));
+}
+function clampComposerGrow(v) {
+  const n = Math.round(Number(v));
+  return Number.isFinite(n) ? Math.min(450, Math.max(100, n)) : 150;
+}
+/** 预览用 fixed 摆在设置行旁边，并按视口夹住：展开到 200% 时整根定位条也能看全。 */
+function placeLocatorPreview() {
+  if (!locatorPreview.value) return;
+  const row = locatorRowEl.value;
+  const pop = locatorPopEl.value;
+  if (!row || !pop) return;
+  const r = row.getBoundingClientRect();
+  const w = pop.offsetWidth || 108;
+  const h = pop.offsetHeight || 500;
+  let left = r.right + 18;
+  if (left + w > window.innerWidth - 12) left = Math.max(12, window.innerWidth - w - 12);
+  let top = r.top;
+  if (top + h > window.innerHeight - 12) top = window.innerHeight - h - 12;
+  if (top < 12) top = 12;
+  locatorPopStyle.value = { left: `${Math.round(left)}px`, top: `${Math.round(top)}px` };
+}
+function showLocatorPreview() {
+  clearLocatorPreviewTimer();
+  locatorPreview.value = true;
+  nextTick(() => {
+    placeLocatorPreview();
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(placeLocatorPreview);
+  });
+}
+function hideLocatorPreviewSoon(delay = 420) {
+  clearLocatorPreviewTimer();
+  locatorPreviewTimer = setTimeout(() => { locatorPreview.value = false; locatorPreviewTimer = null; }, delay);
+}
+function onLocatorInput(e) {
+  showLocatorPreview();
+  prefs.locatorLength = clampLocatorLength(e.target.value);
+}
+function saveLocatorLength(e) {
+  const n = clampLocatorLength(e.target.value);
+  prefs.locatorLength = n;
+  hideLocatorPreviewSoon();
+  savePref({ locatorLength: n });
+}
+function saveComposerGrow(v) {
+  const n = clampComposerGrow(v);
+  prefs.composerGrowMax = n;
+  savePref({ composerGrowMax: n });
+}
+onMounted(() => window.addEventListener('resize', placeLocatorPreview));
+onUnmounted(() => {
+  clearLocatorPreviewTimer();
+  window.removeEventListener('resize', placeLocatorPreview);
+});
+
 async function savePref(patch) {
+  if (patch.locatorLength !== undefined) patch.locatorLength = clampLocatorLength(patch.locatorLength);
+  if (patch.composerGrowMax !== undefined) patch.composerGrowMax = clampComposerGrow(patch.composerGrowMax);
   if (patch.compressKeep !== undefined) patch.compressKeep = Math.min(50, Math.max(0, Math.round(Number(patch.compressKeep) || 0)));
   if (patch.approvalTimeout !== undefined) patch.approvalTimeout = Math.min(3600, Math.max(30, Math.round(Number(patch.approvalTimeout) || 180)));
   if (patch.volume !== undefined) patch.volume = Math.min(2, Math.max(0, Number(patch.volume) || 0));
@@ -2408,6 +2684,40 @@ pre.cu-err {
 .shell-custom .k-btn { flex: 0 0 auto; margin-bottom: 2px; }
 .field-note { margin: 2px 0 0; font-size: 11px; line-height: 1.6; color: var(--text-3); }
 .slider-line { display: flex; align-items: center; gap: 10px; }
+.font-note { margin-top: -4px; }
+.locator-setting-row { position: relative; }
+.locator-slider-wrap { display: flex; flex-direction: column; gap: 4px; }
+.locator-setting-row .locator-range-hint { font-size: 11px; color: var(--text-3); }
+.locator-preview-pop {
+  position: fixed;
+  left: 12px;
+  top: 12px;
+  z-index: 70;
+  width: 108px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev);
+  box-shadow: var(--shadow);
+  pointer-events: none;
+}
+.locator-preview-title { margin-bottom: 8px; font-size: 11px; color: var(--text-3); text-align: center; white-space: nowrap; }
+.locator-preview-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: min(600px, calc(100vh - 100px));
+  min-height: 260px;
+  padding: 4px 0;
+  border: 1px dashed var(--border-soft);
+  border-radius: var(--radius-xs);
+  background: var(--bg-panel);
+}
+.locator-preview-stage :deep(.jump-rail) { position: static; margin-block: 0; transform: none; }
+.daily-lines-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 6px; }
+.approval-bg-toggle { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 4px 0; font-size: 12px; }
+.approval-bg-toggle .muted { font-size: 11px; color: var(--text-3); }
 .tool-search { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
 .tool-search .k-input { flex: 1; }
 .slider-line input[type="range"] { flex: 1; accent-color: var(--accent); }

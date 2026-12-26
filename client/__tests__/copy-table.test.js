@@ -63,7 +63,7 @@ describe('第一批迁移：设置页那几处不许退回硬编码', () => {
   });
 
   it('聊天页那三处也走表了（右栏两处空态 + 内嵌浏览器那句回喂）', () => {
-    const dock = fs.readFileSync(path.join(SRC, 'features/chat/ChatDock.vue'), 'utf8');
+    const dock = [fs.readFileSync(path.join(SRC, 'features/chat/ChatDock.vue'), 'utf8'), fs.readFileSync(path.join(SRC, 'features/chat/DockPane.vue'), 'utf8')].join('\n');
     const panel = fs.readFileSync(path.join(SRC, 'features/chat/BrowserPanel.vue'), 'utf8');
     expect(dock).toMatch(/\{\{ txt\('chat\.dock\.bgEmpty'\) \}\}/);
     expect(dock).toMatch(/txt\('chat\.dock\.insertEmpty1'\)/);
@@ -88,7 +88,7 @@ describe('第一批迁移：设置页那几处不许退回硬编码', () => {
  */
 describe('第七十一轮：设置页整页进表 + 旧说法不回来', () => {
   const s = fs.readFileSync(path.join(SRC, 'features/settings/SettingsPage.vue'), 'utf8');
-  const dock = fs.readFileSync(path.join(SRC, 'features/chat/ChatDock.vue'), 'utf8');
+  const dock = [fs.readFileSync(path.join(SRC, 'features/chat/ChatDock.vue'), 'utf8'), fs.readFileSync(path.join(SRC, 'features/chat/DockPane.vue'), 'utf8')].join('\n');
 
   it('引用的键全都在表里（少一条屏幕上就显示 ⟦键名⟧）', () => {
     // 全树扫：凡是 import 了 txt 的文件都算，漏一个键就是界面上一个 ⟦键名⟧

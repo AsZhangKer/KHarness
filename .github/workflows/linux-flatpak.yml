@@ -15,8 +15,9 @@ name: 构建 Linux flatpak
 
 on:
   workflow_dispatch:      # Actions 页面手动点，分支选 main
-  push:
-    tags: ['v*']          # 和 deb 那条一样，打 v* tag 时顺手把 flatpak 附到 Release
+  # 临时停用：Windows x64 发行时打 v* 标签会触发 Linux 构建，发行后恢复
+  # push:
+  #   tags: ['v*']        # 和 deb 那条一样，打 v* tag 时顺手把 flatpak 附到 Release
 
 permissions:
   contents: write         # 要建 Release、传产物

@@ -154,6 +154,52 @@ describe('项目、点名与 KH 数据访问', () => {
       expect(outputs[1]?.error).toContain('用户拒绝');
     } finally { fake.closeAllConnections();await new Promise(resolve=>fake.close(resolve)); }
   },15000);
+  it('session_read：只读被 @ 会话、免审批，未 @ 的其他会话拒绝访问', async () => {
+    const targetUuid = '11111111-1111-4111-8111-111111111111';
+    const currentUuid = '22222222-2222-4222-8222-222222222222';
+    const otherUuid = '33333333-3333-4333-8333-333333333333';
+    const addChat = db.prepare('INSERT INTO ai_chats(user_id,title,uuid) VALUES (1,?,?)');
+    const targetId = Number(addChat.run('被引用会话', targetUuid).lastInsertRowid);
+    const currentId = Number(addChat.run('当前会话', currentUuid).lastInsertRowid);
+    addChat.run('未引用会话', otherUuid);
+    const addMsg = db.prepare('INSERT INTO ai_chat_messages(chat_id,role,content) VALUES (?,?,?)');
+    addMsg.run(targetId, 'user', '目标第一轮问题');
+    addMsg.run(targetId, 'assistant', '目标第一轮回答');
+    addMsg.run(targetId, 'user', '目标第二轮问题');
+    addMsg.run(targetId, 'assistant', '目标第二轮回答');
+    addMsg.run(targetId, 'user', '目标第三轮问题');
+    addMsg.run(targetId, 'assistant', '目标第三轮回答');
+    addMsg.run(Number(db.prepare('SELECT id FROM ai_chats WHERE uuid=?').get(otherUuid).id), 'user', '其他会话机密内容');
+    const refs = require('../utils/session-references');
+    const snapshot = refs.prepareSessionReferences(db, refs.readSessionMentions(`@[被引用会话](kh-session:${targetUuid})`), { chatId: currentId });
+    db.prepare('INSERT INTO ai_chat_messages(chat_id,role,content,session_refs_json) VALUES (?,?,?,?)')
+      .run(currentId, 'user', `@[被引用会话](kh-session:${targetUuid})`, JSON.stringify(snapshot));
+
+    setMode('strict');
+    for (const mode of ['strict', 'default', 'exempt', 'fullsend']) {
+      setMode(mode);
+      const dec = decideApproval2(currentId, 'session_read', { session: targetUuid, rounds: 2 }, dir, null, false, null);
+      expect(dec.denied).toBeUndefined();
+      expect(dec.need, mode).toBe(false);
+    }
+    const run = await execTool('session_read', { session: targetUuid, rounds: 2 }, dir, {}, null, false, 'strict', currentId, {});
+    expect(run.error).toBeUndefined();
+    const parsed = JSON.parse(run.output);
+    expect(parsed).toMatchObject({ read_only: true, rounds_requested: 2, rounds_returned: 2 });
+    expect(parsed.messages.map(m => m.text)).toEqual(['目标第二轮问题', '目标第二轮回答', '目标第三轮问题', '目标第三轮回答']);
+    // 只读模式也允许读取被 @ 的会话
+    const ro = await execTool('session_read', { uuid: targetUuid, rounds: 1 }, dir, {}, null, true, 'strict', currentId, {});
+    expect(JSON.parse(ro.output).messages.map(m => m.text)).toEqual(['目标第三轮问题', '目标第三轮回答']);
+    // 未 @ 过的会话无权读取，且不泄露其内容
+    const forbidden = await execTool('session_read', { session: otherUuid, rounds: 5 }, dir, {}, null, false, 'strict', currentId, {});
+    expect(forbidden.error).toContain('无权读取');
+    expect(forbidden.output).toBeUndefined();
+    expect(JSON.stringify(forbidden)).not.toContain('其他会话机密内容');
+    // 未配置引用的新会话同样无权
+    const freshId = Number(addChat.run('空白会话', '44444444-4444-4444-8444-444444444444').lastInsertRowid);
+    const none = await execTool('session_read', { session: targetUuid }, dir, {}, null, false, 'strict', freshId, {});
+    expect(none.error).toContain('没有用户 @ 引用');
+  });
   it('只读查询按元数据限定列名并使用参数匹配；不执行 SQL', () => {
     expect(readDatabase().tables).toContain('settings');
     expect(readDatabase({table:'settings'}).fields.map(x=>x.name)).toContain('key');

@@ -6,7 +6,7 @@
         <p>用于聊天输入框语音转文字 · 兼容 OpenAI /audio/transcriptions 接口</p>
       </div>
       <div class="page-actions">
-        <button class="btn primary" type="button" @click="openForm()">添加语音模型</button>
+        <button class="k-btn primary" type="button" @click="openForm()"><i class="fas fa-plus" aria-hidden="true"></i> 添加语音模型</button>
       </div>
     </header>
 
@@ -22,7 +22,7 @@
         title="还没有语音模型"
         desc="添加兼容 /v1/audio/transcriptions 的语音模型后，就能在输入框使用语音输入。"
       >
-        <button class="btn primary" type="button" @click="openForm()">添加语音模型</button>
+        <button class="k-btn primary" type="button" @click="openForm()">添加语音模型</button>
       </KEmpty>
 
       <div v-else class="voice-list">
@@ -43,19 +43,19 @@
           <div class="voice-actions">
             <button
               v-if="m.id !== activeId"
-              class="btn sm primary"
+              class="k-btn sm primary"
               type="button"
               :disabled="busyId === m.id"
               @click="makeDefault(m)"
             >{{ busyId === m.id ? '设置中…' : '设为默认' }}</button>
             <button
-              class="btn sm"
+              class="k-btn sm"
               type="button"
               :disabled="testingId === m.id"
               @click="testModel(m)"
             >{{ testingId === m.id ? '测试中…' : '测试' }}</button>
-            <button class="btn sm" type="button" @click="openForm(m)">编辑</button>
-            <button class="btn sm danger" type="button" :disabled="busyId === m.id" @click="removeModel(m)">删除</button>
+            <button class="k-btn sm" type="button" @click="openForm(m)">编辑</button>
+            <button class="k-btn sm danger" type="button" :disabled="busyId === m.id" @click="removeModel(m)">删除</button>
           </div>
         </article>
       </div>
@@ -82,7 +82,13 @@
           placeholder="https://api.example.com/v1"
           hint="兼容 /audio/transcriptions；填到 /v1，或直接填完整转写地址"
         />
-        <KInput v-model="form.api_key" label="API Key *" type="password" block placeholder="sk-..." />
+        <KInput
+          v-model="form.api_key"
+          :label="form.id && form.has_key ? 'API Key（留空不改）' : 'API Key *'"
+          :placeholder="form.id && form.has_key ? '已保存，留空保持原密钥' : 'sk-...'"
+          type="password"
+          block
+        />
         <KInput
           v-model="form.model_id"
           label="模型 ID *"
@@ -130,6 +136,7 @@ const blankForm = () => ({
   name: '',
   base_url: '',
   api_key: '',
+  has_key: false,
   model_id: '',
   language: '',
   prompt: '',
@@ -166,7 +173,8 @@ function openForm(row = null) {
       id: row.id,
       name: row.name || '',
       base_url: row.base_url || '',
-      api_key: row.api_key || '',
+      api_key: '',
+      has_key: !!row.has_key,
       model_id: row.model_id || '',
       language: row.language || '',
       prompt: row.prompt || '',
@@ -191,7 +199,8 @@ async function saveModel() {
     proxy_port: Number(form.proxy_port) || 0,
   };
   if (!body.base_url) return toast('请填写 Base URL', 'warn');
-  if (!body.api_key) return toast('请填写 API Key', 'warn');
+  if (!body.api_key && !(form.id && form.has_key)) return toast('请填写 API Key', 'warn');
+  if (form.id && !body.api_key) delete body.api_key;
   if (!body.model_id) return toast('请填写模型 ID', 'warn');
   busyId.value = form.id || 'new';
   try {
@@ -259,18 +268,6 @@ async function removeModel(row) {
 .page-head h1 { margin: 0; font-size: 20px; }
 .page-head p { margin: 4px 0 0; color: var(--text-3); font-size: 12px; }
 .page-actions { display: flex; gap: 8px; flex-wrap: wrap; }
-.btn {
-  border: 1px solid var(--border);
-  background: var(--bg-panel);
-  color: var(--text);
-  border-radius: var(--radius-xs);
-  padding: 6px 12px;
-  font-size: 12px;
-}
-.btn.sm { padding: 4px 8px; font-size: 11px; }
-.btn:disabled { opacity: .5; cursor: default; }
-.btn.primary { background: var(--accent); border-color: transparent; color: var(--on-accent); font-weight: 600; }
-.btn.danger { color: var(--danger); }
 .form { display: flex; flex-direction: column; gap: 12px; }
 .field { display: flex; flex-direction: column; gap: 6px; }
 .field.inline { flex-direction: row; align-items: center; gap: 8px; cursor: pointer; }

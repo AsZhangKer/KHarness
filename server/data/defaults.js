@@ -2,6 +2,8 @@
 //
 // 这里只决定「新库 / 恢复出厂 / 库里还没这一项」时的初值；用户已经保存过的值一律不覆盖。
 
+const { THINKING_LINES } = require('./thinking-lines');
+
 const DEFAULT_SETTINGS = {
   site_name: 'KHARNESS',
   site_description: '本地 AI Harness',
@@ -42,6 +44,8 @@ const DEFAULT_SETTINGS = {
   // 自动审批模式下采用的审批权限等级（strict/default/exempt/fullsend）
   approval_auto_level: 'default',
   approval_review_prompt: '',
+  // 后台会话（不是当前选中会话）触发审批时，也在聊天框上方显示（默认开启）
+  show_background_approval: '1',
   // 输入框语音输入默认使用的语音模型（「模型 → 语音」里注册的 ai_voice_models.id）
   voice_model_row_id: '',
   // 文字级卡带检测（自动终止死循环）：默认开，阈值 180 字
@@ -55,7 +59,18 @@ const DEFAULT_SETTINGS = {
   reasoning_default_open: '0',
   long_reply_collapse: '0',
   tool_call_collapse: '1',
+  // 工作步骤详细程度：full 完全展开（默认）/ compact 默认折叠（单行）/ minimal 完全折叠（固定一行）
+  step_detail_level: 'full',
   sidebar_hover_expand: '1',
+  // AI 回复状态下方随机显示的「每日一言」：一行一条，默认沿用原有的状态文案，允许清空
+  thinking_lines: THINKING_LINES.join('\n'),
+  // 会话定位条长度（100% = 当前默认长度；60%–200%）
+  locator_length: '100',
+  // 聊天输入框：文本换行溢出时自动升高（默认沿用旧行为开启），最高可到基准高度的 450%
+  composer_auto_grow: '1',
+  composer_grow_max: '150',
+  // 繁忙（AI 回复中）按哪个快捷键加入发送队列：'enter' 或 'ctrl-enter'；立即插话自动使用另一个
+  busy_queue_shortcut: 'enter',
   // 思考内容是否按 Markdown / LaTeX 渲染（默认开）
   reason_markdown: '1',
   // 长文本粘贴转为文档（默认开）

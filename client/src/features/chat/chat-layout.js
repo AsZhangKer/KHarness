@@ -9,9 +9,9 @@ export function panelWidth(panel, initial, delta = 0) {
   return Math.min(max, Math.max(min, from + direction * delta));
 }
 
-export function panelDrawers(width, browserOpen, remoteOpen, rail = 260, dock = 300) {
+export function panelDrawers(width, browserOpen, remoteOpen, rail = 260, dock = 300, browserWidth = 420) {
   // Reserve enough space for the compact composer, including its outer paddings.
   // Narrow widths use drawers without overwriting the user's manual collapse state.
-  const auxiliary = remoteOpen ? dock : browserOpen ? 420 : 0;
+  const auxiliary = remoteOpen ? dock : browserOpen ? Number(browserWidth) || 420 : 0;
   return width <= 960 || width - rail - dock - auxiliary < 260;
 }

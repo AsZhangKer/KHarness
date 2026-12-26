@@ -18,7 +18,7 @@ describe('模型 → 语音 与输入框语音按钮接线', () => {
 
   it('侧栏「模型」分组下新增独立的「语音」入口与路由', () => {
     expect(router).toMatch(/path:\s*'\/voice'/);
-    expect(shell).toMatch(/\{\s*to:\s*'\/voice',\s*label:\s*'语音',\s*icon:\s*'fas fa-microphone'\s*\}/);
+    expect(shell).toMatch(/\{\s*to:\s*'\/voice',\s*label:\s*'语音模型',\s*icon:\s*'fas fa-microphone'\s*\}/);
   });
 
   it('语音模型页独立注册 /audio/transcriptions 模型（不进普通模型目录）', () => {

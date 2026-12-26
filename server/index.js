@@ -28,7 +28,9 @@ lanbridge.sync();
 const app = express();
 const PORT_FINAL = PORT;
 
-app.set('trust proxy', 1);
+// 本地 API 没有登录态，必须自己挡住 DNS rebinding 与跨站表单提交。
+// 放在 body 解析之前，坏请求直接回 403/415，不进业务路由。
+app.use('/api', require('./utils/request-guard').createApiGuard({ listenHost: HOST, isProduction }));
 
 // 跨源：桌面端是 win.loadURL(http://127.0.0.1:<端口>)、前端 axios 用相对路径 '/api'，本来就同源，
 // 挂 CORS 只会把「任意网页能读这套无鉴权 API 的返回值」这扇门开着 —— 生产不挂。
@@ -49,7 +51,6 @@ app.use(compression({
 // 20mb：上下文导入要把整段会话（正文+思考+工具轨迹）一次性 POST 回来，
 // 几十条带 diff 的会话就能超过 1mb；本机单用户应用，这个上限不构成风险。
 app.use(express.json({ limit: '20mb' }));
-app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 
 // 基础安全响应头
 app.use((req, res, next) => {

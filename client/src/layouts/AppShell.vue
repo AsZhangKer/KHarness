@@ -72,9 +72,9 @@ watch(
 const groups = computed(() => {
   const modelItems = [
     { to: '/models/manage', label: '模型', icon: 'fas fa-cubes' },
-    { to: '/voice', label: '语音', icon: 'fas fa-microphone' },
+    { to: '/voice', label: '语音模型', icon: 'fas fa-microphone' },
   ];
-  if (relayStore.state.enabled) modelItems.push({ to: '/relay', label: '中转', icon: 'fas fa-right-left' });
+  if (relayStore.state.enabled) modelItems.push({ to: '/relay', label: '模型中转', icon: 'fas fa-right-left' });
   return [
     {
       label: '工作台',

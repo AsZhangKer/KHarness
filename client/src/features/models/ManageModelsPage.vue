@@ -43,7 +43,7 @@
     <header class="page-head">
       <div>
         <h1>模型管理</h1>
-        <p>可以在该模型列表查询全部模型</p>
+        <p>在这里管理提供商与模型，也可以测试连接。</p>
       </div>
       <div class="page-actions">
         <!-- 这两颗是这一页的主动作（新建/添加），在终末地里走黄面档。
@@ -274,7 +274,13 @@
           </label>
         </div>
         <small v-if="pForm.full_url && pForm.api_style !== 'custom'" class="muted">填入实际请求地址（如 /v1/responses），KHarness 不再拼接路径。</small>
-        <KInput v-model="pForm.api_key" label="API Key *" type="password" block />
+        <KInput
+          v-model="pForm.api_key"
+          :label="pForm.id && pForm.has_key ? 'API Key（留空不改）' : 'API Key *'"
+          :placeholder="pForm.id && pForm.has_key ? '已保存，留空保持原密钥' : '必填'"
+          type="password"
+          block
+        />
         <label class="field">
           <span>上游接口协议 *</span>
           <KDropdown :items="STYLE_ITEMS" v-model="pForm.api_style" block width="100%" @change="onStyleChange" />
@@ -748,7 +754,7 @@ function removeProviderFromCtx() {
 
 const pOpen = ref(false);
 const emptyProvider = () => ({
-  id: null, name: '', base_url: '', full_url: false, api_key: '', home_url: '',
+  id: null, name: '', base_url: '', full_url: false, api_key: '', has_key: false, home_url: '',
   proxy_enabled: false, proxy_host: '', proxy_port: '',
   api_style: 'openai', max_tokens: '',
 });
@@ -855,7 +861,8 @@ function openProvider(p) {
   Object.assign(pForm, emptyProvider());
   if (p) {
     Object.assign(pForm, {
-      id: p.id, name: p.name || '', base_url: p.base_url || '', full_url: Number(p.full_url) === 1, api_key: p.api_key || '',
+      id: p.id, name: p.name || '', base_url: p.base_url || '', full_url: Number(p.full_url) === 1,
+      api_key: '', has_key: !!p.has_key,
       home_url: p.home_url || '', proxy_enabled: !!p.proxy_enabled,
       proxy_host: p.proxy_host || '', proxy_port: p.proxy_port || '',
       api_style: (p.api_style || 'openai').toLowerCase(),
@@ -869,20 +876,21 @@ function openProvider(p) {
 }
 
 async function saveProvider() {
-  if (!pForm.name.trim() || !pForm.base_url.trim() || !pForm.api_key.trim()) {
-    return toast('名称、Base URL、API Key 都要填', 'warn');
+  const key = String(pForm.api_key || '').trim();
+  if (!pForm.name.trim() || !pForm.base_url.trim() || (!key && !(pForm.id && pForm.has_key))) {
+    return toast(pForm.id && pForm.has_key ? '名称和 Base URL 要填' : '名称、Base URL、API Key 都要填', 'warn');
   }
   const body = {
     name: pForm.name.trim(),
     base_url: pForm.base_url.trim(),
     full_url: pForm.full_url ? 1 : 0,
-    api_key: pForm.api_key.trim(),
     home_url: pForm.home_url || '',
     proxy_enabled: pForm.proxy_enabled ? 1 : 0,
     proxy_host: pForm.proxy_host || '',
     proxy_port: pForm.proxy_port || 0,
     api_style: pForm.api_style || 'openai',
   };
+  if (key) body.api_key = key;
   if (pForm.api_style === 'anthropic') {
     const t = String(pForm.max_tokens ?? '').trim();
     if (t !== '') body.max_tokens = Number(t);

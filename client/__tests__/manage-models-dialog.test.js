@@ -19,7 +19,7 @@ let models, calls;
 
 vi.mock('../src/api', () => ({
   aiApi: {
-    getProviders: async () => [{ id: 1, name: '假上游', base_url: 'http://127.0.0.1:1/v1', api_key: 'fixture-key', api_style: 'openai', model_count: 2, ...calls.provider }],
+    getProviders: async () => [{ id: 1, name: '假上游', base_url: 'http://127.0.0.1:1/v1', has_key: true, api_style: 'openai', model_count: 2, ...calls.provider }],
     updateProvider: async (id, body) => { calls.providerUpdates.push({ id, ...body }); calls.provider = body; },
     getModels: async () => models,
     getRemoteModels: async () => ({ list: REMOTE }),

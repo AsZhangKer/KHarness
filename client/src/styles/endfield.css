@@ -1010,6 +1010,19 @@
 }
 :root[data-theme='endfield'] .dock-tabs .ui-announcement__tab:hover { background: rgba(255, 255, 255, 0.1); color: #ffffff; }
 :root[data-theme='endfield'] .dock-tabs .ui-announcement__tab.is-active { height: 26px; background: #ffe500; color: #212121; }
+/* 空间够时标签显示「左图标 + 右名称」：不再固定 30px 方块；不够时 KTabs 自动退回纯图标 */
+:root[data-theme='endfield'] .dock-tabs .k-tabs:not(.compact) .ui-announcement__tab {
+  width: auto;
+  padding: 0 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+}
+:root[data-theme='endfield'] .dock-tabs .k-tabs:not(.compact) .ui-announcement__tab-icon {
+  width: 16px;
+  height: 16px;
+}
 :root[data-theme='endfield'] .dock-tabs .ui-announcement__tab-icon {
   width: 16px;
   height: 16px;

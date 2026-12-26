@@ -4,232 +4,79 @@
       <i class="fas" :class="collapsed ? 'fa-chevron-left' : 'fa-chevron-right'"></i>
     </button>
     <div v-show="!collapsed || peek || drawerOpen" class="dock-inner">
-      <!-- 标签条右键可勾选显示哪些面板：默认显示 计划任务 / 后台任务 / 电脑操作 / 子智能体 / 用量信息 -->
-      <div class="dock-tabs" @contextmenu.prevent="openTabsMenu">
-        <KTabs v-model="tab" :items="tabs" icons-only />
-      </div>
-      <div class="dock-body">
-      <!-- 计划 -->
-      <section v-if="tabVisible('plan')" class="dock-panel" :class="{ 'is-active': tab === 'plan' }">
-        <h4>计划任务</h4>
-        <div v-if="!tasks.length" class="muted">{{ txt('chat.dock.planEmpty') }}</div>
-        <div v-for="t in tasks" :key="t.id" class="task" :class="'is-' + t.status">
-          <BusyIcon v-if="t.status === 'doing'" class="task-icon" :size="13" />
-          <i v-else :class="taskIcon(t.status)" class="task-icon"></i>
-          <div
-            class="t"
-            :class="{ open: expandedPlan.has(t.id) }"
-            :title="t.error_summary || t.content"
-            @click="toggleExpand(expandedPlan, t.id)"
-          >{{ t.content }}</div>
-          <span class="task-status">{{ taskStatusLabel(t.status) }}</span>
-        </div>
-      </section>
-
-      <!-- 后台任务 -->
-      <section v-if="tabVisible('bg')" class="dock-panel" :class="{ 'is-active': tab === 'bg' }">
-        <h4>
-          后台任务
-          <button class="k-btn sm ghost refresh" type="button" @click="loadBg">刷新</button>
-        </h4>
-        <div v-if="bgErr" class="muted">{{ bgErr }}</div>
-        <div v-else-if="bgLoading && !bgTasks.length" class="muted loading-row">
-          <BusyIcon :size="12" /> 加载中…
-        </div>
-        <div v-else-if="!bgTasks.length" class="muted">
-          {{ txt('chat.dock.bgEmpty') }}
-        </div>
-        <div v-for="t in bgTasks" :key="t.id" class="bg-item">
-          <div class="row">
-            <span class="badge" :class="t.state === 'running' ? 'on' : ''">{{ bgState(t.state) }}</span>
-            <span
-              class="mono grow cmd"
-              :class="{ open: expandedCmd.has(t.id) }"
-              :title="t.command"
-              @click="toggleExpand(expandedCmd, t.id)"
-            >{{ t.command }}</span>
-            <button
-              v-if="t.state === 'running'"
-              class="k-btn sm danger"
-              type="button"
-              @click="killBg(t.id)"
-            >终止</button>
-          </div>
-          <div class="row muted small">
-            <span>{{ t.id }}</span><span>PID {{ t.pid }}</span><span>{{ fmtDur(t.runtime_ms) }}</span>
-            <span v-if="t.exit != null">退出码 {{ t.exit }}</span>
-          </div>
-          <pre
-            v-if="t.tail"
-            class="bg-tail"
-            :class="{ open: expandedTail.has(t.id) }"
-            :title="expandedTail.has(t.id) ? '收起' : '展开全部'"
-            @click="toggleExpand(expandedTail, t.id)"
-          >{{ t.tail }}</pre>
-        </div>
-        <div v-if="bgHidden" class="muted small">{{ txt('chat.dock.bgHidden', { n: bgHidden }) }}</div>
-      </section>
-
-      <!-- 电脑操作（Computer Use）：总开关和急停快捷键在「设置 → 实验室功能」，
-           这一栏看的是「屏幕上现在有什么、已经放行了什么」，并留一颗急停。 -->
-      <section v-if="tabVisible('cu')" class="dock-panel" :class="{ 'is-active': tab === 'cu' }">
-        <!-- 只在这一页开着时挂着：面板自己 3 秒一轮状态 + 一条长轮询，切走就该把定时器和轮询一起停 -->
-        <ComputerUsePanel v-if="tab === 'cu'" :chat-id="store.state.chatId || 0" :paused="collapsed" />
-      </section>
-
-      <!-- 子智能体 -->
-      <section v-if="tabVisible('agents')" class="dock-panel" :class="{ 'is-active': tab === 'agents' }">
-        <h4>
-          子智能体
-          <button class="k-btn sm ghost refresh" type="button" @click="loadAgents">刷新</button>
-          <button v-if="runningAgents" class="k-btn sm danger" type="button" @click="killAllAgents">
-            {{ txt('chat.agent.stopAll') }}
-          </button>
-        </h4>
-        <div v-if="!agents.length" class="muted">{{ txt('chat.dock.agentEmpty') }}</div>
-        <!-- 一行一路，只留名称 + 一颗红绿点（第七十六轮他定的形状）：
-             名称不换行、超出用省略号；点一下开执行步骤弹窗；右键出「停止 / 删除」。
-             状态文字与任务全文都在 title 里，不占版面。 -->
+      <!-- 标签条右键可勾选显示哪些面板；拖住一颗标签页向下拖，松手即可把它分到下方（最多三栏） -->
+      <div
+        ref="tabsEl"
+        class="dock-tabs"
+        :class="{ 'tab-reordering': tabDrag && tabDrag.active && tabDrag.mode === 'reorder' }"
+        @contextmenu.prevent="openTabsMenu"
+        @pointerdown="onTabsPointerDown"
+        @click.capture="onTabsClickCapture"
+      >
+        <KTabs v-model="tab" :items="topTabs" />
         <div
-          v-for="a in agents"
-          :key="a.id"
-          class="ag-row"
-          :title="`${a.name || a.id} · ${agentState(a.status)}\n${a.task || ''}`"
-          @click="emit('open-agent', a.id)"
-          @contextmenu.prevent="openAgMenu(a, $event)"
-        >
-          <i class="ag-dot" :class="a.running ? 'run' : 'stop'"></i>
-          <span class="ag-name">{{ a.name || a.id }}</span>
+          v-if="tabDrag && tabDrag.active && tabDrag.mode === 'reorder'"
+          class="dock-tabs-drop"
+          :style="{ left: tabDrag.lineLeft + 'px' }"
+          aria-hidden="true"
+        ></div>
+      </div>
+      <div ref="bodyEl" class="dock-body" :class="{ 'dock-split': split, 'pane-reordering': paneDrag && paneDrag.active }">
+        <template v-for="(pane, idx) in paneList" :key="pane.id">
+          <div
+            v-if="idx > 0"
+            class="dock-splitter"
+            role="separator"
+            aria-orientation="horizontal"
+            title="拖动调整上下高度（双击等分）"
+            @pointerdown.prevent="startSplitDrag(idx - 1, $event)"
+            @dblclick.prevent="resetSplitRatios"
+          ></div>
+          <DockPane
+            :tab="pane.tab"
+            :split="split"
+            :ratio="pane.ratio"
+            :closable="idx > 0"
+            :paused="collapsed"
+            :tasks="tasks"
+            :history="history"
+            :usage="usage"
+            :plan-mode="planMode"
+            :agent-mode="agentMode"
+            :readonly-mode="readonlyMode"
+            :approval-mode="approvalMode"
+            :model-name="modelName"
+            :loaded-skills="loadedSkills"
+            :insert-items="insertItems"
+            :context-used="contextUsed"
+            :context-next="contextNext"
+            :context-live="contextLive"
+            :context-limit="contextLimit"
+            :context-configured="contextConfigured"
+            :pressing="pressing"
+            @press="$emit('press')"
+            @cancel-press="$emit('cancel-press')"
+            @set-context="$emit('set-context', $event)"
+            @clear-insert="$emit('clear-insert')"
+            @remove-insert="$emit('remove-insert', $event)"
+            @open-agent="$emit('open-agent', $event)"
+            @review="$emit('review', $event)"
+            @close="closeSplitPane(idx)"
+            @pane-drag-start="startPaneDrag(idx, $event)"
+          />
+        </template>
+        <div
+          v-if="paneDrag && paneDrag.active && paneDrag.over >= 0"
+          class="dock-pane-drop"
+          :style="{ top: paneDrag.lineTop + 'px' }"
+          aria-hidden="true"
+        ></div>
+        <div v-if="tabDrag && tabDrag.active && tabDrag.mode === 'split'" class="dock-drop-guide" :class="{ ready: tabDrag.ready }">
+          <i class="fas" :class="tabDrag.ready ? 'fa-table-columns' : 'fa-arrow-down'"></i>
+          <span>{{ tabDrag.ready ? ('松手：把「' + tabDrag.label + '」分到下方') : '继续向下拖动，松手后分屏' }}</span>
         </div>
-      </section>
-
-      <!-- 修改历史 -->
-      <section v-if="tabVisible('history')" class="dock-panel" :class="{ 'is-active': tab === 'history' }">
-        <h4>修改历史</h4>
-        <div class="card">
-          <div v-if="!history.length" class="muted">暂无修改记录。</div>
-          <!-- 标题只显文件名（路径行单独放不下），第二行是它所在路径：都不换行，长了省略号。
-               「展开」改成「审阅」：点开弹窗看彩色 diff（新增绿/删除红 + 语法高亮），撤销那颗红键在弹窗里。 -->
-          <div v-for="(h, i) in history" :key="i" class="row hist">
-            <div class="grow">
-              <div class="hist-name" :title="h.path || h.tool">{{ baseName(h.path) || h.tool }}</div>
-              <div class="mono muted hist-path" :title="h.path">{{ h.path || h.undo_id }}</div>
-            </div>
-            <div class="col">
-              <button class="k-btn sm ghost" type="button" @click="$emit('review', h)">{{ txt('chat.hist.review') }}</button>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- 用量 + 参数 -->
-      <section v-if="tabVisible('usage')" class="dock-panel" :class="{ 'is-active': tab === 'usage' }">
-        <h4>用量信息</h4>
-        <div class="card">
-          <div v-if="themeState.id !== 'endfield'" class="turn-meter">
-            <div v-for="m in turnMetrics" :key="m.key" tabindex="0" class="turn-metric" :class="{ secondary:m.secondary }">
-              <div class="row"><span class="muted">{{m.label}}</span><span>{{turnTokens(m.key)}}</span></div>
-              <div class="turn-track"><i :style="{width:`${m.width}%`}" /></div>
-              <span class="turn-tip">{{m.note}} · {{turnTokens(m.key)}}</span>
-            </div>
-            <router-link v-if="router" class="k-btn sm" to="/usage">打开用量统计</router-link>
-          </div>
-          <template v-else>
-          <!-- 这四格是**单个回合**的 token 明细（第七十四轮起随消息落库，所以刷新、切回来都还在）：
-               没在跑的时候显示的是上一轮的数字，标错成「本轮」就是假话，所以跟着 busy 换词。 -->
-          <div class="row" :title="turnNote"><span class="muted">{{ turnWord }}输入</span><span>{{ turnTokens('prompt_tokens') }}</span></div>
-          <div class="row" :title="turnNote"><span class="muted">{{ turnWord }}输出</span><span>{{ turnTokens('completion_tokens') }}</span></div>
-          <div class="row" :title="turnNote"><span class="muted">缓存</span><span>{{ turnTokens('cached_tokens') }}</span></div>
-          <div class="row" :title="turnNote"><span class="muted">思考</span><span>{{ turnTokens('reasoning_tokens') }}</span></div>
-          </template>
-          <div class="row" :title="ctxTitle"><span class="muted">上下文</span><span>{{ fmt(contextUsed) }} / {{ fmt(contextLimit) || '—' }}</span></div>
-          <div class="actions ctx-actions">
-            <button
-              class="btn"
-              type="button"
-              :title="pressing ? '取消压缩（历史保留）' : '压缩较早的历史'"
-              @click="$emit(pressing ? 'cancel-press' : 'press')"
-            >
-              <i class="fas" :class="pressing ? 'fa-xmark' : 'fa-compress'"></i>
-              {{ pressing ? '取消压缩' : '压缩上下文' }}
-            </button>
-            <button class="btn" type="button" @click="ctxOpen = true">设定窗口</button>
-          </div>
-        </div>
-        <!-- 上下文体检 / 修复：针对历史上几个 bug 留下的库内损伤（半截摘要、归档半套、工具回执缺失）。
-             体检只读；修复必须用户点按钮，且按钮是两段式（点一下变成「再点一次确认」），不弹原生 confirm。 -->
-        <h4>上下文修复</h4>
-        <div class="card">
-          <div class="actions ctx-actions">
-            <button class="btn" type="button" :disabled="cuHealthLoading" @click="runContextHealth">
-              <BusyIcon v-if="cuHealthLoading" :size="12" />
-              <i v-else class="fas fa-stethoscope"></i>
-              {{ cuHealthLoading ? '体检中…' : '上下文体检' }}
-            </button>
-          </div>
-          <div v-if="cuHealthError" class="ck-bad">{{ cuHealthError }}</div>
-          <template v-if="cuHealth">
-            <div class="row"><span class="muted">消息</span><span>{{ cuHealth.total }} 条（归档 {{ cuHealth.archived }}）</span></div>
-            <div class="row"><span class="muted">摘要</span><span>{{ cuHealth.summary_len ? cuHealth.summary_len + ' 字' : '无' }}</span></div>
-            <div v-for="(f, fi) in cuHealth.findings" :key="fi" class="row" :class="{ 'ck-bad': f.type !== 'ok' }">
-              <span class="muted">{{ f.type }}</span><span>{{ f.message }}</span>
-            </div>
-            <div v-if="cuHealth.findings.some((f) => f.type !== 'ok')" class="actions ctx-actions">
-              <button class="btn" type="button" :class="{ warn: armedRepair === 'restore' }" @click="doContextRepair('restore')">
-                {{ armedRepair === 'restore' ? '再次点击确认：恢复全部历史' : '恢复全部历史（清空摘要）' }}
-              </button>
-              <button v-if="cuHealth.dangling_tool_calls" class="btn" type="button" :class="{ warn: armedRepair === 'fill-tool-results' }" @click="doContextRepair('fill-tool-results')">
-                {{ armedRepair === 'fill-tool-results' ? '再次点击确认：补齐缺失回执' : '补齐缺失工具回执' }}
-              </button>
-              <button class="btn" type="button" :class="{ warn: armedRepair === 'restore-press' }" @click="doContextRepair('restore-press')">
-                {{ armedRepair === 'restore-press' ? '再次点击确认：恢复并重新压缩' : '恢复并重新压缩' }}
-              </button>
-            </div>
-            <p class="field-note" title="取消全部归档并清空摘要，原始对话将完整回到上下文；建议随后重新压缩。">恢复后会清空摘要并取消归档，上下文用量随之上升；建议随后重新压缩。</p>
-          </template>
-        </div>
-      </section>
-
-      <!-- 参数 -->
-      <section v-if="tabVisible('usage')" class="dock-panel" :class="{ 'is-active': tab === 'usage' }">
-        <h4>会话参数</h4>
-        <div class="card">
-          <div class="row"><span class="muted">模型</span><span>{{ modelName || '未选择' }}</span></div>
-          <div class="row"><span class="muted">Agent</span><span>{{ agentMode ? '开' : '关' }}</span></div>
-          <div class="row"><span class="muted">Plan</span><span>{{ planMode ? '开' : '关' }}</span></div>
-          <div class="row"><span class="muted">只读</span><span>{{ readonlyMode ? '开' : '关' }}</span></div>
-          <div class="row"><span class="muted">审批</span><span>{{ approvalLabel }}</span></div>
-          <div class="row"><span class="muted">目录</span><span class="mono">{{ cwd || '—' }}</span></div>
-        </div>
-        <h4>已加载技能</h4>
-        <div class="card chips">
-          <span v-if="!loadedSkills.length" class="muted">无</span>
-          <span v-for="s in loadedSkills" :key="s" class="chip">{{ s }}</span>
-        </div>
-        <h4>待注入提示词</h4>
-        <div class="card">
-          <div v-if="!insertItems.length" class="muted">{{ txt('chat.dock.insertEmpty1') }}<code>/insert</code>{{ txt('chat.dock.insertEmpty2') }}</div>
-          <!-- 每条一颗删除键：写错一条不该把整堆清掉（他要的「单条删除」） -->
-          <div v-for="(it, i) in insertItems" :key="`${i}-${it}`" class="insert-item">
-            <span class="insert-text">{{ it }}</span>
-            <button class="insert-x" type="button" title="只删这一条" @click="$emit('remove-insert', i)">×</button>
-          </div>
-          <button v-if="insertItems.length" class="btn" type="button" @click="$emit('clear-insert')">
-            全部清空
-          </button>
-        </div>
-      </section>
-
       </div>
     </div>
-
-    <KModal :open="ctxOpen" title="设定上下文窗口" @close="ctxOpen = false">
-      <KInput v-model="ctxLimit" label="context limit（token）" type="number" block />
-      <template #footer>
-        <KButton variant="ghost" @click="ctxOpen = false">取消</KButton>
-        <KButton variant="primary" @click="saveCtx">确定</KButton>
-      </template>
-    </KModal>
 
     <!-- 标签条的右键菜单：勾哪些页就显示哪些页，点一下即时生效并写回本地 -->
     <Teleport to="body">
@@ -244,61 +91,18 @@
         <button type="button" @click="resetTabsShown"><i class="fas fa-rotate-left"></i> 恢复默认</button>
       </div>
     </Teleport>
-
-    <!-- 子智能体卡片的右键菜单：一行一路，卡片上不放按钮（几路并排时太挤），停止/删除收在这里 -->
-    <Teleport to="body">
-      <div v-if="agMenu" class="ctx-mask" @mousedown="agMenu = null" @contextmenu.prevent="agMenu = null"></div>
-      <div
-        v-if="agMenu"
-        class="ctx-menu ag-menu"
-        :style="{ left: agPos.x + 'px', top: agPos.y + 'px' }"
-        @contextmenu.prevent="agMenu = null"
-      >
-        <div class="dtm-hint ellip">{{ agMenu.name || agMenu.id }}</div>
-        <button v-if="agMenu.running" type="button" @click="stopFromMenu">
-          <i class="fas fa-stop"></i> <span class="grow">{{ txt('chat.agent.stop') }}</span>
-        </button>
-        <button type="button" @click="removeFromMenu">
-          <i class="fas fa-trash"></i> <span class="grow">{{ txt('chat.agent.remove') }}</span>
-        </button>
-      </div>
-    </Teleport>
-
-    <!-- 修改历史的「审阅」弹窗由 ChatPage 挂那一份（消息流里的编辑卡也开同一个），这里只把要审阅的那条递上去 -->
   </aside>
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { txt } from '../../copy';
-import { approvalLabels } from '../../utils/approval-modes';
 import KTabs from '../../ui/KTabs.vue';
-import KModal from '../../ui/KModal.vue';
-import BusyIcon from '../../ui/BusyIcon.vue';
-import KButton from '../../ui/KButton.vue';
-import KInput from '../../ui/KInput.vue';
-import ComputerUsePanel from './ComputerUsePanel.vue';
+import DockPane from './DockPane.vue';
 import { useEdgePeek } from '../../ui/useEdgePeek';
 import { useCollapsedPanel } from '../../ui/useCollapsedPanel';
-import { baseName } from '../../utils/diffview';
-import { formatTokens } from '../../utils/format';
-import { aiApi } from '../../api';
-import { useRouter } from 'vue-router';
-import { themeState } from '../../stores/theme';
 import { uiPrefs } from '../../stores/prefs';
-import { useChatStore } from './chatStore';
 import { toast } from '../../stores/toast';
-import { confirmDialog } from '../../stores/confirm';
-import { isImeComposing } from '../../utils/ime';
-
-const store = useChatStore();
-
-const TASK_STATUS = [
-  { value: 'pending', label: '待办' },
-  { value: 'doing', label: '进行' },
-  { value: 'done', label: '完成' },
-  { value: 'failed', label: '失败' },
-];
 
 const props = defineProps({
   drawerOpen: Boolean,
@@ -313,46 +117,47 @@ const props = defineProps({
   loadedSkills: { type: Array, default: () => [] },
   insertItems: { type: Array, default: () => [] },
   contextUsed: { type: Number, default: 0 },
-  // 下一发真正要发的那一包（不含本轮工具结果）：用来解释「峰值」与真实值的差
   contextNext: { type: Number, default: 0 },
   contextLive: { type: Number, default: 0 },
   contextLimit: { type: Number, default: 0 },
-  /** 用户亲手设的那个窗口：分母可能是 min(设定, 实测能力)，两者不同时 title 里说清楚 */
   contextConfigured: { type: Number, default: 0 },
-  /** 手动压缩在跑：那颗按钮要禁用 + 转圈（一次摘要要等上游几十秒，没反馈就像点死了） */
   pressing: { type: Boolean, default: false },
-  /** 展开态的栏宽（父组件拖分栏那个值）：贴边临时展开时按它判断指针是否已离开栏体 */
   dockW: { type: Number, default: 300 },
 });
 
-const emit = defineEmits(['undo', 'press', 'cancel-press', 'set-context', 'clear-insert', 'remove-insert', 'open-agent', 'review']);
+defineEmits(['undo', 'press', 'cancel-press', 'set-context', 'clear-insert', 'remove-insert', 'open-agent', 'review']);
 
 const ALL_TABS = [
   { id: 'plan', label: '计划', icon: 'fas fa-list-check' },
   { id: 'bg', label: '后台', icon: 'fas fa-gears' },
-  { id: 'cu', label: '电脑', icon: 'fas fa-arrow-pointer' },   // 鼠标指针：「电脑操作」这一栏做的就是这个
+  { id: 'cu', label: '电脑', icon: 'fas fa-arrow-pointer' },
   { id: 'agents', label: '子智能体', icon: 'fas fa-diagram-project' },
   { id: 'history', label: '历史', icon: 'fas fa-clock-rotate-left' },
   { id: 'usage', label: '用量参数', icon: 'fas fa-chart-simple' },
 ];
-// 默认显示：计划任务 / 后台任务 / 电脑操作 / 子智能体 / 用量信息（修改历史默认不摆出来，右键标签条可勾）
 const DEFAULT_SHOWN = ['plan', 'bg', 'cu', 'agents', 'usage'];
 const SHOWN_KEY = 'kh.dock.tabs';
-// 当前打开的是哪一栏：切页面（ChatDock 卸载再挂回）后保持原标签，不回到第一栏「计划」。
 const TAB_KEY = 'kh.dock.tab';
-// 「电脑」是后加的一页：老清单里没有它，光靠 DEFAULT_SHOWN 对已经有存档的人没用。
-// 补一次之后就记个标记，免得用户手动关掉后每次进来又被塞回去。
 const CU_BACKFILL_KEY = 'kh.dock.tabs.cu_backfilled';
+const SPLIT_KEY = 'kh.dock.split';
 
 function loadShownTabs() {
   try {
     const raw = JSON.parse(localStorage.getItem(SHOWN_KEY) || 'null');
     if (!Array.isArray(raw)) return [...DEFAULT_SHOWN];
-    // 只认已知 id，且顺序按 ALL_TABS 走：以后加页/调序都不会被老数据卡住
-    let ok = ALL_TABS.filter((t) => raw.includes(t.id)).map((t) => t.id);
+    // 保留用户拖动后的顺序（不能再用 ALL_TABS.filter 把顺序拉回默认）。
+    const known = new Set(ALL_TABS.map((t) => t.id));
+    const ok = [];
+    for (const id of raw) {
+      if (typeof id !== 'string' || !known.has(id) || ok.includes(id)) continue;
+      ok.push(id);
+    }
     if (!ok.includes('cu') && !localStorage.getItem(CU_BACKFILL_KEY)) {
-      try { localStorage.setItem(CU_BACKFILL_KEY, '1'); } catch (e) { /* 写不进去就算了，大不了多补一次 */ }
-      ok = ALL_TABS.filter((t) => t.id === 'cu' || ok.includes(t.id)).map((t) => t.id);
+      try { localStorage.setItem(CU_BACKFILL_KEY, '1'); } catch (e) { /* 写不进去就算了 */ }
+      // 旧版本补回「电脑」时按默认位置插回，但不动已有自定义顺序。
+      const cuAt = ALL_TABS.findIndex((t) => t.id === 'cu');
+      const pos = ok.findIndex((id) => ALL_TABS.findIndex((t) => t.id === id) > cuAt);
+      if (pos < 0) ok.push('cu'); else ok.splice(pos, 0, 'cu');
     }
     return ok.length ? ok : [...DEFAULT_SHOWN];
   } catch (e) {
@@ -360,23 +165,66 @@ function loadShownTabs() {
   }
 }
 
+const TAB_BY_ID = new Map(ALL_TABS.map((t) => [t.id, t]));
 const shownTabs = ref(loadShownTabs());
 const visibleTabs = computed(() => ALL_TABS);
-const tabs = computed(() => visibleTabs.value.filter((t) => shownTabs.value.includes(t.id)));
-/**
- * 右栏按需渲染：面板第一次被切到时才建，之后切走只隐藏（保留滚动位置、展开状态、输入内容）。
- * 以前全是 v-show —— 七个面板连同它们的表格/列表/图表一直在 DOM 里，
- * 每 5 秒那两处轮询还会连带触发重算，长会话里这就是「切个标签页也一顿」的来源。
- */
+const tabs = computed(() => shownTabs.value.map((id) => TAB_BY_ID.get(id)).filter(Boolean));
 const tabsMenu = ref(false);
 const tabsPos = ref({ x: 0, y: 0 });
 
 function persistShownTabs() {
-  try { localStorage.setItem(SHOWN_KEY, JSON.stringify(shownTabs.value)); } catch (e) { /* 隐私模式下写不进，不影响本次使用 */ }
+  try { localStorage.setItem(SHOWN_KEY, JSON.stringify(shownTabs.value)); } catch (e) { /* 隐私模式下写不进 */ }
+}
+
+/* ---------- 上下分屏状态：落到 localStorage，切页/重启后保持，且被分出去的标签页暂时不占顶部标签条 ----------
+   存 { tabs: ['bg', ...], ratios: [0.5, 0.5] }。最多两个分屏（共三栏），并至少留一个顶部标签页 ——
+   这样「分出去的标签页从顶部消失」之后顶栏不会空掉；顶部标签栏只渲染 shownTabs 减去 splitTabs。 */
+function parseSplitState(shown) {
+  const known = new Set(ALL_TABS.map((t) => t.id));
+  const allowed = Math.max(0, Math.min(2, shown.length - 1));
+  let rawTabs = [];
+  let rawRatios = null;
+  try {
+    const raw = JSON.parse(localStorage.getItem(SPLIT_KEY) || 'null');
+    if (Array.isArray(raw)) rawTabs = raw;
+    else if (raw && typeof raw === 'object') {
+      rawTabs = Array.isArray(raw.tabs) ? raw.tabs : [];
+      rawRatios = Array.isArray(raw.ratios) ? raw.ratios : null;
+    }
+  } catch (e) { /* 坏数据当没分屏 */ }
+  const picked = [];
+  for (const id of rawTabs) {
+    if (typeof id !== 'string' || !known.has(id) || !shown.includes(id) || picked.includes(id)) continue;
+    if (picked.length >= allowed) break;
+    picked.push(id);
+  }
+  const total = picked.length + 1;
+  let ratios = Array.from({ length: total }, () => 1 / total);
+  if (rawRatios && rawRatios.length === total) {
+    const nums = rawRatios.map(Number);
+    const sum = nums.reduce((a, b) => a + (Number.isFinite(b) && b > 0 ? b : 0), 0);
+    if (sum > 0 && nums.every((n) => Number.isFinite(n) && n > 0)) ratios = nums.map((n) => n / sum);
+  }
+  return {
+    tabs: picked.map((tab) => ({ id: 'split-' + tab, tab })),
+    ratios: picked.length ? ratios : [1],
+  };
+}
+const loadedSplit = parseSplitState(shownTabs.value);
+const splitTabs = ref(loadedSplit.tabs);
+const splitRatios = ref(loadedSplit.ratios);
+const topTabs = computed(() => tabs.value.filter((t) => !splitTabs.value.some((p) => p.tab === t.id)));
+
+function persistSplit() {
+  try {
+    localStorage.setItem(SPLIT_KEY, JSON.stringify({
+      tabs: splitTabs.value.map((p) => p.tab),
+      ratios: splitRatios.value.map((n) => Number(Number(n).toFixed(4))),
+    }));
+  } catch (e) { /* 隐私模式下写不进 */ }
 }
 
 function openTabsMenu(e) {
-  // 菜单约 8 行 + 提示 + 分隔线，贴着光标往下长，底部放不下就往上收
   const h = ALL_TABS.length * 30 + 68;
   tabsPos.value = {
     x: Math.max(6, Math.min(e.clientX, window.innerWidth - 200)),
@@ -393,10 +241,9 @@ function toggleTabShown(id) {
       return;
     }
     shownTabs.value = shownTabs.value.filter((x) => x !== id);
-    if (tab.value === id) tab.value = shownTabs.value[0];
   } else {
-    // 按 ALL_TABS 的顺序插回去，别把用户开出来的页堆到末尾乱了序
-    shownTabs.value = ALL_TABS.filter((t) => t.id === id || shownTabs.value.includes(t.id)).map((t) => t.id);
+    // 新勾选的标签追加到末尾，已排好的顺序保持不动。
+    shownTabs.value = [...shownTabs.value, id];
     tab.value = id;
   }
   persistShownTabs();
@@ -404,37 +251,40 @@ function toggleTabShown(id) {
 
 function resetTabsShown() {
   shownTabs.value = [...DEFAULT_SHOWN];
-  if (!shownTabs.value.includes(tab.value)) tab.value = 'plan';
   persistShownTabs();
   tabsMenu.value = false;
+}
+
+function ensureTopTab() {
+  if (topTabs.value.some((t) => t.id === tab.value)) return;
+  const first = topTabs.value[0];
+  if (first) tab.value = first.id;
 }
 
 function loadActiveTab(shown) {
   try {
     const saved = localStorage.getItem(TAB_KEY) || '';
     if (saved && shown.includes(saved)) return saved;
-  } catch (e) { /* 隐私模式下读不到就用第一栏 */ }
+  } catch (e) { /* 用第一栏 */ }
   return shown[0] || 'plan';
 }
 
-const tab = ref(loadActiveTab(shownTabs.value));
+const tab = ref(loadActiveTab(topTabs.value.map((t) => t.id)));
+let unloading = false;
 watch(tab, (v) => {
-  if (!v) return;
+  if (!v || unloading) return;
   try { localStorage.setItem(TAB_KEY, v); } catch (e) { /* 写不进去不影响本次使用 */ }
+  // 程序/外部把当前页切到一个没显示过的页时补回显示清单；但分屏页除外 —— 它本来就该暂时藏在顶部下面。
+  if (shownTabs.value.includes(v) || splitTabs.value.some((p) => p.tab === v)) return;
+  shownTabs.value = ALL_TABS.filter((t) => t.id === v || shownTabs.value.includes(t.id)).map((t) => t.id);
+  persistShownTabs();
 }, { immediate: true });
+watch(topTabs, () => { if (!unloading) ensureTopTab(); });
 
-/**
- * 右栏按需渲染：面板第一次被切到时才建，之后切走只隐藏（保留滚动位置、展开状态、输入内容）。
- * 以前全是 v-show —— 七个面板连同它们的表格/列表/图表一直在 DOM 里。
- * 注意必须定义在 tab 之后：watch 的 immediate 会在建立时就求值，写在前面会踩 TDZ。
- */
-const seenTabs = reactive(new Set([tab.value]));
-watch(tab, (v) => { if (v) seenTabs.add(v); });
-function tabVisible(t) { return tab.value === t || seenTabs.has(t); }
 const collapsed = useCollapsedPanel('dock');
 const dockEl = ref(null);
 const toggleEl = ref(null);
-// 收起时鼠标贴栏右边临时探出来；把手那条通道刻意排除（见 useEdgePeek 注释）
+const tabsEl = ref(null);
 const { peek } = useEdgePeek({
   collapsed,
   side: 'right',
@@ -444,316 +294,339 @@ const { peek } = useEdgePeek({
   widthOf: () => props.dockW || 300,
 });
 
-// 切页时把被藏起来的那页自动摆回标签条，否则会停在一个没有按钮、高亮框也量不到的页上
-watch(tab, (v) => {
-  if (shownTabs.value.includes(v)) return;
-  shownTabs.value = ALL_TABS.filter((t) => t.id === v || shownTabs.value.includes(t.id)).map((t) => t.id);
-  persistShownTabs();
-});
-
-
-const ctxOpen = ref(false);
-const ctxLimit = ref(0);
-
-/* ---------- 上下文体检 / 修复（用户手动触发） ---------- */
-const cuHealth = ref(null);
-const cuHealthLoading = ref(false);
-const cuHealthError = ref('');
-const armedRepair = ref('');
-let armedTimer = null;
-
-async function runContextHealth() {
-  if (!store.state.chatId) { cuHealthError.value = '请先选择会话'; return; }
-  cuHealthLoading.value = true;
-  cuHealthError.value = '';
-  try {
-    cuHealth.value = await aiApi.contextHealth(store.state.chatId);
-  } catch (e) {
-    cuHealthError.value = String(e?.message || e);
-  } finally { cuHealthLoading.value = false; }
-}
-
-function armRepair(mode) {
-  armedRepair.value = mode;
-  if (armedTimer) clearTimeout(armedTimer);
-  armedTimer = setTimeout(() => { armedRepair.value = ''; }, 4000);   // 4 秒不点就解除
-}
-
-async function doContextRepair(mode) {
-  // 两段式确认：第一下只武装按钮，第二下才真的执行 —— 修复会动库，不能一碰就动
-  if (armedRepair.value !== mode) { armRepair(mode); return; }
-  armedRepair.value = '';
-  const chatId = store.state.chatId;
-  if (!chatId) return;
-  try {
-    if (mode === 'restore-press') {
-      const r = await aiApi.contextRepair({ chat_id: chatId, mode: 'restore' });
-      toast(r?.message || '已恢复全部历史', 'success', 6000);
-      await store.openChat(chatId);
-      emit('press');   // 接着走流式压缩（看得见进度、能取消）
-      return;
-    }
-    const r = await aiApi.contextRepair({ chat_id: chatId, mode });
-    toast(r?.message || '已修复', 'success', 6000);
-    armedRepair.value = '';
-    cuHealth.value = null;      // 修复后旧体检结果作废，让用户重新体检
-    await store.openChat(chatId);
-  } catch (e) {
-    toast(String(e?.message || e), 'error', 6000);
-  }
-}
-
-/**
- * 上下文那一格的说明文字。
- *
- * 显示的那个数 = 「下一发真正要发的那一包」（不含本轮工具结果）：
- * 生成中不涨、回合结束不掉，始终是同一个数 —— 这就是「不再过山车」。
- * 而生成中那一发可能大得多（刚读进来的文件都在里面），压缩判定正是按它算的，
- * 所以整包明显更大时把那个数一并说出来，用户才不会在「才 9%」的时候被一次压缩搞懵。
- */
-const ctxTitle = computed(() => {
-  const conf = Number(props.contextConfigured) || 0;
-  // 分母比设定值小只有一种原因：上游真的以「输入超长」拒过某一包（实测天花板），
-  // 那是既成事实而不是推断（不再从「历史最大一发」反推能力）。
-  const tail = (conf > 0 && conf > props.contextLimit)
-    ? `
-你设的窗口 ${fmt(conf)} tok，已被上游实测上限 ${fmt(props.contextLimit)} tok 封顶（撞过一次输入超长才会这样；改大不会再有第二次）`
-    : '';
-  return '当前上下文占用 / 窗口上限（按「下一次请求要发出去的那一包」计，含历史工具结果；和上面四格不是一把尺）' + tail;
-});
-
-/* 右栏这几栏都是窄条：标题/命令/日志默认只占一行，超出省略号，点一下看全文。
-   三个 Set 各自独立 —— 一条任务想把命令摊开、日志还收着，互不影响。 */
-const expandedPlan = reactive(new Set());
-const expandedCmd = reactive(new Set());
-const expandedTail = reactive(new Set());
-function toggleExpand(set, id) {
-  if (id == null) return;
-  if (set.has(id)) set.delete(id); else set.add(id);
-}
-
-/* 后台任务：切到该页才拉，页内每 5s 自动刷新。
-   按会话取（他第七十四轮报的「后台任务串会话」）：整张表所有会话共用时，
-   A 起的 dev server 会列进 B 的面板、B 还能一颗键杀掉它。 */
-const bgTasks = ref([]);
-const bgLoading = ref(false);   // 首次拉取中：显示「加载中…」而不是空白
-const bgHidden = ref(0);
-const bgErr = ref('');
-let bgTimer = null;
-
-/* 用量那四格的说法：跑动中才是「本轮」，静止时展示的是上一轮落库的那份（数字来源不同，别糊弄） */
-const router = useRouter();
-const turnWord = computed(() => (store.state.busy ? '本轮' : '上轮'));
-function turnTokens(key) {
-  if (!store.state.busy) return `${fmt(props.usage[key])} tok`;
-  const current = store.state.messages.at(-1)?.usage;
-  return current?.[key] != null ? `${fmt(current[key])} tok` : '待统计';
-}
-const turnMetrics = computed(() => {
-  const u = store.state.busy ? store.state.messages.at(-1)?.usage : props.usage;
-  const rows = [
-    ['prompt_tokens', `${turnWord.value}输入`, '发送给模型的输入'],
-    ['completion_tokens', `${turnWord.value}输出`, '模型返回的输出'],
-    ['cached_tokens', '缓存', '缓存读取单独展示'],
-    ['reasoning_tokens', '思考', '上游回执中的推理用量'],
+/* ---------- 上下分屏（最多三个）：拖动顶部标签页向下，松手加到下方并暂时从顶部隐藏 ---------- */
+const bodyEl = ref(null);
+const split = computed(() => splitTabs.value.length > 0);
+const paneList = computed(() => {
+  const total = splitTabs.value.length + 1;
+  const ratios = splitRatios.value.length === total ? splitRatios.value : Array.from({ length: total }, () => 1 / total);
+  return [
+    { id: 'main', tab: tab.value, ratio: ratios[0] || 1 },
+    ...splitTabs.value.map((p, i) => ({ id: p.id, tab: p.tab, ratio: ratios[i + 1] || 1 })),
   ];
-  const top = Math.max(1, ...rows.map(([key]) => Number(u?.[key]) || 0));
-  return rows.map(([key,label,note],i)=>({key,label,note,secondary:i>1,width:100*Math.max(0,Number(u?.[key]) || 0)/top}));
 });
-const turnNote = computed(() => (store.state.busy
-  ? '这一回合的 token 明细（跑完随消息落库）'
-  : '上一回合的 token 明细（从这条会话最近一条回复的落库记录读，刷新与切回来都还在）'));
 
-function bgState(s) {
-  return { running: '运行中', exited: '已退出', 'exited-error': '异常退出', killed: '已终止', failed: '启动失败' }[s] || s;
+function resetSplitRatios() {
+  const n = splitTabs.value.length + 1;
+  splitRatios.value = Array.from({ length: n }, () => 1 / n);
+  persistSplit();
 }
 
-function fmtDur(ms) {
-  const sec = Math.max(0, Math.round((Number(ms) || 0) / 1000));
-  if (sec < 60) return `${sec}s`;
-  if (sec < 3600) return `${Math.floor(sec / 60)}m${String(sec % 60).padStart(2, '0')}s`;
-  return `${Math.floor(sec / 3600)}h${String(Math.floor((sec % 3600) / 60)).padStart(2, '0')}m`;
-}
-
-async function loadBg() {
-  const chatId = store.state.chatId;
-  if (!bgTasks.value.length) bgLoading.value = true;   // 首次拉取：显示「加载中…」而不是一片空白
-  try {
-    const res = await aiApi.getBackground(chatId || undefined);
-    // 等回来时人可能已经切走了：别把上一条会话的清单写进这一条的页面
-    if (store.state.chatId !== chatId) return;
-    bgTasks.value = res?.tasks || [];
-    bgHidden.value = res?.hidden || 0;
-    bgErr.value = '';
-  } catch (e) {
-    if (store.state.chatId !== chatId) return;
-    bgErr.value = e?.response?.data?.message || '后台任务列表读取失败';
-  } finally {
-    bgLoading.value = false;
+function addSplit(tabId) {
+  const def = visibleTabs.value.find((t) => t.id === tabId);
+  if (!def) return;
+  if (splitTabs.value.length >= 2) {
+    toast('右侧栏最多分三个面板', 'warn', 2200);
+    return;
   }
-}
-
-async function killBg(id) {
-  try {
-    await aiApi.killBackground(id, store.state.chatId || undefined);
-    await loadBg();
-  } catch (e) {
-    bgErr.value = e?.response?.data?.message || '终止失败';
+  if (splitTabs.value.some((p) => p.tab === tabId)) {
+    toast('这个面板已经分到下方了', 'info', 1800);
+    return;
   }
+  // 至少得留一个标签页在顶部：分出去的会暂时从顶栏消失，不能把顶栏分空。
+  if (!topTabs.value.some((t) => t.id !== tabId)) {
+    toast('至少保留一个顶部标签页才能分屏', 'warn', 2200);
+    return;
+  }
+  const wasActive = tab.value === tabId;
+  splitTabs.value = [...splitTabs.value, { id: 'split-' + tabId, tab: tabId }];
+  if (wasActive) ensureTopTab();
+  resetSplitRatios();
 }
 
-watch(tab, (t) => {
-  if (t === 'bg') loadBg();
-  if (t === 'agents') loadAgents();
+function closeSplitPane(idx) {
+  if (idx <= 0) return;
+  // 关闭下方面板 = 把它对应的标签页放回顶部标签条（顺序由 shownTabs 决定）。
+  splitTabs.value = splitTabs.value.filter((_, i) => i !== idx - 1);
+  resetSplitRatios();
+  ensureTopTab();
+}
+
+watch(shownTabs, (ids) => {
+  const maxSplits = Math.max(0, Math.min(2, ids.length - 1));
+  const kept = splitTabs.value.filter((p) => ids.includes(p.tab)).slice(0, maxSplits);
+  if (kept.length !== splitTabs.value.length) {
+    splitTabs.value = kept;
+    resetSplitRatios();
+  }
+  ensureTopTab();
 });
-// 切会话：清单立刻换成空（等 loadBg 回来），不然会有几秒挂着上一条会话的任务
-watch(() => store.state.chatId, () => {
-  bgTasks.value = [];
-  bgHidden.value = 0;
-  agents.value = [];
-  agMenu.value = null;
-  ++agentsRequest;
-  if (tab.value === 'bg') loadBg();
-  if (tab.value === 'agents') loadAgents();
-});
-/* 子智能体：一行一路的紧凑清单。SSE 推来的实时进度合并进列表，
-   所以主 Agent 正在派活时不用刷新也能看到步数在涨。
-   卡片本身只承担两件事：点 = 看执行步骤弹窗，右键 = 停止/删除。人工下发已经撤掉
-   （第七十六轮他定的：派发是 AI 的活，侧栏不再替人派）。 */
-const agents = ref([]);
-const agMenu = ref(null);
-const agPos = ref({ x: 0, y: 0 });
-let agTimer = null;
 
-function agentState(s) {
-  return { queued: '排队中', running: '运行中', done: '已交回', failed: '失败', killed: '已停止' }[s] || s;
+/* 标签页拖拽：左右拖动 = 调整顶部标签顺序；向下拖动 = 分屏（两种都落 localStorage） */
+const tabDrag = ref(null);
+let finishTabDrag = null;
+let suppressTabClick = false;
+
+function cleanupTabDrag() {
+  finishTabDrag?.();
+}
+function onTabsClickCapture(e) {
+  if (!suppressTabClick) return;
+  e.preventDefault();
+  e.stopPropagation();
+  suppressTabClick = false;
 }
 
-function mergeLive(list) {
-  const live = store.state.subagents || {};
-  const byId = new Map(list.map((a) => [a.id, { ...a }]));
-  for (const [id, l] of Object.entries(live)) {
-    const row = byId.get(id) || { id, name: l.name, task: l.task || '', steps: 0, iter: 0, running: true };
-    if (l.iter != null) row.iter = l.iter;
-    if (l.phase) row.status = l.phase === 'tool' || l.phase === 'start' ? 'running' : l.phase;
-    if (l.result) row.result_preview = String(l.result).slice(0, 160);
-    if (l.error) row.error = l.error;
-    row.running = row.status === 'running' || row.status === 'queued';
-    byId.set(row.id, row);
+/** 把顶部标签拖到另一个顶部标签的前/后；隐藏在下方的分屏页留在其原始相对位置。 */
+function applyTopTabOrder(dragId, targetId, after) {
+  if (!dragId || !targetId || dragId === targetId) return;
+  const order = shownTabs.value.slice();
+  const from = order.indexOf(dragId);
+  const targetAt = order.indexOf(targetId);
+  if (from < 0 || targetAt < 0) return;
+  order.splice(from, 1);
+  const at = order.indexOf(targetId);
+  if (at < 0) return;
+  order.splice(at + (after ? 1 : 0), 0, dragId);
+  const next = order;
+  if (next.join('|') === shownTabs.value.join('|')) return;
+  shownTabs.value = next;
+  persistShownTabs();
+}
+
+function locateTabInsert(ev, dragId) {
+  const host = tabsEl.value;
+  if (!host) return { targetId: '', after: false, lineLeft: 0 };
+  const hostRect = host.getBoundingClientRect();
+  const buttons = [...host.querySelectorAll('[data-tab-id]')]
+    .filter((b) => String(b.getAttribute('data-tab-id') || '') !== dragId);
+  if (!buttons.length) return { targetId: '', after: false, lineLeft: 0 };
+  for (const b of buttons) {
+    const r = b.getBoundingClientRect();
+    if (ev.clientX < r.left + r.width / 2) {
+      return {
+        targetId: String(b.getAttribute('data-tab-id') || ''),
+        after: false,
+        lineLeft: Math.max(0, Math.min(hostRect.width, r.left - hostRect.left)),
+      };
+    }
   }
-  return [...byId.values()].sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
-}
-
-let agentsRequest = 0;
-async function loadAgents() {
-  const chatId = store.state.chatId;
-  const request = ++agentsRequest;
-  try {
-    const res = await aiApi.getSubagents(chatId || undefined);
-    if (request !== agentsRequest || chatId !== store.state.chatId) return;
-    agents.value = mergeLive(Array.isArray(res) ? res : []);
-  } catch (e) {
-    /* 列表读不到不影响其它面板，静默 */
-  }
-}
-
-async function killAgent(id) {
-  // chat_id 带上：归属在服务端判，别的会话的分身这颗键停不动（与后台任务同一口径）
-  const r = await aiApi.killSubagent(id, store.state.chatId || undefined);
-  toast(r?.message || '已请求停止', 'info');
-  await loadAgents();
-}
-
-const runningAgents = computed(() => agents.value.filter((a) => a.running).length);
-
-async function killAllAgents() {
-  const n = runningAgents.value;
-  if (!n) return;
-  if (!(await confirmDialog(txt('chat.agent.stopAllConfirm', { n }), { okText: txt('chat.agent.stop'), danger: true }))) return;
-  try {
-    const r = await aiApi.killSubagentsByChat(store.state.chatId);
-    toast(r?.message || `已请求停止 ${n} 个`, 'info');
-  } catch (e) {
-    /* 拦截器已提示 */
-  }
-  await loadAgents();
-}
-
-async function delAgent(id) {
-  if (!(await confirmDialog('删除这个子智能体的记录？正在跑的会被停掉。'))) return;
-  const r = await aiApi.deleteSubagent(id, store.state.chatId || undefined);
-  toast(r?.message || '已删除', 'success');
-  await loadAgents();
-}
-
-/** 右键菜单：贴着光标往下长，底部放不下就往上收（和标签条那份菜单同一算法） */
-function openAgMenu(a, e) {
-  agMenu.value = a;
-  agPos.value = {
-    x: Math.max(6, Math.min(e.clientX, window.innerWidth - 200)),
-    y: Math.max(6, Math.min(e.clientY, window.innerHeight - 108)),
+  const last = buttons[buttons.length - 1];
+  const r = last.getBoundingClientRect();
+  return {
+    targetId: String(last.getAttribute('data-tab-id') || ''),
+    after: true,
+    lineLeft: Math.max(0, Math.min(hostRect.width, r.right - hostRect.left)),
   };
 }
-async function stopFromMenu() {
-  const a = agMenu.value;
-  agMenu.value = null;
-  if (a) await killAgent(a.id);
-}
-async function removeFromMenu() {
-  const a = agMenu.value;
-  agMenu.value = null;
-  if (a) await delAgent(a.id);
+
+function onTabsPointerDown(e) {
+  if (e.button !== 0 || !e.isPrimary) return;
+  const target = e.target instanceof Element ? e.target.closest('[data-tab-id]') : null;
+  if (!target) return;
+  cleanupTabDrag();
+  const id = String(target.getAttribute('data-tab-id') || '');
+  const def = visibleTabs.value.find((t) => t.id === id);
+  if (!def) return;
+  const pointer = e.pointerId;
+  const x0 = e.clientX;
+  const y0 = e.clientY;
+  tabDrag.value = {
+    id,
+    label: def.label,
+    active: false,
+    mode: '',
+    ready: false,
+    targetId: '',
+    after: false,
+    lineLeft: 0,
+  };
+  const move = (ev) => {
+    if (ev.pointerId !== pointer || !tabDrag.value) return;
+    const dy = ev.clientY - y0;
+    const dx = ev.clientX - x0;
+    const drag = tabDrag.value;
+    if (!drag.active) {
+      const ax = Math.abs(dx);
+      const ay = Math.abs(dy);
+      if (ax < 12 && ay < 12) return;
+      if (ay >= ax) {
+        // 只有向下拖才是分屏；向上拖动不抢页面滚动/折叠。
+        if (dy < 12 || dy <= ax) return;
+        tabDrag.value = { ...drag, active: true, mode: 'split', ready: false };
+      } else {
+        // 至少还要有另一个顶部标签才值得进入排序态。
+        if (topTabs.value.length < 2) return;
+        const hit = locateTabInsert(ev, drag.id);
+        tabDrag.value = {
+          ...drag,
+          active: true,
+          mode: 'reorder',
+          targetId: hit.targetId,
+          after: hit.after,
+          lineLeft: hit.lineLeft,
+        };
+      }
+      suppressTabClick = true;
+    }
+    const current = tabDrag.value;
+    if (current?.active && current.mode === 'split') {
+      const ready = dy >= 32;
+      if (ready !== current.ready) tabDrag.value = { ...current, ready };
+    } else if (current?.active && current.mode === 'reorder') {
+      const hit = locateTabInsert(ev, current.id);
+      if (hit.targetId !== current.targetId || hit.after !== current.after || Math.abs(hit.lineLeft - current.lineLeft) > 0.5) {
+        tabDrag.value = { ...current, ...hit };
+      }
+    }
+    if (ev.cancelable) ev.preventDefault();
+  };
+  const end = (commit) => {
+    window.removeEventListener('pointermove', move);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onCancel);
+    window.removeEventListener('blur', onCancel);
+    finishTabDrag = null;
+    const drag = tabDrag.value;
+    tabDrag.value = null;
+    if (drag?.active) {
+      suppressTabClick = true;
+      setTimeout(() => { suppressTabClick = false; }, 0);
+      if (!commit) return;
+      if (drag.mode === 'split' && drag.ready) addSplit(drag.id);
+      else if (drag.mode === 'reorder' && drag.targetId) applyTopTabOrder(drag.id, drag.targetId, drag.after);
+    }
+  };
+  const onUp = () => end(true);
+  const onCancel = () => end(false);
+  finishTabDrag = onCancel;
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onCancel);
+  window.addEventListener('blur', onCancel);
 }
 
-// 主 Agent 派了新分身时立刻同步一次，避免等 5s 轮询
-watch(
-  () => Object.keys(store.state.subagents || {}).length,
-  () => { if (tab.value === 'agents') loadAgents(); }
-);
+/* 中间横条调高：相邻两栏按比例分整个栏高，最低留 12% 防止拖没 */
+let finishSplitDrag = null;
+function startSplitDrag(i, ev) {
+  if (ev.button !== 0 || !ev.isPrimary) return;
+  finishSplitDrag?.();
+  const ratios = splitRatios.value;
+  const startA = Number(ratios[i]) || 0;
+  const startB = Number(ratios[i + 1]) || 0;
+  const total = startA + startB;
+  if (!(total > 0)) return;
+  const handle = ev.currentTarget;
+  const pointer = ev.pointerId;
+  const startY = ev.clientY;
+  const height = Math.max(120, bodyEl.value?.clientHeight || 320);
+  try { handle.setPointerCapture(pointer); } catch (e) { /* window 监听兜底 */ }
+  const move = (e) => {
+    if (e.pointerId !== pointer) return;
+    const delta = (e.clientY - startY) / height;
+    const min = Math.min(0.12, total * 0.3);
+    const nextA = Math.max(min, Math.min(total - min, startA + delta));
+    const next = [...splitRatios.value];
+    next[i] = nextA;
+    next[i + 1] = total - nextA;
+    splitRatios.value = next;
+  };
+  const end = (e) => {
+    if (e?.pointerId != null && e.pointerId !== pointer) return;
+    window.removeEventListener('pointermove', move);
+    window.removeEventListener('pointerup', end);
+    window.removeEventListener('pointercancel', end);
+    window.removeEventListener('blur', end);
+    handle.removeEventListener('lostpointercapture', end);
+    finishSplitDrag = null;
+    persistSplit();
+  };
+  finishSplitDrag = end;
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', end);
+  window.addEventListener('pointercancel', end);
+  window.addEventListener('blur', end);
+  handle.addEventListener('lostpointercapture', end);
+}
 
-onMounted(() => {
-  if (tab.value === 'agents') loadAgents();
-  bgTimer = setInterval(() => { if (tab.value === 'bg' && !collapsed.value) loadBg(); }, 5000);
-  agTimer = setInterval(() => { if (tab.value === 'agents' && !collapsed.value) loadAgents(); }, 5000);
+/* 分屏面板上下拖动排序：面板头和抓手都能拖；顺序写回 split.tabs，首栏是顶部激活标签 */
+const paneDrag = ref(null);
+let finishPaneDrag = null;
+
+function movePane(from, to) {
+  const order = paneList.value.map((p) => p.tab);
+  const n = order.length;
+  if (from < 0 || from >= n || to < 0 || to >= n || from === to) return;
+  const [moved] = order.splice(from, 1);
+  order.splice(to, 0, moved);
+  const [first, ...rest] = order;
+  splitTabs.value = rest.map((id) => ({ id: 'split-' + id, tab: id }));
+  if (tab.value !== first) tab.value = first;
+  persistSplit();
+}
+
+function startPaneDrag(idx, ev) {
+  if (!split.value || ev.button !== 0 || !ev.isPrimary) return;
+  finishPaneDrag?.();
+  if (ev.cancelable) ev.preventDefault();
+  const pointer = ev.pointerId;
+  const startY = ev.clientY;
+  paneDrag.value = { from: idx, active: false, over: idx, after: false, lineTop: 0 };
+  const paneEls = () => {
+    const body = bodyEl.value;
+    if (!body) return [];
+    const list = [];
+    for (const child of body.children) {
+      if (child.classList?.contains('dock-pane')) list.push(child);
+    }
+    return list;
+  };
+  const move = (e) => {
+    if (e.pointerId !== pointer || !paneDrag.value) return;
+    const drag = paneDrag.value;
+    if (!drag.active) {
+      if (Math.abs(e.clientY - startY) < 8) return;
+      paneDrag.value = { ...drag, active: true };
+    }
+    const body = bodyEl.value;
+    const els = paneEls();
+    if (!body || !els.length) return;
+    const bodyRect = body.getBoundingClientRect();
+    let over = els.length - 1;
+    let after = true;
+    for (let i = 0; i < els.length; i++) {
+      const r = els[i].getBoundingClientRect();
+      if (e.clientY < r.top + r.height / 2) { over = i; after = false; break; }
+    }
+    const target = els[over].getBoundingClientRect();
+    const rawTop = (after ? target.bottom : target.top) - bodyRect.top;
+    const maxTop = Math.max(2, (body.clientHeight || Math.round(bodyRect.height)) - 2);
+    const lineTop = Math.max(2, Math.min(maxTop, rawTop));
+    const cur = paneDrag.value;
+    if (cur && (cur.over !== over || cur.after !== after || Math.abs(cur.lineTop - lineTop) > 0.5)) {
+      paneDrag.value = { ...cur, over, after, lineTop };
+    }
+    if (e.cancelable) e.preventDefault();
+  };
+  const end = (commit, e) => {
+    if (e?.pointerId != null && e.pointerId !== pointer) return;
+    window.removeEventListener('pointermove', move);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onCancel);
+    window.removeEventListener('blur', onCancel);
+    finishPaneDrag = null;
+    const drag = paneDrag.value;
+    paneDrag.value = null;
+    if (!commit || !drag?.active || drag.over < 0) return;
+    let to = drag.over + (drag.after ? 1 : 0);
+    if (to > drag.from) to -= 1;
+    movePane(drag.from, to);
+  };
+  const onUp = (e) => end(true, e);
+  const onCancel = (e) => end(false, e);
+  finishPaneDrag = onCancel;
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onCancel);
+  window.addEventListener('blur', onCancel);
+}
+
+onBeforeUnmount(() => {
+  unloading = true;
+  finishTabDrag?.();
+  finishSplitDrag?.();
+  finishPaneDrag?.();
 });
-onUnmounted(() => {
-  if (bgTimer) clearInterval(bgTimer);
-  if (agTimer) clearInterval(agTimer);
-});
-
-
-const approvalLabel = computed(
-  () => approvalLabels[props.approvalMode] || props.approvalMode
-);
-
-function taskStatusLabel(s) {
-  return TASK_STATUS.find((x) => x.value === s)?.label || s || '待办';
-}
-
-function taskIcon(status) {
-  return {
-    pending: 'fas fa-circle',
-    doing: 'fas fa-circle',   // 实际渲染用 BusyIcon 伸缩圆环，这里只是兜底
-    done: 'fas fa-circle-check',
-    failed: 'fas fa-circle-xmark',
-  }[status] || 'fas fa-circle';
-}
-
-function fmt(n) {
-  return formatTokens(n || 0);
-}
-
-// 打开「设定窗口」时回填**你自己设的那个数**（props.contextConfigured），不是分母。
-// 分母可能是被上游实测天花板封顶后的值（撞过超长才会），拿它回填等于把你的设置
-// 悄悄改小 —— 用户一按确定就丢掉了原来那个数。
-watch(ctxOpen, (v) => {
-  if (v) ctxLimit.value = Number(props.contextConfigured) || Number(props.contextLimit) || 0;
-});
-
-function saveCtx() {
-  emit('set-context', Number(ctxLimit.value) || 0);
-  ctxOpen.value = false;
-}
 </script>
 
 <style scoped>
@@ -772,6 +645,33 @@ function saveCtx() {
    切过来时淡入并向上 4px 收位 —— 之前是硬切，切标签时视觉上会「跳」一下。 */
 .dock-panel { display: none; }
 .dock-panel.is-active { display: block; animation: dock-panel-in 0.16s var(--ease, ease-out) both; }
+.dock-tabs { position: relative; touch-action: none; }
+.dock-tabs.tab-reordering { cursor: grabbing; }
+.dock-tabs-drop {
+  position: absolute;
+  top: 3px;
+  bottom: 2px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
+  pointer-events: none;
+  z-index: 6;
+  transform: translateX(-1px);
+}
+.dock-pane-drop {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
+  pointer-events: none;
+  z-index: 9;
+  transform: translateY(-1px);
+}
+.dock-body.pane-reordering { cursor: row-resize; user-select: none; }
 @keyframes row-in {
   from { opacity: 0; transform: translateY(3px); }
   to { opacity: 1; transform: none; }
@@ -860,6 +760,7 @@ section h4 + h4 { margin-top: 14px; }
 .row:last-child { border-bottom: 0; }
 .grow { flex: 1; min-width: 0; }
 /* 标签条右键菜单：勾选态用对勾方块，未选用空方块 */
+.dock-tabs :deep(.k-tabs:not(.compact) .k-tab) { padding-left: 8px; padding-right: 8px; gap: 4px; }
 .dock-tabs-menu { min-width: 168px; }
 .dtm-hint { padding: 6px 10px 4px; font-size: 11px; color: var(--text-3); }
 .dtm-sep { height: 1px; margin: 4px 2px; background: var(--border-soft); }
@@ -919,9 +820,6 @@ section h4 .refresh { margin-left: auto; }
 .ag-row + .ag-row { margin-top: 2px; }
 .ag-row:hover { background: var(--bg-elev); }
 .ag-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
-.ag-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
-.ag-dot.run { background: var(--danger); }
-.ag-dot.stop { background: var(--success, var(--diff-add)); }
 /* 修改历史：标题是文件名，下面那行才是路径，两行都不换行 */
 .hist-name { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hist-path { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1143,4 +1041,62 @@ section h4 .refresh { margin-left: auto; }
 .sup-manual { margin-top: 12px; border-top: 1px solid var(--border-soft); padding-top: 8px; }
 .sup-manual > summary { cursor: pointer; font-size: 11.5px; color: var(--text-3); }
  html[data-motion='off'] .s-caret{ animation: none; } 
+
+/* ---- 上下分屏：拖动标签页向下分 2～3 等分，中间横条可调高度 ---- */
+.dock-body { position: relative; }
+.dock-body.dock-split {
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+.dock-splitter {
+  flex: none;
+  height: 8px;
+  cursor: row-resize;
+  touch-action: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+}
+.dock-splitter::after {
+  content: '';
+  width: 100%;
+  height: 1px;
+  background: var(--border-soft);
+  transition: background var(--dur) var(--ease), height var(--dur) var(--ease);
+}
+.dock-splitter:hover::after,
+.chat-page.resizing-panel .dock-splitter::after {
+  height: 2px;
+  background: var(--accent);
+}
+.dock-drop-guide {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 10px;
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 9px 12px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-pop);
+  color: var(--text-2);
+  box-shadow: var(--shadow);
+  font-size: 12px;
+  pointer-events: none;
+}
+.dock-drop-guide.ready {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 9%, var(--surface-pop));
+}
+.dock-drop-guide i { font-size: 12px; }
+html[data-motion='off'] .dock-splitter::after { transition: none; }
 </style>

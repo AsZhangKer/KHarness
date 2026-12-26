@@ -550,6 +550,34 @@ async function enrichTarget(t) {
   return t;
 }
 
+/** 把 cu_launch 的参数串拆成 argv：只处理引号与空白，不再交给 cmd 解释。 */
+function splitLaunchArgs(input) {
+  const s = String(input ?? '');
+  const out = [];
+  let cur = '';
+  let quote = '';
+  let has = false;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === quote) { quote = ''; continue; }
+      if (ch === '\\' && s[i + 1] === quote) { cur += quote; i += 1; continue; }
+      cur += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; has = true; continue; }
+    if (/\s/.test(ch)) {
+      if (has) { out.push(cur); cur = ''; has = false; }
+      continue;
+    }
+    cur += ch;
+    has = true;
+  }
+  if (quote) return { error: 'args 引号未闭合' };
+  if (has) out.push(cur);
+  return { args: out };
+}
+
 const TOOLS = {
   cu_status: {
     ...GROUP, label: '环境状态',
@@ -831,10 +859,25 @@ const TOOLS = {
         // 失败不硬拦：很多程序根本不是 .NET 应用，那就用普通方式拉起来交给坐标引擎
       }
       return new Promise((resolve) => {
-        // 用 start 让系统解析关联名/PATH，和人在开始菜单点一下一致
-        execFile('cmd.exe', ['/d', '/s', '/c', 'start', '', cmd, ...(args.args ? [String(args.args)] : [])], { windowsHide: true }, (err) => {
-          if (err) resolve({ error: `启动失败：${String(err.message || err)}` });
-          else resolve({ output: `已请求启动 ${cmd}（稍后用 cu_windows 定位它的窗口）\n${annotate('coords')}` });
+        if (process.platform !== 'win32') return resolve({ error: 'cu_launch 目前只支持 Windows' });
+        if (/[\r\n\0]/.test(cmd)) return resolve({ error: 'command 含不能使用的控制字符' });
+        if (/\.(?:bat|cmd|ps1|vbs|js|jse|wsf|wsh|lnk|url)$/i.test(cmd)) {
+          return resolve({ error: '请直接启动 .exe 等可执行程序；脚本请在终端中运行' });
+        }
+        const parsed = splitLaunchArgs(args.args);
+        if (parsed.error) return resolve({ error: parsed.error });
+        let child;
+        try {
+          child = spawn(cmd, parsed.args, { detached: true, stdio: 'ignore', windowsHide: true });
+        } catch (e) {
+          return resolve({ error: `启动失败：${String((e && e.message) || e)}` });
+        }
+        let settled = false;
+        const done = (result) => { if (settled) return; settled = true; resolve(result); };
+        child.once('error', (err) => done({ error: `启动失败：${String((err && err.message) || err)}` }));
+        child.once('spawn', () => {
+          child.unref();
+          done({ output: `已启动 ${cmd}（稍后用 cu_windows 定位它的窗口）\n${annotate('coords')}` });
         });
       });
     },
@@ -1088,7 +1131,7 @@ function bootArm() {
 }
 
 module.exports = {
-  NAMES, TOOLS, isCuTool, describeTarget, resolveGate, recordApproval, subjects,
+  NAMES, TOOLS, isCuTool, describeTarget, resolveGate, recordApproval, subjects, splitLaunchArgs,
   CU_MUTATE, promptNotes, seedBlacklist, bootArm,
   isEnabled, isOpenAll, setGroupEnabled, setHotkey, state, detectNetwright, netLive,
   supported, NOT_SUPPORTED,

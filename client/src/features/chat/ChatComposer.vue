@@ -8,25 +8,29 @@
           <span class="ap-timer" :class="{ warn: apLeft <= 30 }">剩余 {{ apLeft }}s</span>
           <span v-if="approvals.length > 1" class="ap-queue">另有 {{ approvals.length - 1 }} 条待处理</span>
         </div>
+        <div v-if="apHead._background" class="ap-from">
+          <i class="fas fa-arrow-right-arrow-left" aria-hidden="true"></i>
+          来自其他会话：{{ apHead._chat_title || ('#' + apHead.chat_id) }}
+        </div>
         <div class="ap-reason">{{ apHead.reason }}</div>
         <pre v-if="!apHead.preview" class="ap-args">{{ pretty(apHead.args) }}</pre>
         <div class="ap-actions">
-          <button class="k-btn sm danger" type="button" @click="$emit('approve', false)">拒绝</button>
+          <button class="k-btn sm danger" type="button" @click="$emit('approve', false, apHead.id)">拒绝</button>
           <button
             v-if="apHead.target"
             class="k-btn sm"
             type="button"
             title="同一目标不再询问"
-            @click="$emit('approve', 'always')"
+            @click="$emit('approve', 'always', apHead.id)"
           >始终允许</button>
           <button
             v-if="apHead.preview"
             class="k-btn sm"
             type="button"
             title="请先确认改动内容"
-            @click="apOpen = !apOpen"
-          >{{ apOpen ? '收起审阅' : '审阅' }}</button>
-          <button class="k-btn sm primary" type="button" @click="$emit('approve', true)">批准</button>
+            @click="onApprovalReview"
+          >{{ apOpen && !apHead._background ? '收起审阅' : '审阅' }}</button>
+          <button class="k-btn sm primary" type="button" @click="$emit('approve', true, apHead.id)">批准</button>
         </div>
 
         <!-- 审阅：参数这时已经生成完整，服务端顺手算好了真 diff / 命令原文，
@@ -225,9 +229,9 @@
         ref="ta"
         v-model="draft"
         rows="1"
-        :style="{ minHeight: taMin }"
-        :placeholder="placeholder"
-        :title="'用 / 执行指令，用 @ 引用文件、技能、会话或工具'"
+        :style="{ minHeight: taMin, maxHeight: taMaxHeight }"
+        :placeholder="shownPlaceholder"
+        :title="composerTitle"
         @keydown="onKeydown"
         @input="onEdit"
         @click="syncMention"
@@ -431,6 +435,9 @@ import { txt } from '../../copy';
 const props = defineProps({
   modelValue: { type: String, default: '' },
   busy: Boolean,
+  /** 繁忙（回复中）按哪个键加入队列：'enter' 或 'ctrl-enter'；另一个键用于立即插话 */
+  queueShortcut: { type: String, default: 'enter' },
+  interjectShortcut: { type: String, default: 'ctrl-enter' },
   attachments: { type: Array, default: () => [] },
   /** 当前会话的工作目录：@ 提及的相对路径按它解析（远程会话即远端目录） */
   cwd: { type: String, default: '' },
@@ -473,15 +480,25 @@ const props = defineProps({
   placeholder: {
     type: String,
     // 输入框里给一行最必要的提示：空着输入框什么都看不出来，/ 与 @ 这两个入口尤其难被发现。
-    // 更细的说明（可拖入图片或文件、会附哪些附件）仍挂在 title 上。
+    // 更细的说明（可拖入图片或文件、会附哪些附件）仍挂在 title 上；立即插话的键位随设置实时变。
     default: '输入内容，/ 指令，@ 引用文件',
   },
 });
+
+const interjectKeyLabel = computed(() => (props.interjectShortcut === 'enter' ? 'Enter' : 'Ctrl + Enter'));
+const shownPlaceholder = computed(() => {
+  const base = String(props.placeholder || '').replace(/[；;]?\s*(?:Ctrl \+ Enter|Enter)\s*立即插话\s*$/u, '').trimEnd();
+  return base ? `${base}；${interjectKeyLabel.value} 立即插话` : '';
+});
+const composerTitle = computed(
+  () => `用 / 执行指令，用 @ 引用文件、技能、会话或工具；${interjectKeyLabel.value} 立即插话`,
+);
 
 const emit = defineEmits([
   'update:modelValue',
   'open-models',
   'send',
+  'interject',
   'stop',
   'cycle-model',
   'cycle-approval',
@@ -489,6 +506,7 @@ const emit = defineEmits([
   'set-approval',
   'set-thinking',
   'approve',
+  'review-approval',
   'answer',
   'upload',
   'model-settings',
@@ -645,6 +663,17 @@ const modelItems = computed(() =>
 );
 
 const apHead = computed(() => props.approvals[0] || null);
+function onApprovalReview() {
+  if (!apHead.value) return;
+  if (apHead.value._background) {
+    emit('review-approval', apHead.value.id);
+    return;
+  }
+  apOpen.value = !apOpen.value;
+}
+function openApprovalReview() {
+  if (apHead.value?.preview) apOpen.value = true;
+}
 
 // 审批 180s 由服务端超时自动拒绝；这里只做倒计时显示
 const apLeft = ref(180);
@@ -759,6 +788,19 @@ const TA_BASE = 56;
 const TA_BASE_EF = 62;   // 终末地主题 textarea 的设计最小高度
 const TA_MAX = TA_BASE * 5;
 const taBase = computed(() => uiPrefs.state.composerHeight || (ef.value ? TA_BASE_EF : TA_BASE));
+/** 自动延长上限：100% = 当前基准高度，最高 450%；关掉开关时只保留基准高度并内部滚动。 */
+function growPercent() {
+  const n = Number(uiPrefs.state.composerGrowMax);
+  return Math.min(450, Math.max(100, Number.isFinite(n) ? n : 150));
+}
+const taMax = computed(() => Math.max(taBase.value, Math.round(taBase.value * growPercent() / 100)));
+const taMaxHeight = computed(() => (uiPrefs.state.composerAutoGrow ? `${taMax.value}px` : 'none'));
+/** 按当前内容和偏好算目标高度：内容变少时随 scrollHeight 缩回，不保留上次长高的高度。 */
+function taTargetHeight(el, base = taBase.value) {
+  if (!uiPrefs.state.composerAutoGrow) return base;
+  const content = Number(el?.scrollHeight) || base;
+  return Math.max(base, Math.min(taMax.value, content));
+}
 const taDragging = ref(false);
 const taResetting = ref(false);
 let resetTimer;
@@ -768,14 +810,22 @@ function onTaTransition(event) { if (event.propertyName === 'height') endTaReset
 onBeforeUnmount(() => { endTaReset(); cancelTaDrag?.(); });
 const taMin = computed(() => `${taBase.value}px`);
 
-/** 把 textarea 收/放到「不低于用户调过的高度」：内容多时仍按老规矩最多 84px 起自动长 */
+/**
+ * 把 textarea 收/放到基准高度与「基准 × 最高自动延长值」之间：
+ *   · 开关关着：固定基准高度，溢出在框内滚动；
+ *   · 开关开着：先 height:auto 量 scrollHeight，再压到上限。内容变少时下一次重算自动缩回。
+ */
 function sizeTa() {
   const el = ta.value;
   if (!el) return;
   if (taResetting.value) return;
   const base = taBase.value;
+  if (!uiPrefs.state.composerAutoGrow) {
+    el.style.height = `${base}px`;
+    return;
+  }
   el.style.height = 'auto';
-  el.style.height = `${Math.max(base, Math.min(84, el.scrollHeight))}px`;
+  el.style.height = `${taTargetHeight(el, base)}px`;
 }
 
 /* ---- 形状档：只有「单行」那一档才是胶囊，长高后必须是圆角矩形（他 2026-10-14 的裁决）------
@@ -790,6 +840,7 @@ onMounted(() => {
   taRo = new ResizeObserver(() => { taGrown.value = el.offsetHeight > 46; });
   taRo.observe(el);
 });
+onMounted(() => nextTick(sizeTa));
 onBeforeUnmount(() => { taRo?.disconnect(); taRo = null; });
 
 function startTaGrip(e) {
@@ -832,7 +883,7 @@ function resetTaHeight() {
     const oldScroll = el.scrollTop;
     el.style.minHeight = `${taBase.value}px`;
     el.style.height = `${taBase.value}px`;
-    const target = Math.max(taBase.value, Math.min(84, el.scrollHeight));
+    const target = taTargetHeight(el);
     el.style.height = `${oldHeight}px`;
     el.scrollTop = oldScroll;
     void el.offsetHeight;
@@ -843,8 +894,11 @@ function resetTaHeight() {
   uiPrefs.save({ composerHeight: 0 });
 }
 
-// 服务端偏好回来的那一刻（启动后）也要按用户调过的高度重画一次
-watch(() => uiPrefs.state.composerHeight, () => nextTick(sizeTa));
+// 服务端偏好回来的那一刻（启动后），以及自动延长开关 / 上限变化时，也按新规则重画一次
+watch(
+  () => [taBase.value, uiPrefs.state.composerAutoGrow, uiPrefs.state.composerGrowMax],
+  () => nextTick(sizeTa),
+);
 
 const modelDropdown = ref(null);
 const modelMenuEl = ref(null);
@@ -1179,6 +1233,13 @@ function onKeydown(e) {
   // 中文输入法合成期间（候选词还没上屏）一个字都不处理：这里一旦替浏览器吃掉 Enter，
   // compositionend 就丢了，v-model 从此对这个输入框失聪（详见 utils/ime.js）
   if (isImeComposing(e)) return;
+  // Ctrl + Enter：默认用于立即插话；若设置在繁忙时把 Ctrl + Enter 分给「加入队列」，繁忙时走 submit（进队列）
+  if (e.key === 'Enter' && !e.shiftKey && (e.ctrlKey || e.metaKey) && !e.altKey) {
+    e.preventDefault();
+    if (props.queueShortcut === 'ctrl-enter') submit();
+    else emit('interject');
+    return;
+  }
   // @ 文件提及优先：开着的时候 Enter/Tab 是「选中」，不是发送
   if (onMentionKey(e)) return;
   const bare = draft.value.trim().startsWith('/') && !/\s/.test(draft.value.trim());
@@ -1212,7 +1273,9 @@ function onKeydown(e) {
   }
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
-    submit();
+    // 繁忙时按「立即插话」的键位直接插话；否则 submit 由 store 决定发送或加入队列
+    if (props.busy && props.interjectShortcut === 'enter') emit('interject');
+    else submit();
   }
 }
 
@@ -1331,7 +1394,7 @@ async function toggleVoice() {
   if (voiceState.value !== 'idle') return;
   if (!uiPrefs.state.loaded) await uiPrefs.load();
   if (!uiPrefs.state.voiceModelId) {
-    toast('还没有配置语音模型，请先在「模型 → 语音」添加并设为默认', 'warn', 4000);
+    toast('还没有配置语音模型，请先在「模型 → 语音模型」添加并设为默认', 'warn', 4000);
     emit('open-voice-models');
     return;
   }
@@ -1417,7 +1480,7 @@ function insertReferences(text) {
   draft.value = draft.value.slice(0,from) + prefix + text + draft.value.slice(to);
   nextTick(() => { el.focus(); el.setSelectionRange(from + prefix.length + text.length, from + prefix.length + text.length); });
 }
-defineExpose({ focus, insertReferences });
+defineExpose({ focus, insertReferences, openApprovalReview });
 </script>
 
 <style scoped>
@@ -1426,6 +1489,17 @@ defineExpose({ focus, insertReferences });
   margin-left: auto;
   font-size: 11px;
   color: var(--text-3);
+}
+.ap-from {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 6px;
+  font-size: 11px;
+  color: var(--accent);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .box {
   position: relative;
@@ -1543,6 +1617,8 @@ textarea {
   min-height: 56px;
   overflow-y: auto;
   padding: 0 4px 8px;
+  /* 用户输入文本专属字体；光标/提及镜像会读取 computed font 自动同步。 */
+  font-family: var(--kh-font-input, var(--font));
 }
 textarea::placeholder { color: var(--text-3); }
 .caret-field { position:relative; }
@@ -1590,7 +1666,9 @@ textarea::placeholder { color: var(--text-3); }
 @keyframes voice-rec-dot { 50% { opacity: .25; } }
 html[data-motion='off'] .voice-dot { animation: none; }
 .bar.ultra-tight .voice-live { display: none; }
-:global(:root[data-theme='endfield']) .voice-btn.recording { color: #c83232; background: #c8323220; }
+/* 整个选择器必须写在 :global(...) 里：Vue scoped CSS 会把 `:global(前缀) 后代`
+   编译成只剩 `前缀` 的全局规则，导致动画/颜色直接落到 <html> 上（终末地整屏闪烁的根因）。 */
+:global(:root[data-theme='endfield'] .voice-btn.recording) { color: #c83232; background: #c8323220; }
 .bar .k-dropdown { min-width:0; }
 .bar .model-seg { flex:0 1 auto; }
 .model-seg > .k-dropdown { flex:1 1 auto; }
@@ -1609,7 +1687,7 @@ html[data-motion='off'] .voice-dot { animation: none; }
 .bar.ultra-tight > .sp { display:none; }
 .bar.ultra-tight :deep(.k-dd-trigger) { padding-inline:5px; gap:3px; min-height:25px; }
 .bar.ultra-tight :deep(.k-dd-trigger :is(.caret,.car)) { display:none; }
-:global(:root[data-theme='endfield']) .comp-wrap.comp .typing-caret.idle { animation:typing-caret-blink 1.05s step-end infinite; }
+:global(:root[data-theme='endfield'] .comp-wrap.comp .typing-caret.idle) { animation:typing-caret-blink 1.05s step-end infinite; }
 @keyframes typing-caret-blink { 50% { opacity:0; } }
 .height-reset textarea { max-height:none; }
 /* 模型胶囊与它右边那颗三点：两块各自成块，中间留一道缝（设计图里就是两个分开的圆角块）。

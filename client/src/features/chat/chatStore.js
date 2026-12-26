@@ -308,6 +308,7 @@ function normMessage(m) {
     // 界面点「加载轨迹」时走 getMsgSteps 单独取。
     steps_folded: !!m.steps_folded,
     usage: m.usage || null,
+    work_ms: Number(m.work_ms) || 0,
     turn_context: Array.isArray(m.turn_context) ? m.turn_context : null,
     model_name: m.model_name || '',
     // 托管模式：监工与工作者的话在同一条会话里，靠这个字段分气泡
@@ -448,13 +449,55 @@ export function useChatStore() {
       const res = await aiApi.interject(state.chatId, text);
       if (res?.active) {
         removeQueued(id);
+        if (Array.isArray(res.items)) state.insertItems = res.items;
+        else if (!state.insertItems.includes(text)) state.insertItems = [...state.insertItems, text];
         toast('已作为插话发送，AI 会立即处理。', 'info', 2500);
         return true;
       }
       if (queueOwner() !== key) return false;
       removeQueued(id);
+      if (Array.isArray(res?.items)) state.insertItems = res.items;
       toast('当前回复已结束，立即发送这条消息。', 'info', 2000);
       await send(item.text, { attachments: (item.attachments || []).slice(), bypassSystem: item.bypassSystem, fromQueue: true });
+      return true;
+    } catch (e) {
+      toastErr(e, '插话失败');
+      return false;
+    }
+  }
+
+  /** 输入框 Ctrl + Enter：直接把草稿作为插话交给当前回合，不进入发送队列。
+      注入前会留在待注入列表里，上方胶囊可继续编辑、排序、删除或新增。 */
+  async function interjectDraft() {
+    const chatId = state.chatId;
+    if (!chatId) { toast('先选择会话', 'warn'); return false; }
+    const text = String(state.draft ?? '').trim();
+    const attachments = state.attachments || [];
+    if (attachments.length) {
+      toast('含附件的消息不能作为插话，请用 Enter 发送。', 'warn', 4000);
+      return false;
+    }
+    if (!text) return false;
+    if (text.length > 20000) { toast('插话内容最多 20000 字，请缩短后再试。', 'warn', 4000); return false; }
+    if (readMentions(text).length) { toast('含 @ 引用的消息不能作为插话，请用 Enter 发送。', 'warn', 4000); return false; }
+    const clearDraft = () => {
+      state.draft = '';
+      if (state.chatId) delete state.drafts[state.chatId];
+    };
+    try {
+      const res = await aiApi.interject(chatId, text);
+      if (state.chatId !== chatId) return false;
+      if (res?.active) {
+        if (Array.isArray(res.items)) state.insertItems = res.items;
+        else if (!state.insertItems.includes(text)) state.insertItems = [...state.insertItems, text];
+        clearDraft();
+        toast('已作为插话发送，AI 会立即处理。', 'info', 2500);
+        return true;
+      }
+      if (Array.isArray(res?.items)) state.insertItems = res.items;
+      clearDraft();
+      toast('当前回复已结束，立即发送这条消息。', 'info', 2000);
+      await send(text, { fromInterject: true });
       return true;
     } catch (e) {
       toastErr(e, '插话失败');
@@ -468,19 +511,21 @@ export function useChatStore() {
     ensurePeerStream();
     const [ps, cs] = await Promise.all([aiApi.getProjects(), aiApi.getChats({ lean: 1 })]);
     let pinnedSet = new Set();
+    let projectPinnedSet = new Set();
     try {
       pinnedSet = new Set(JSON.parse(localStorage.getItem('nu_pinned_chats') || '[]'));
+      projectPinnedSet = new Set(JSON.parse(localStorage.getItem('nu_pinned_projects') || '[]'));
     } catch { /* ignore */ }
     // open 按折叠清单算，**不再写死 true**：以前每发一条消息（chat 帧 → refreshTree）
     // 就把用户折叠好的项目全展开回来（第七十四轮 ③）
     state.projects = (ps || []).map((p) => ({
       ...p,
       open: !isCollapsed('p', p.id),
-      pinned: !!(p.pinned || pinnedSet.has(p.id)),
+      pinned: !!(Number(p.pinned) || projectPinnedSet.has(p.id)),
     }));
     state.chats = (cs || []).map((c) => ({
       ...c,
-      pinned: !!(c.pinned || pinnedSet.has(c.id)),
+      pinned: !!(Number(c.pinned) || pinnedSet.has(c.id)),
     }));
     for (const p of state.projects) {
       p.chats = state.chats.filter((c) => c.project_id === p.id);
@@ -872,15 +917,35 @@ export function useChatStore() {
   }
 
   async function pinChat(id, pinned) {
+    const on = !!pinned;
+    let stored = true;
     try {
-      await aiApi.updateChatSettings(id, { pinned: pinned ? 1 : 0 });
-    } catch { /* 后端无字段时用本地固定 */ }
+      await aiApi.updateChatSettings(id, { pinned: on ? 1 : 0 });
+    } catch { stored = false; /* 后端无字段时用本地固定 */ }
     const c = state.chats.find((x) => x.id === id);
-    if (c) c.pinned = pinned ? 1 : 0;
+    if (c) c.pinned = on ? 1 : 0;
     try {
       const key = 'nu_pinned_chats';
       const set = new Set(JSON.parse(localStorage.getItem(key) || '[]'));
-      if (pinned) set.add(id);
+      if (!stored && on) set.add(id);
+      else set.delete(id);
+      localStorage.setItem(key, JSON.stringify([...set]));
+    } catch { /* ignore */ }
+    await refreshTree();
+  }
+
+  async function pinProject(id, pinned) {
+    const on = !!pinned;
+    const p = state.projects.find((x) => x.id === id);
+    if (p) p.pinned = on ? 1 : 0;
+    let stored = true;
+    try {
+      await aiApi.pinProject(id, on ? 1 : 0);
+    } catch { stored = false; /* 后端无字段时退到本地固定，refreshTree 合并本地清单 */ }
+    try {
+      const key = 'nu_pinned_projects';
+      const set = new Set(JSON.parse(localStorage.getItem(key) || '[]'));
+      if (!stored && on) set.add(id);
       else set.delete(id);
       localStorage.setItem(key, JSON.stringify([...set]));
     } catch { /* ignore */ }
@@ -1338,6 +1403,7 @@ export function useChatStore() {
       soundDone();
       if (!reply.errorText && !evt.cancelled) void notifyHidden('KHarness 任务已结束', '本轮回复已完成，点击返回 KHarness。');
       reply.latency_ms = evt.latency_ms || 0;
+      reply.work_ms = evt.latency_ms || 0;
       // 回合收尾的这几格（延迟 / 首字 / 平均速度 / 用量 / 任务 / 运行命令）都是「屏幕上这一场」的，
       // 后台那条流跑完不许把它们换掉 —— 换了他就会看到「百分比压完不降」「速度突然变成别条会话的」
       const fin = here();
@@ -1911,6 +1977,21 @@ export function useChatStore() {
     else await refreshSidecar(state.chatId);
   }
 
+  /** 整体保存插话列表（编辑内容、上下调整顺序、新增/删除后以服务端回执为准） */
+  async function replaceInserts(items) {
+    if (!state.chatId) { toast('先选择会话', 'warn'); return false; }
+    const list = (Array.isArray(items) ? items : []).map((x) => String(x ?? '').trim()).filter(Boolean);
+    try {
+      const d = await aiApi.setInserts(state.chatId, list);
+      if (d && Array.isArray(d.items)) state.insertItems = d.items;
+      else await refreshSidecar(state.chatId);
+      return true;
+    } catch (e) {
+      toastErr(e, '保存插话失败');
+      return false;
+    }
+  }
+
   async function saveSkills(loaded) {
     if (!state.chatId) {
       toast('请先选择或新建会话', 'warn');
@@ -2275,6 +2356,7 @@ export function useChatStore() {
     removeChat,
     renameChat,
     pinChat,
+    pinProject,
     openInExplorer,
     send,
     stop,
@@ -2282,6 +2364,7 @@ export function useChatStore() {
     updateQueued,
     moveQueued,
     interjectQueued,
+    interjectDraft,
     // SSE 事件分发器：正常只有 send() 内部在调，导出是为了给测试直接灌事件序列
     // （#243 那条「思考被 note 切成两段」只能从这一层验）
     handleEvent,
@@ -2300,6 +2383,7 @@ export function useChatStore() {
     addInsert,
     clearInserts,
     removeInsert,
+    replaceInserts,
     saveSkills,
     setCwd,
     pressChat,

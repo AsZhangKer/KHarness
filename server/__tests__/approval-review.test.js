@@ -187,6 +187,10 @@ it('严格自动审批：目录仍用脱敏指令+目录名裁决，拒绝/异�
   expect(input.directory).toBe('model-approved');
   expect(input.request).toContain('***REDACTED***');
   expect(input.request).not.toContain('fixture-secret-key');
+  expect(input).toMatchObject({ tool: 'create_dir', args: { path: 'model-approved' } });
+  expect(input.called_at).toMatch(/^\d{4}-\d\d-\d\dT/);
+  expect(typeof input.called_at_local).toBe('string');
+  expect(reviewCalls[0].messages[0].content).toContain('called_at');
 
   const denied = await run('create_dir', { path: 'model-rejected' }, '{"decision":"reject"}', String(reviewerId), { level: 'strict' });
   expect(denied.find(e => e.t === 'tool_result')?.error).toContain('审批模型拒绝');
@@ -210,6 +214,10 @@ it('严格自动审批：普通命令由模型批准或拒绝，不明确/缺模
   expect(payload).toMatchObject({ autoLevel: 'strict', tool: 'run_command' });
   expect(payload.args.command).toContain('AUTO_APPROVED_OK');
   expect(payload.request).toContain('***REDACTED***');
+  expect(payload.called_at).toMatch(/^\d{4}-\d\d-\d\dT/);
+  expect(typeof payload.called_at_local).toBe('string');
+  expect(reviewCalls[0].messages[0].content).toContain('tool is the exact tool name awaiting approval');
+  expect(reviewCalls[0].messages[0].content).toContain('called_at');
   expect(JSON.stringify(payload)).not.toContain('fixture-secret-key');
 
   const denied = await run('run_command', { command: 'echo SHOULD_NOT_RUN' }, '{"decision":"reject"}', String(reviewerId), { level: 'strict' });
@@ -288,14 +296,13 @@ it('自动免除审批：数据库只读查询和终止进程交给模型裁决�
   expect(lower.find(e => e.t === 'approval')).toMatchObject({ target: null, level: 'red', mode: 'auto' });
   expect(reviewCalls).toEqual([]);
 
-  const bgApproved = await run('background_kill', { handle: 'bg-fixture-missing' }, '{"decision":"approve"}', String(reviewerId), { level: 'fullsend' });
-  expect(bgApproved.some(e => e.t === 'approval')).toBe(false);
-  expect(reviewCalls).toHaveLength(1);
-  expect(reviewInput(reviewCalls[0])).toMatchObject({ autoLevel: 'fullsend', tool: 'background_kill' });
-  expect(bgApproved.find(e => e.t === 'tool_result')?.error).toBeTruthy(); // 假 handle 执行失败，但确实已获批执行
-
-  const bgDenied = await run('background_kill', { handle: 'bg-fixture-missing' }, '{"decision":"reject"}', String(reviewerId), { level: 'fullsend' });
-  expect(bgDenied.find(e => e.t === 'tool_result')?.error).toContain('审批模型拒绝终止该后台任务');
+  for (const level of ['default', 'fullsend']) {
+    const bg = await run('background_kill', { handle: 'bg-fixture-missing' }, '{"decision":"approve"}', String(reviewerId), { level });
+    expect(bg.some(e => e.t === 'approval')).toBe(false);
+    expect(bg.some(e => e.t === 'cmd_running')).toBe(false);
+    expect(reviewCalls).toEqual([]);
+    expect(bg.find(e => e.t === 'tool_result')?.error).toContain('background_kill');
+  }
 
   const kill = await run('run_command', { command: 'taskkill.exe /F /IM kh-nonexistent-fixture-12345.exe' }, '{"decision":"approve"}', String(reviewerId), { level: 'fullsend' });
   expect(kill.some(e => e.t === 'approval')).toBe(false);
@@ -315,4 +322,15 @@ it('自动免除审批：数据库只读查询和终止进程交给模型裁决�
   expect(selfKill.find(e => e.t === 'tool_result')?.error).toContain('已拒绝');
   expect(selfKill.some(e => e.t === 'approval' || e.t === 'cmd_running')).toBe(false);
   expect(reviewCalls).toEqual([]);
+});
+
+it('background_kill 与 agent_kill 不因名称含 kill 被当成 taskkill 要求审批', async () => {
+  for (const mode of ['strict', 'default', 'auto', 'exempt', 'fullsend']) {
+    updateSetting('approval_mode', mode);
+    for (const level of ['strict', 'default', 'exempt', 'fullsend']) {
+      setAutoLevel(level);
+      expect(decideApproval2(null, 'background_kill', { handle: 'bg-x' }, cwd, null, false)).toMatchObject({ need: false });
+      expect(decideApproval2(null, 'agent_kill', { agent_id: 'sa-x' }, cwd, null, false)).toMatchObject({ need: false });
+    }
+  }
 });

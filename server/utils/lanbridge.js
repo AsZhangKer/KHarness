@@ -28,6 +28,13 @@ const DISCOVERY_PORT = 37020;
 const DEFAULT_TCP_PORT = 45678;
 const MAX_FRAME = 8 * 1024 * 1024;
 const HELLO_TIMEOUT_MS = 10 * 1000;
+const PAIR_CONFIRM_TIMEOUT_MS = 2 * 60 * 1000;
+
+function safeEqual(a, b) {
+  const left = Buffer.from(String(a ?? ''), 'utf8');
+  const right = Buffer.from(String(b ?? ''), 'utf8');
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
+}
 
 // ---------- 配对身份（存 settings 表，重启不丢） ----------
 function readPair() {
@@ -52,6 +59,7 @@ function ensureSid() {
   return p;
 }
 function resetPairing() {
+  clearPendingPair('pairing_reset');
   const p = { sid: ensureSid().sid, pairedCid: '', token: '' };
   savePair(p);
   return p;
@@ -119,7 +127,30 @@ function frameReadAll(sock, onFrame) {
 let server = null;
 let broadcaster = null;
 let session = null;      // 当前已配对的手机连接
+let pendingPair = null;  // 等待桌面端确认的新手机配对请求
 let seqCounter = 0;
+
+function clearPendingPair(reason = '') {
+  const pending = pendingPair;
+  if (!pending) return null;
+  pendingPair = null;
+  clearTimeout(pending.timer);
+  if (pending.sock && !pending.sock.destroyed) {
+    if (reason) {
+      try { frameWrite(pending.sock, { type: 'hello_ack', ok: false, error: reason }); } catch (e) { /* 已断开 */ }
+    }
+    try { pending.sock.destroy(); } catch (e) { /* 已断开 */ }
+  }
+  return pending;
+}
+
+/** 桌面端确认或拒绝一台新手机的配对请求。 */
+function decidePairing(id, accept) {
+  const pending = pendingPair;
+  if (!pending) return { ok: false, accepted: false, error: '当前没有等待确认的新设备' };
+  if (id && String(pending.id) !== String(id)) return { ok: false, accepted: false, error: '这条配对请求已失效' };
+  return accept ? pending.approve() : pending.reject();
+}
 const pendingReplies = new Map();   // seq -> { resolve, timer, kind }
 // seq -> 调用方上下文（如 { kind:'question', id }）。
 // 手机端 reply 的载荷只有 { answered, answer } / { ok } 这类业务字段，
@@ -156,6 +187,7 @@ function discoveryPayload() {
 
 function startBroadcaster() {
   if (broadcaster) return;
+  if (process.env.KH_LANBRIDGE_NO_BROADCAST === '1') return;
   const send = () => {
     const bytes = Buffer.from(discoveryPayload(), 'utf8');
     // 手机端 DiscoveryListener 是 joinGroup(239.255.42.99) 收**组播**，
@@ -283,6 +315,10 @@ function handleClient(sock) {
   let helloTimer = setTimeout(() => { if (!handshook) sock.destroy(); }, HELLO_TIMEOUT_MS);
   // 连接一断，把它名下还在跑的隧道请求全部掐掉（否则上游 SSE 会一直挂着写完）
   sock.on('close', () => {
+    if (pendingPair && pendingPair.sock === sock) {
+      clearTimeout(pendingPair.timer);
+      pendingPair = null;
+    }
     for (const [id, req] of [...tunnels.entries()]) {
       try { req.destroy(); } catch (e) { /* 已经结束 */ }
       tunnels.delete(id);
@@ -294,10 +330,8 @@ function handleClient(sock) {
     if (type === 'hello') {
       clearTimeout(helloTimer);
       const p = ensureSid();
-      // 调试：打印手机 hello 与后端配对状态，定位 cid_mismatch 根因
-      console.log('[lanbridge] hello: 手机=' + JSON.stringify({ sid: msg.sid, cid: msg.cid, token: msg.token }) + ' 后端=' + JSON.stringify({ sid: p.sid, pairedCid: p.pairedCid, token: p.token }));
-      // 校验 sid
-      if (String(msg.sid || '') !== p.sid) {
+      console.log('[lanbridge] 收到手机 hello' + (p.pairedCid ? '（已配对设备）' : '（新设备，等待桌面确认）'));
+      if (!safeEqual(msg.sid, p.sid)) {
         frameWrite(sock, { type: 'hello_ack', ok: false, error: 'sid_mismatch' });
         sock.destroy(); return;
       }
@@ -307,14 +341,59 @@ function handleClient(sock) {
         frameWrite(sock, { type: 'hello_ack', ok: false, error: 'missing_cid' });
         sock.destroy(); return;
       }
-      // 配对校验
+      // 配对校验：首次连接不再静默认下，等桌面端确认后才绑定 cid + token。
       if (!p.pairedCid) {
-        // 首次绑定
-        p.pairedCid = cid; p.token = token; savePair(p);
-      } else if (p.pairedCid !== cid) {
+        if (pendingPair) {
+          frameWrite(sock, { type: 'hello_ack', ok: false, error: 'pairing_busy' });
+          sock.destroy(); return;
+        }
+        const pairId = crypto.randomBytes(6).toString('hex');
+        const finish = (accept) => {
+          if (!pendingPair || pendingPair.id !== pairId) {
+            return { ok: false, accepted: false, error: '这条配对请求已失效' };
+          }
+          const pending = pendingPair;
+          pendingPair = null;
+          clearTimeout(pending.timer);
+          if (!accept) {
+            try { frameWrite(sock, { type: 'hello_ack', ok: false, error: 'pairing_denied' }); } catch (e) { /* 已断开 */ }
+            try { sock.destroy(); } catch (e) { /* 已断开 */ }
+            emitState();
+            return { ok: true, accepted: false };
+          }
+          const latest = ensureSid();
+          latest.pairedCid = cid;
+          latest.token = token;
+          savePair(latest);
+          handshook = true;
+          frameWrite(sock, { type: 'hello_ack', ok: true, session: crypto.randomBytes(8).toString('hex') });
+          if (session && session !== sock) { try { session.destroy(); } catch (e) {} }
+          session = sock;
+          emitState();
+          flushOffline();
+          return { ok: true, accepted: true };
+        };
+        const timer = setTimeout(() => {
+          if (!pendingPair || pendingPair.id !== pairId) return;
+          pendingPair = null;
+          try { frameWrite(sock, { type: 'hello_ack', ok: false, error: 'pairing_timeout' }); } catch (e) { /* 已断开 */ }
+          try { sock.destroy(); } catch (e) { /* 已断开 */ }
+          emitState();
+        }, PAIR_CONFIRM_TIMEOUT_MS);
+        if (timer.unref) timer.unref();
+        pendingPair = {
+          id: pairId, cid, remote, sock, timer, createdAt: Date.now(),
+          approve: () => finish(true),
+          reject: () => finish(false),
+        };
+        emitState();
+        return;
+      }
+      if (!safeEqual(p.pairedCid, cid)) {
         frameWrite(sock, { type: 'hello_ack', ok: false, error: 'cid_mismatch' });
         sock.destroy(); return;
-      } else if (p.token !== token) {
+      }
+      if (!safeEqual(p.token, token)) {
         frameWrite(sock, { type: 'hello_ack', ok: false, error: 'bad_token' });
         sock.destroy(); return;
       }
@@ -334,8 +413,7 @@ function handleClient(sock) {
       // 先按 seq 认领上下文：手机回复不带 kind/id，只有 seq 能对上号
       const ctx = seqContexts.get(seq) || null;
       if (ctx) seqContexts.delete(seq);
-      // 调试：原样打印手机回的 reply，确认 payload 结构（手机端与后端协议是否一致）
-      console.log('[lanbridge] 手机 reply:', JSON.stringify({ seq, payload: msg.payload || {} }));
+      console.log('[lanbridge] 收到手机 reply seq=' + seq);
       if (pend) {
         pendingReplies.delete(seq);
         if (pend.timer) clearTimeout(pend.timer);
@@ -388,6 +466,7 @@ function stopServer() {
     server = null;
   }
   if (session) { try { session.destroy(); } catch (e) {} session = null; }
+  clearPendingPair('bridge_closed');
   for (const [, pend] of pendingReplies) {
     if (pend.timer) clearTimeout(pend.timer);
     pend.resolve({ error: 'bridge_closed' });
@@ -532,11 +611,22 @@ function onReply(fn) {
   return () => replyListeners.delete(fn);
 }
 function status() {
-  return { running: !!server, connected: !!session, enabled: enabled(), sid: ensureSid().sid };
+  return {
+    running: !!server,
+    connected: !!session,
+    enabled: enabled(),
+    sid: ensureSid().sid,
+    pairing_pending: pendingPair ? {
+      id: pendingPair.id,
+      cid: String(pendingPair.cid || '').slice(0, 8),
+      remote: pendingPair.remote || '',
+      expires_in_ms: Math.max(0, PAIR_CONFIRM_TIMEOUT_MS - (Date.now() - pendingPair.createdAt)),
+    } : null,
+  };
 }
 
 module.exports = {
-  sync, push, pushAndWait, status, subscribe, onReply, resetPairing,
+  sync, push, pushAndWait, status, subscribe, onReply, resetPairing, decidePairing,
   enabled, tcpPort, DEFAULT_TCP_PORT, dropQueued, queuedCount,
   // 给自测用：隧道白名单与帧常量（不给运行时用）
   _internal: { tunnelAllowed, TUNNEL_METHODS, TUNNEL_PREFIXES },

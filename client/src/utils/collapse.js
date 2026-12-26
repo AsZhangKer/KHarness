@@ -7,7 +7,8 @@
  * 另一半原因是 chatStore.refreshTree 每轮都直接写 open:true —— 发一条消息就全展开回来）。
  * 存折叠清单没有这个歧义，清单本身也短。
  *
- * 键前缀：p = 项目（含远程主机下面的远端项目，都是 projects 表的行），h = 远程连接。
+ * 键前缀：p = 项目（含远程主机下面的远端项目，都是 projects 表的行），h = 远程连接，
+ * cats = 左栏大类（项目 / 远程连接 / 自由会话）折叠清单。
  */
 const KEY = 'kh.rail_collapsed';
 
@@ -31,7 +32,50 @@ export function setCollapsed(kind, id, on) {
   const set = readSet();
   if (on) set.add(key);
   else set.delete(key);
+  writeSet(set);
+}
+
+function writeSet(set) {
   try {
     localStorage.setItem(KEY, JSON.stringify([...set]));
   } catch { /* 存不上也只是这次不记，不该打断界面 */ }
+}
+
+const CAT_NAMES = ['projects', 'hosts', 'free'];
+/**
+ * 左栏大类折叠状态：和项目/连接共用同一份折叠清单。
+ * 旧版单独存在 kh.rail.cats（只存布尔值，没被页面切换/重启冲掉才怪）；这里首次读取时兼容迁移。
+ */
+export function loadRailCats(legacyKey = 'kh.rail.cats') {
+  const set = readSet();
+  if (set.has('cats')) {
+    return {
+      projects: !set.has('cat:projects'),
+      hosts: !set.has('cat:hosts'),
+      free: !set.has('cat:free'),
+    };
+  }
+  try {
+    const raw = JSON.parse(localStorage.getItem(legacyKey) || 'null');
+    if (raw && typeof raw === 'object') {
+      const migrated = {
+        projects: raw.projects !== false,
+        hosts: raw.hosts !== false,
+        free: raw.free !== false,
+      };
+      saveRailCats(migrated);
+      return migrated;
+    }
+  } catch { /* 旧格式坏了就用默认展开 */ }
+  return { projects: true, hosts: true, free: true };
+}
+
+export function saveRailCats(cats) {
+  const set = readSet();
+  for (const name of CAT_NAMES) {
+    if (cats && cats[name] === false) set.add(`cat:${name}`);
+    else set.delete(`cat:${name}`);
+  }
+  set.add('cats');
+  writeSet(set);
 }

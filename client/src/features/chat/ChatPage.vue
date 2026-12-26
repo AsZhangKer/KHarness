@@ -5,6 +5,7 @@
     :class="{ immersive, dragging, 'drawer-layout': drawers, 'resizing-panel': panelDrag, 'rail-open': railOpen, 'dock-open': dockOpen }"
     :style="railStyle"
     @click="menu = null; titleMenu = false"
+    @contextmenu="onChatContextMenu"
     @dragenter.prevent="onDragEnter"
     @dragover.prevent="onDragOver"
     @dragleave.prevent="onDragLeave"
@@ -59,7 +60,7 @@
             <i class="fas fa-ellipsis"></i>
           </button>
           <div v-if="titleMenu" class="title-menu" @click.stop>
-            <button type="button" @click="menuPinCurrent"><i class="fas fa-thumbtack"></i> 置顶对话</button>
+            <button type="button" @click="menuPinCurrent"><i class="fas fa-thumbtack"></i> {{ store.activeChat.value?.pinned ? '取消置顶' : '置顶对话' }}</button>
             <button type="button" @click="menuRenameCurrent"><i class="fas fa-pen"></i> 重命名对话</button>
             <button type="button" @click="openContext('share')"><i class="fas fa-file-export"></i> 导出脱敏 Markdown…</button>
             <button type="button" @click="openContext('full')"><i class="fas fa-arrows-rotate"></i> 上下文导入 / 导出…</button>
@@ -143,9 +144,26 @@
         </div>
       </header>
 
-      <div class="stream-wrap">
-        <JumpRail :messages="store.state.messages" @goto="gotoMsg" />
-        <div ref="streamEl" class="stream" :class="{ 'follow-bottom': pinnedToBottom }" @scroll.passive="onStreamScroll" @wheel.passive="onStreamWheel" @load.capture="onStreamImageSettled" @error.capture="onStreamImageSettled">
+      <div
+        class="stream-wrap"
+        @click.capture="onStreamClickCapture"
+        @pointerdown="onStreamPointerDown"
+      >
+        <div v-if="multiSelect.active" class="multi-bar" title="点按消息或拖动框选；右键也可以转发或退出">
+          <i class="fas fa-list-check" aria-hidden="true"></i>
+          <span>已选 {{ multiSelect.selected.length }} 轮</span>
+          <button class="k-btn sm" type="button" :disabled="!multiSelect.selected.length" @click="openForward">转发</button>
+          <button class="k-btn sm ghost" type="button" @click="abandonMultiSelect">放弃</button>
+        </div>
+        <div v-if="marqueeRect" class="marquee-box" :style="marqueeStyle" aria-hidden="true"></div>
+        <JumpRail
+          :messages="store.state.messages"
+          :turns="locatorTurns"
+          :scale="uiPrefs.state.locatorLength / 100"
+          :reset-key="store.state.chatId || ''"
+          @goto="gotoMsg"
+        />
+        <div ref="streamEl" class="stream" :class="{ 'follow-bottom': pinnedToBottom, 'multi-selecting': multiSelect.active }" @scroll.passive="onStreamScroll" @wheel.passive="onStreamWheel" @load.capture="onStreamImageSettled" @error.capture="onStreamImageSettled">
         <div v-if="store.state.loading && !store.state.messages.length" class="empty">
           <div class="loading-row"><BusyIcon :size="13" /> 正在载入会话…</div>
         </div>
@@ -196,6 +214,7 @@
             :steps="m.steps"
             :timeline="m.timeline"
             :usage="m.usage"
+            :work-ms="m.work_ms || m.latency_ms || 0"
             :turn-context="m.turn_context"
             :model_name="m.model_name"
             :speaker="m.speaker"
@@ -206,7 +225,11 @@
             :loading-steps="loadingStepsIds.has(m.id)"
             :busy="store.state.busy && i === visibleMessages.length - 1"
             :can-retract="m.role === 'user' && !!m.id && store.state.chatId"
-            :class="{ 'trace-flash': m.id && m.id === flashMsgId }"
+            :data-round-index="messageRounds.get(m) ?? null"
+            :class="{
+              'trace-flash': m.id && m.id === flashMsgId,
+              'multi-selected': multiSelect.active && messageRounds.has(m) && multiSelect.selected.includes(messageRounds.get(m)),
+            }"
             @undo="onUndo"
             @retract="onRetract"
             @revert-from="onRevertFrom"
@@ -229,11 +252,13 @@
       </div>
 
       <div v-if="store.state.insertItems.length || store.state.loadedSkills.length" class="safe-strip">
-        <span v-if="store.state.insertItems.length" class="chip" title="下一次工具返回结果时插入">
-          <i class="fas fa-arrow-down-to-line"></i>
-          待注入 {{ store.state.insertItems.length }} 条
-          <button type="button" class="x" @click="store.clearInserts">×</button>
-        </span>
+        <InsertQueue
+          v-if="store.state.insertItems.length"
+          :items="store.state.insertItems"
+          @set-items="store.replaceInserts"
+          @remove="store.removeInsert"
+          @clear="store.clearInserts"
+        />
         <span v-if="store.state.loadedSkills.length" class="chip">
           <i class="fas fa-book-open"></i>
           已加载 {{ store.state.loadedSkills.length }} 个 skills
@@ -293,7 +318,9 @@
         :approval-explicit="store.state.approvalExplicit"
         :skills="skillList"
         :plan-mode="store.state.planMode"
-        :approvals="store.currentApprovals.value"
+        :queue-shortcut="uiPrefs.state.busyQueueShortcut"
+        :interject-shortcut="uiPrefs.state.busyQueueShortcut === 'enter' ? 'ctrl-enter' : 'enter'"
+        :approvals="composerApprovals"
         :question="store.currentQuestion.value"
         :queue-length="store.queued.value.length"
         :queue-items="store.queued.value"
@@ -305,6 +332,7 @@
         :first-token-ms="store.state.firstTokenMs"
         :tok-per-sec="store.state.tokPerSec"
         @send="onSend"
+        @interject="onInterject"
         @stop="store.stop"
         @cycle-model="cycleModel"
         @cycle-approval="cycleApproval"
@@ -312,6 +340,7 @@
         @set-approval="setApproval"
         @set-thinking="setThinking"
         @approve="onApprove"
+        @review-approval="onReviewApproval"
         @answer="onAnswer"
         :attachments="attachments"
         @upload="onUpload"
@@ -382,7 +411,16 @@
          浏览器被独立成另一扇窗口时这一列整个不要 —— 侧栏留一条空壳既挡地方，
          又会和那扇窗抢同一个视图（AI 一动手它就自己弹开）。 -->
     <RemoteFiles v-if="activeRemoteHost" :key="activeRemoteHost.id" :host="activeRemoteHost" :cwd="store.state.cwd" />
-    <BrowserPanel v-else-if="!browserStore.state.detached" />
+    <template v-else-if="!browserStore.state.detached">
+      <div
+        v-if="browserStore.state.supported && browserStore.state.open"
+        class="resizer browser-resizer"
+        title="拖动调宽浏览器（双击恢复默认宽度）"
+        @pointerdown.prevent="startBrowserDrag($event)"
+        @dblclick.prevent="browserStore.resetWidth()"
+      ></div>
+      <div ref="browserHostSlot" class="browser-host-slot"></div>
+    </template>
 
     <!-- 模型选择 -->
     <ModelPicker
@@ -597,8 +635,63 @@
       </template>
     </KModal>
 
+    <!-- 转发：选择目标会话；只把生成的 @ 引用填入对方输入框，不自动发送 -->
+    <KModal :open="forwardOpen" title="转发到会话" width="520px" tall @close="forwardOpen = false">
+      <div class="forward-modal">
+        <p class="muted">
+          已选 {{ multiSelect.selected.length }} 轮，引用为 <code>{{ formatRoundSelection(multiSelect.selected) ? `:${formatRoundSelection(multiSelect.selected)}` : '—' }}</code>。
+          点下方按钮只填入目标会话，不发送消息。
+        </p>
+        <input
+          v-model="forwardQ"
+          class="k-input forward-q"
+          type="search"
+          placeholder="搜索会话名称、项目或 UUID"
+          @keydown.esc.stop="forwardOpen = false"
+        />
+        <div class="forward-list">
+          <button
+            v-for="c in forwardChoices"
+            :key="c.id"
+            type="button"
+            class="forward-row"
+            :class="{ on: forwardTarget === c.id }"
+            @click="forwardTarget = c.id"
+          >
+            <i class="fas fa-comments" aria-hidden="true"></i>
+            <span class="name">{{ forwardLabel(c) }}</span>
+            <small class="muted">{{ String(c.uuid || '').slice(0, 8) }}</small>
+            <i v-if="forwardTarget === c.id" class="fas fa-check" aria-hidden="true"></i>
+          </button>
+          <div v-if="!forwardChoices.length" class="forward-empty">
+            {{ forwardQ.trim() ? '没有匹配的会话' : '暂无其他会话' }}
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <KButton variant="ghost" size="sm" @click="forwardOpen = false">取消</KButton>
+        <KButton variant="primary" size="sm" :disabled="!forwardTarget" @click="sendForward">发送</KButton>
+      </template>
+    </KModal>
+
     <!-- SSH 连接：新建 / 编辑 / 测试 -->
     <RemoteHostModal :open="hostModal" :host="hostEditing" @close="hostModal = false" />
+
+    <!-- 新手机首次连接审批桥：桌面端确认后才绑定 -->
+    <KModal :open="!!lanbridgePairing" title="允许这台手机连接？" width="440px" @close="decideLanbridgePair(false)">
+      <div class="lanbridge-pair">
+        <p>一台新设备请求连接手机审批桥。</p>
+        <dl>
+          <dt>设备标识</dt><dd class="mono">{{ lanbridgePairing?.cid || '—' }}</dd>
+          <dt>来源地址</dt><dd class="mono">{{ lanbridgePairing?.remote || '—' }}</dd>
+        </dl>
+        <p class="muted">只在你正用这台手机连接时允许。其他设备的请求点拒绝。</p>
+      </div>
+      <template #footer>
+        <KButton variant="ghost" size="sm" :disabled="lanbridgePairBusy" @click="decideLanbridgePair(false)">拒绝</KButton>
+        <KButton variant="primary" size="sm" :disabled="lanbridgePairBusy" @click="decideLanbridgePair(true)">允许连接</KButton>
+      </template>
+    </KModal>
 
     <!-- 首次启动选 Shell -->
     <KModal :open="shellOpen" title="选择命令执行用的 Shell" width="480px" tall @close="skipShell">
@@ -620,6 +713,8 @@
         <KButton variant="ghost" size="sm" @click="skipShell">先用系统默认</KButton>
       </template>
     </KModal>
+
+    <ChatSearchModal v-model:open="historySearchOpen" @select="openSearchResult" />
 
     <ContextDialog
       :open="!!ctxDialog"
@@ -647,13 +742,20 @@
       @contextmenu.prevent="menu = null"
     >
       <template v-if="menu.kind === 'chat'">
-        <!-- 固定会话只对自由会话开：项目下的会话本来就钉在项目里，那颗键在他看来越多越乱（第七十七轮） -->
-        <button v-if="!menu.item.project_id" type="button" @click="menuPin"><i class="fas fa-thumbtack"></i> {{ menu.item.pinned ? '取消固定' : '固定会话' }}</button>
+        <button type="button" @click="menuPin"><i class="fas fa-thumbtack"></i> {{ menu.item.pinned ? '取消置顶' : '置顶会话' }}</button>
+        <button type="button" @click="menuCopyId"><i class="fas fa-copy"></i> 复制会话ID</button>
         <button type="button" @click="menuRename">重命名</button>
         <!-- 自由会话才有独立的目录出口；项目会话的目录锁在项目根内，那条走 /dir -->
         <button v-if="!menu.item.project_id" type="button" @click="menuSetCwd"><i class="fas fa-folder-open"></i> 设置工作目录</button>
         <button type="button" @click="menuCopyName">复制会话名</button>
         <button type="button" class="danger" @click="onRemoveChat(menu.item); menu = null">删除会话</button>
+      </template>
+      <template v-else-if="menu.kind === 'stream'">
+        <template v-if="multiSelect.active">
+          <button type="button" @click="abandonMultiSelect"><i class="fas fa-xmark"></i> 放弃</button>
+          <button type="button" :disabled="!multiSelect.selected.length" @click="openForward"><i class="fas fa-share"></i> 转发</button>
+        </template>
+        <button v-else type="button" @click="startMultiSelect"><i class="fas fa-list-check"></i> 多选</button>
       </template>
       <!-- 远程连接：测试 / 编辑 / 在其下建项目 / 级联删除 -->
       <template v-else-if="menu.kind === 'host'">
@@ -664,6 +766,7 @@
         <button type="button" class="danger" @click="onRemoveHost(menu.item); menu = null">删除连接</button>
       </template>
       <template v-else>
+        <button type="button" @click="menuPinProject"><i class="fas fa-thumbtack"></i> {{ menu.item.pinned ? '取消置顶' : '置顶项目' }}</button>
         <button type="button" @click="menuNewChatIn">在项目中新建会话</button>
         <button type="button" @click="menuEditProject"><i class="fas fa-pen"></i> 编辑项目</button>
         <button type="button" @click="menuEditPrompt"><i class="fas fa-file-lines"></i> 编辑系统提示词</button>
@@ -686,7 +789,7 @@
 <script setup>
 import { droppedFileKind, pathMention } from '../../utils/dropped-files';
 import { MAX_PASTE_BYTES, MAX_PASTE_FILES, PASTE_ONLY } from '../../utils/paste-documents';
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useChatStore } from './chatStore';
 import { aiApi, settingsApi } from '../../api';
@@ -711,7 +814,7 @@ import { PANEL_WIDTHS, panelWidth, panelDrawers } from './chat-layout';
 import ChatMessage from './ChatMessage.vue';
 import ChatComposer from './ChatComposer.vue';
 import ChatDock from './ChatDock.vue';
-import BrowserPanel from './BrowserPanel.vue';
+import { setBrowserHost } from './browser-host';
 import SubagentStepsModal from './SubagentStepsModal.vue';
 import HistoryReviewModal from './HistoryReviewModal.vue';
 
@@ -754,9 +857,16 @@ import TerminalDock from './TerminalDock.vue';
 import { remoteStore } from './remoteStore';
 import { sidebarStore as sb } from './sidebarStore';
 import JumpRail from '../../components/chat/JumpRail.vue';
+import { mergeLocatorTurns } from '../../components/chat/jump-turns';
+import InsertQueue from './InsertQueue.vue';
+import ChatSearchModal from './ChatSearchModal.vue';
+import { buildComposerApprovals } from './approval-queue';
+import { uiPrefs } from '../../stores/prefs';
 import BusyIcon from '../../ui/BusyIcon.vue';
 import ModelPicker from './ModelPicker.vue';
 import { mountWhaleWidget } from '../../utils/whaleWidget';
+import { formatRoundSelection, sessionMention } from '../../utils/mentions';
+import { intersectRounds, messageRoundIndexes } from '../../utils/round-selection';
 
 defineOptions({ name: 'ChatPage' });
 
@@ -767,10 +877,13 @@ const streamEl = ref(null);
 const railW = ref(panelWidth('rail', Number(localStorage.getItem('nu_rail_w'))));
 const dockW = ref(panelWidth('dock', Number(localStorage.getItem('nu_dock_w'))));
 const chatLayoutEl = ref(null);
+const browserHostSlot = ref(null);
+watch(browserHostSlot, (el) => setBrowserHost(el), { flush: 'post' });
+onBeforeUnmount(() => setBrowserHost(null));
 const layoutWidth = ref(window.innerWidth);
 const panelDrag = ref('');
 const drawers = computed(() => !panelDrag.value && panelDrawers(layoutWidth.value, browserStore.state.open && !browserStore.state.detached,
-  !!activeRemoteHost.value, railW.value, dockW.value));
+  !!activeRemoteHost.value, railW.value, dockW.value, browserStore.state.width));
 let layoutObserver;
 onMounted(() => {
   if (typeof ResizeObserver === 'undefined' || !chatLayoutEl.value) return;
@@ -1081,6 +1194,45 @@ const railStyle = computed(() => ({
   '--dock-w': `${dockW.value}px`,
 }));
 
+let finishBrowserDrag;
+function startBrowserDrag(ev) {
+  if (ev.button !== 0 || ev.detail > 1 || drawers.value || !ev.isPrimary) return;
+  finishBrowserDrag?.();
+  const handle = ev.currentTarget;
+  const startX = ev.clientX;
+  const from = browserStore.state.width || browserStore.WIDTH_DEFAULT;
+  const pointer = ev.pointerId;
+  panelDrag.value = 'browser';
+  browserStore.setResizing(true);
+  try { handle.setPointerCapture(pointer); } catch { /* window events still cover the DOM */ }
+  let moved = false;
+  const move = e => {
+    if (e.pointerId !== pointer) return;
+    moved = true;
+    const delta = startX - e.clientX;
+    const maxByLayout = Math.max(browserStore.WIDTH_MIN, layoutWidth.value - railW.value - dockW.value - 260);
+    browserStore.setWidth(Math.min(maxByLayout, from + delta));
+  };
+  const end = e => {
+    if (e?.pointerId != null && e.pointerId !== pointer) return;
+    window.removeEventListener('pointermove', move);
+    window.removeEventListener('pointerup', end);
+    window.removeEventListener('pointercancel', end);
+    window.removeEventListener('blur', end);
+    handle.removeEventListener('lostpointercapture', end);
+    panelDrag.value = '';
+    finishBrowserDrag = null;
+    if (moved) browserStore.saveWidth();
+    browserStore.setResizing(false);
+  };
+  finishBrowserDrag = end;
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', end);
+  window.addEventListener('pointercancel', end);
+  window.addEventListener('blur', end);
+  handle.addEventListener('lostpointercapture', end);
+}
+
 let finishPanelDrag;
 const widthRef = which => which === 'rail' ? railW : dockW;
 function savePanelWidth(which) {
@@ -1120,7 +1272,7 @@ function startDrag(which, ev) {
   window.addEventListener('blur', end);
   handle.addEventListener('lostpointercapture', end);
 }
-onUnmounted(() => finishPanelDrag?.());
+onUnmounted(() => { finishPanelDrag?.(); finishBrowserDrag?.(); });
 
 const skillList = ref([]);
 /** 技能选择弹窗的筛选：外部技能一多（~/.agents/skills 常有十几个），19 条不筛就翻不到 */
@@ -1144,24 +1296,49 @@ const history = computed(() => store.historyFromMessages());
 // 开关即存即生效（settingsApi.update → 后端 sync() 立即启停，不用重启）。
 const lanbridgeOn = ref(false);
 const lanbridgeConnected = ref(false);
+const lanbridgePairing = ref(null);
+const lanbridgePairBusy = ref(false);
 async function loadLanbridge() {
   try {
     const st = await settingsApi.lanbridge();
     lanbridgeOn.value = !!st?.enabled;
     lanbridgeConnected.value = !!st?.connected;
+    lanbridgePairing.value = st?.pairing_pending || null;
   } catch { /* 老后端没这条路由：保持关 */ }
 }
 async function toggleLanbridge() {
   lanbridgeOn.value = !lanbridgeOn.value;
   try {
     await settingsApi.update({ lanbridge_enabled: lanbridgeOn.value ? 1 : 0 });
-    toast(lanbridgeOn.value ? '已开启手机审批桥（手机装好 App 后同一局域网自动配对）' : '已关闭手机审批桥', lanbridgeOn.value ? 'success' : 'info', 3000);
+    toast(lanbridgeOn.value ? '手机审批桥已开启，新设备连接时需要你确认' : '手机审批桥已关闭', lanbridgeOn.value ? 'success' : 'info', 3000);
     loadLanbridge();
   } catch (e) {
     lanbridgeOn.value = !lanbridgeOn.value;
     toastErr(e, '切换失败');
   }
 }
+async function decideLanbridgePair(accept) {
+  const pending = lanbridgePairing.value;
+  if (!pending || lanbridgePairBusy.value) return;
+  lanbridgePairBusy.value = true;
+  try {
+    await settingsApi.lanbridgePair(pending.id, accept);
+    lanbridgePairing.value = null;
+    toast(accept ? '已允许这台手机连接' : '已拒绝这台手机', accept ? 'success' : 'info', 2400);
+    await loadLanbridge();
+  } catch (e) {
+    toastErr(e, accept ? '允许配对失败' : '拒绝配对失败');
+  } finally {
+    lanbridgePairBusy.value = false;
+  }
+}
+let lanbridgePollTimer = null;
+onMounted(() => {
+  lanbridgePollTimer = setInterval(() => {
+    if (lanbridgeOn.value && (!lanbridgeConnected.value || lanbridgePairing.value)) loadLanbridge();
+  }, 2000);
+});
+onUnmounted(() => { if (lanbridgePollTimer) clearInterval(lanbridgePollTimer); });
 
 const titleToggles = computed(() => [
   { id: 'agent', label: 'Agent', title: 'Agent', icon: 'fa-screwdriver-wrench', on: store.state.agentMode, toggle: () => store.setModeFlag('agentMode', !store.state.agentMode) },
@@ -1242,8 +1419,75 @@ watch(
   () => scrollBottom()
 );
 
-function gotoMsg(id) {
-  scrollToMsg(id, 3);
+/* 快速定位条的全量轮次索引：首屏只加载最近 32 条消息，不能只拿 store.messages 当全历史。
+   索引接口只回 id + 问答片段；与本地消息合并时本地正文优先，翻到旧轮次点击再懒加载消息。 */
+const locatorHistory = ref([]);
+const locatorHistoryChatId = ref(0);
+let locatorHistorySeq = 0;
+async function loadLocatorHistory(chatId) {
+  const id = Number(chatId) || 0;
+  const seq = ++locatorHistorySeq;
+  if (!id || typeof aiApi.getChatTurns !== 'function') {
+    locatorHistory.value = [];
+    locatorHistoryChatId.value = id;
+    return;
+  }
+  try {
+    const res = await aiApi.getChatTurns(id);
+    if (seq !== locatorHistorySeq) return;
+    locatorHistory.value = Array.isArray(res?.turns) ? res.turns : [];
+    locatorHistoryChatId.value = id;
+  } catch (e) {
+    if (seq !== locatorHistorySeq) return;
+    locatorHistory.value = [];
+    locatorHistoryChatId.value = id;
+  }
+}
+const locatorTurns = computed(() => mergeLocatorTurns(
+  locatorHistoryChatId.value === store.state.chatId ? locatorHistory.value : [],
+  store.state.messages,
+));
+watch(() => [store.state.chatId, store.state.loading], ([id, loading]) => {
+  if (id && !loading) void loadLocatorHistory(id);
+}, { immediate: true });
+
+/** 点击定位点：目标若在首屏 32 条之外，先按需补载更早消息，再滚动高亮。 */
+async function gotoMsg(id) {
+  const target = Number(id);
+  if (!Number.isSafeInteger(target) || target <= 0) return;
+  const chatId = store.state.chatId;
+  if (!chatId) return;
+  let found = store.state.messages.some((m) => Number(m.id) === target);
+  let guard = 0;
+  while (!found && store.state.chatId === chatId && store.state.hasMoreEarlier && guard < 80) {
+    suppressAutoFollow(2500);
+    let n = 0;
+    try { n = await store.loadEarlier(200); } catch { break; }
+    if (!n) break;
+    guard += 1;
+    found = store.state.messages.some((m) => Number(m.id) === target);
+  }
+  if (store.state.chatId !== chatId) return;
+  if (!found) return toast('未找到该消息（可能已撤回或已删除）', 'warn');
+  scrollToMsg(target, 8);
+}
+
+/** Ctrl+F 历史搜索：定位到结果所在会话，必要时补载更早消息，再滚动并高亮目标消息 */
+const historySearchOpen = ref(false);
+async function openSearchResult(r) {
+  historySearchOpen.value = false;
+  const chatId = Number(r?.chat_id);
+  const msgId = Number(r?.message_id ?? r?.id);
+  if (!Number.isSafeInteger(chatId) || chatId < 1 || !Number.isSafeInteger(msgId) || msgId < 1) return;
+  if (Number(store.state.chatId) !== chatId) await openChat(chatId);
+  await nextTick();
+  await gotoMsg(msgId);
+}
+function onFindKey(e) {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+  if (String(e.key || '').toLowerCase() !== 'f') return;
+  e.preventDefault();
+  historySearchOpen.value = true;
 }
 
 /** 高亮靠响应式 class，不能直接往 DOM 上塞 class —— TransitionGroup 会重建元素把它抹掉 */
@@ -1260,7 +1504,7 @@ function scrollToMsg(id, tries = 20) {
     if (el) {
       el.scrollIntoView({ behavior: motionState.on ? 'smooth' : 'instant', block: 'center' });
       flashMsgId.value = id;
-      setTimeout(() => { if (flashMsgId.value === id) flashMsgId.value = null; }, 1800);
+      setTimeout(() => { if (flashMsgId.value === id) flashMsgId.value = null; }, 2600);
       return;
     }
     if (tries <= 0) return toast('未找到该消息（可能已撤回）', 'warn');
@@ -1479,6 +1723,7 @@ function resetChatView() {
   revealed.value = 0;
   dragging.value = false;
   pinnedToBottom.value = true;
+  exitMultiSelect();
   closeDrawers();
 }
 
@@ -1840,6 +2085,261 @@ async function menuDeleteCurrent() {
 }
 
 const menu = ref(null);
+
+/* ---------- 对话轮次多选与转发 ---------- */
+const multiSelect = reactive({ active: false, selected: [] });
+const marqueeRect = ref(null);
+const marqueeStyle = computed(() => {
+  const r = marqueeRect.value;
+  if (!r) return {};
+  return { left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px`, height: `${r.height}px` };
+});
+let marqueeDrag = null;
+let suppressStreamClick = false;
+let suppressClickTimer = 0;
+const forwardOpen = ref(false);
+const forwardQ = ref('');
+const forwardTarget = ref(null);
+
+/** 每条界面消息对应的轮次下标（从新到旧，latest=0）；不在可见轮次中的消息为 null。 */
+const messageRounds = computed(() => {
+  const list = store.state.messages || [];
+  const indexes = messageRoundIndexes(list);
+  const map = new Map();
+  list.forEach((m, i) => { if (indexes[i] != null) map.set(m, indexes[i]); });
+  return map;
+});
+
+function toggleRound(round) {
+  const at = multiSelect.selected.indexOf(round);
+  if (at >= 0) multiSelect.selected.splice(at, 1);
+  else multiSelect.selected.push(round);
+}
+
+function startMultiSelect() {
+  cancelMarquee();
+  multiSelect.active = true;
+  multiSelect.selected.splice(0);
+  menu.value = null;
+}
+
+function exitMultiSelect() {
+  cancelMarquee();
+  multiSelect.active = false;
+  multiSelect.selected.splice(0);
+  forwardOpen.value = false;
+  forwardQ.value = '';
+  forwardTarget.value = null;
+}
+
+function abandonMultiSelect() {
+  exitMultiSelect();
+  menu.value = null;
+}
+
+function onStreamClickCapture(e) {
+  if (!multiSelect.active) return;
+  if (suppressStreamClick) {
+    suppressStreamClick = false;
+    clearTimeout(suppressClickTimer);
+    e.preventDefault();
+    e.stopPropagation();
+    return;
+  }
+  const msgEl = e.target?.closest?.('.msg');
+  if (!msgEl) return;
+  const raw = msgEl.dataset?.roundIndex;
+  if (raw == null || raw === '') return;
+  const round = Number(raw);
+  if (!Number.isInteger(round) || round < 0) return;
+  e.preventDefault();
+  e.stopPropagation();
+  toggleRound(round);
+}
+
+/** 抓到当前所有可见消息在视口中的矩形，供拖动框选命中计算。 */
+function marqueeMessageRects() {
+  return [...document.querySelectorAll('.stream .msg[data-round-index]')].map((el) => {
+    const r = el.getBoundingClientRect();
+    return {
+      round: Number(el.dataset.roundIndex),
+      left: r.left, top: r.top, right: r.right, bottom: r.bottom,
+    };
+  }).filter((x) => Number.isInteger(x.round) && x.round >= 0 && x.right > x.left && x.bottom > x.top);
+}
+
+function marqueeBoxFrom(drag, x, y) {
+  return {
+    left: Math.min(drag.startX, x),
+    top: Math.min(drag.startY, y),
+    right: Math.max(drag.startX, x),
+    bottom: Math.max(drag.startY, y),
+  };
+}
+
+function onStreamPointerDown(e) {
+  if (!multiSelect.active || e.button !== 0 || !e.isPrimary) return;
+  if (e.target?.closest?.('.multi-bar, .ctx-menu')) return;
+  cancelMarquee();
+  marqueeDrag = {
+    pointerId: e.pointerId,
+    startX: e.clientX,
+    startY: e.clientY,
+    baseSelected: [...multiSelect.selected],
+    active: false,
+    messageRects: [],
+  };
+  window.addEventListener('pointermove', onMarqueeMove, { passive: false });
+  window.addEventListener('pointerup', onMarqueeUp);
+  window.addEventListener('pointercancel', onMarqueeCancel);
+}
+
+function onMarqueeMove(e) {
+  const drag = marqueeDrag;
+  if (!drag) return;
+  if (drag.pointerId != null && e.pointerId !== drag.pointerId) return;
+  if (!drag.active) {
+    if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) < 6) return;
+    drag.active = true;
+    drag.messageRects = marqueeMessageRects();
+  }
+  e.preventDefault();
+  const box = marqueeBoxFrom(drag, e.clientX, e.clientY);
+  marqueeRect.value = { left: box.left, top: box.top, width: box.right - box.left, height: box.bottom - box.top };
+  const merged = new Set(drag.baseSelected);
+  for (const round of intersectRounds(drag.messageRects, box)) merged.add(round);
+  multiSelect.selected.splice(0, multiSelect.selected.length, ...[...merged].sort((a, b) => a - b));
+}
+
+function clearMarqueeListeners() {
+  window.removeEventListener('pointermove', onMarqueeMove);
+  window.removeEventListener('pointerup', onMarqueeUp);
+  window.removeEventListener('pointercancel', onMarqueeCancel);
+}
+
+function finishMarquee(activeDrag) {
+  const drag = marqueeDrag;
+  marqueeDrag = null;
+  marqueeRect.value = null;
+  clearMarqueeListeners();
+  if (!drag?.active) return;
+  if (activeDrag) {
+    suppressStreamClick = true;
+    clearTimeout(suppressClickTimer);
+    suppressClickTimer = setTimeout(() => { suppressStreamClick = false; }, 0);
+  }
+}
+
+function cancelMarquee() {
+  if (!marqueeDrag) {
+    marqueeRect.value = null;
+    return;
+  }
+  finishMarquee(false);
+}
+
+function onMarqueeUp(e) {
+  if (!marqueeDrag) return;
+  if (marqueeDrag.pointerId != null && e.pointerId !== marqueeDrag.pointerId) return;
+  finishMarquee(true);
+}
+
+function onMarqueeCancel(e) {
+  if (!marqueeDrag) return;
+  if (marqueeDrag.pointerId != null && e.pointerId !== marqueeDrag.pointerId) return;
+  finishMarquee(false);
+}
+
+function openStreamMenu(x, y) {
+  const width = 190;
+  const height = multiSelect.active ? 110 : 70;
+  menu.value = {
+    kind: 'stream',
+    x: Math.max(8, Math.min(x, window.innerWidth - width - 8)),
+    y: Math.max(8, Math.min(y, window.innerHeight - height - 8)),
+  };
+}
+
+/** 聊天页任意非输入/非已有专属菜单处右键都可触发多选菜单。 */
+function onChatContextMenu(e) {
+  if (e.defaultPrevented) return;
+  const target = e.target;
+  if (target instanceof Element && target.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], .k-modal-root, .ctx-menu')) return;
+  e.preventDefault();
+  openStreamMenu(e.clientX, e.clientY);
+}
+
+function openForward() {
+  menu.value = null;
+  if (!multiSelect.selected.length) return toast('先选中要转发的消息', 'warn');
+  if (!store.state.chatId || !store.activeChat.value?.uuid) return toast('当前会话还没有 UUID，无法生成引用', 'warn');
+  forwardQ.value = '';
+  forwardTarget.value = null;
+  forwardOpen.value = true;
+}
+
+function projectNameOf(chat) {
+  if (!chat?.project_id) return '';
+  return store.state.projects?.find((p) => p.id === chat.project_id)?.name || '';
+}
+
+function forwardLabel(chat) {
+  const project = projectNameOf(chat);
+  const title = chat?.title || '未命名会话';
+  return project ? `${project} / ${title}` : title;
+}
+
+const forwardChoices = computed(() => {
+  const selfId = Number(store.state.chatId) || 0;
+  const q = forwardQ.value.trim().toLowerCase();
+  return (store.state.chats || [])
+    .filter((c) => Number(c.id) !== selfId)
+    .filter((c) => {
+      if (!q) return true;
+      const text = `${projectNameOf(c)} ${c.title || '未命名会话'} ${c.uuid || ''}`.toLowerCase();
+      return text.includes(q);
+    });
+});
+
+async function sendForward() {
+  const source = store.activeChat.value;
+  const targetId = Number(forwardTarget.value);
+  const target = (store.state.chats || []).find((c) => Number(c.id) === targetId && Number(c.id) !== Number(store.state.chatId));
+  if (!target) return toast('选择一个目标会话', 'warn');
+  if (!source?.uuid) return toast('当前会话还没有 UUID，无法生成引用', 'warn');
+  if (target.id === source.id) return toast('不能把当前会话转发给它自己', 'warn');
+  const selected = [...multiSelect.selected].sort((a, b) => a - b);
+  const suffix = formatRoundSelection(selected);
+  if (!suffix) return toast('先选中要转发的消息', 'warn');
+  const mention = sessionMention(source.title || '未命名会话', source.uuid, projectNameOf(source), suffix);
+  exitMultiSelect();
+  await openChat(targetId);
+  const existing = String(store.state.draft ?? '');
+  const merged = existing ? `${existing} ${mention}` : mention;
+  store.state.draft = merged;
+  if (store.state.chatId) store.state.drafts[store.state.chatId] = merged;
+  await nextTick();
+  composerEl.value?.focus?.();
+  toast(`已填入 ${selected.length} 轮引用，未发送`, 'success');
+}
+
+function onMultiKeydown(e) {
+  if (e.key !== 'Escape') return;
+  if (forwardOpen.value) { forwardOpen.value = false; return; }
+  if (menu.value) { menu.value = null; return; }
+  if (multiSelect.active) exitMultiSelect();
+}
+onMounted(() => {
+  window.addEventListener('keydown', onMultiKeydown);
+  window.addEventListener('keydown', onFindKey);
+});
+onUnmounted(() => {
+  window.removeEventListener('keydown', onMultiKeydown);
+  window.removeEventListener('keydown', onFindKey);
+  cancelMarquee();
+  clearTimeout(suppressClickTimer);
+});
+
 const modelSettingsOpen = ref(false);
 const modelForm = reactive({
   temperature: 0.7,
@@ -1987,6 +2487,25 @@ async function menuPin() {
   menu.value = null;
   if (!c) return;
   await store.pinChat(c.id, !c.pinned);
+}
+function menuPinProject() {
+  const p = menu.value?.item;
+  menu.value = null;
+  if (!p) return;
+  store.pinProject(p.id, !p.pinned);
+}
+async function menuCopyId() {
+  const c = menu.value?.item;
+  menu.value = null;
+  if (!c) return;
+  const uuid = String(c.uuid || '').trim();
+  if (!uuid) return toast('这个会话还没有会话 ID，请先打开一次会话', 'warn');
+  try {
+    await navigator.clipboard.writeText(uuid);
+    toast(`已复制会话 ID：${uuid}`, 'success', 2400);
+  } catch (e) {
+    toastErr(e, '复制会话 ID 失败');
+  }
 }
 function menuRename() {
   const c = menu.value?.item;
@@ -2157,6 +2676,11 @@ async function onSend() {
   scrollBottom(true);
 }
 
+/** Ctrl + Enter：直接作为插话立刻插入当前回合，不进发送队列 */
+async function onInterject() {
+  await store.interjectDraft();
+}
+
 async function onContinue() {
   await store.send('', { continue: true });
   scrollBottom(true);
@@ -2301,8 +2825,38 @@ async function onClearQueue() {
   toast('已清空队列', 'info');
 }
 
-async function onApprove(allow) {
-  await store.decideApproval(allow);
+/** 聊天框上方的审批队列：当前会话的审批始终显示；开启「展示后台审批弹窗」后，
+    其他会话的待审批也按到达先后排进同一个队，只展示队首，处理或超时后再轮到下一条。 */
+const composerApprovals = computed(() => buildComposerApprovals(
+  store.state.approvals,
+  store.state.chatId,
+  store.state.chats,
+  uiPrefs.state.showBackgroundApproval,
+));
+async function jumpToApprovalChat(chatId) {
+  const id = Number(chatId);
+  if (!Number.isInteger(id) || id < 1 || Number(store.state.chatId) === id) return;
+  await openChat(id);
+  await nextTick();
+}
+async function onApprove(allow, approvalId) {
+  const ap = approvalId != null ? store.state.approvals.find((a) => String(a.id) === String(approvalId)) : null;
+  const targetChat = Number(ap?.chat_id) || 0;
+  try {
+    await store.decideApproval(allow, approvalId);
+  } catch (e) {
+    toastErr(e, '审批提交失败');
+  } finally {
+    if (targetChat && targetChat !== Number(store.state.chatId)) await jumpToApprovalChat(targetChat);
+  }
+}
+async function onReviewApproval(approvalId) {
+  const ap = store.state.approvals.find((a) => String(a.id) === String(approvalId));
+  if (!ap) return;
+  const targetChat = Number(ap.chat_id) || 0;
+  if (targetChat && targetChat !== Number(store.state.chatId)) await jumpToApprovalChat(targetChat);
+  await nextTick();
+  composerEl.value?.openApprovalReview?.();
 }
 
 async function onAnswer(payload) {
@@ -2514,10 +3068,11 @@ async function applySkills() {
   display:block; position:fixed; inset:0; z-index:55; background:var(--scrim);
 }
 .chat-page.drawer-layout .title-actions .toggle-btn span { display:none; }
-.chat-page.drawer-layout :deep(.browser-col.open) { width:min(420px, 45%, max(0px, calc(100% - 300px))); }
+.chat-page.drawer-layout :deep(.browser-col.open) { width:min(var(--browser-w, 420px), 45%, max(0px, calc(100% - 300px))); }
 .chat-page.resizing-panel { cursor:col-resize; user-select:none; }
-.chat-page.resizing-panel :deep(.rail),.chat-page.resizing-panel :deep(aside.dock) { transition:none; }
+.chat-page.resizing-panel :deep(.rail),.chat-page.resizing-panel :deep(aside.dock),.chat-page.resizing-panel :deep(.browser-col) { transition:none; }
 .resizer { touch-action:none; }
+.browser-host-slot { display: contents; }
 @media (max-width: 640px) {
   .stream { padding: 8px 12px 12px; }
   .composer { padding: 8px 10px 12px; }
@@ -2615,8 +3170,8 @@ async function applySkills() {
 .ta-expand i { transition: transform 0.22s var(--ease, ease); }
 .title-actions.expanded .ta-expand i { transform: rotate(180deg); }
 
-:global(html[data-motion='off']) .ta-fold,
-:global(html[data-motion='off']) .ta-expand i { transition: none; }
+:global(html[data-motion='off'] .ta-fold),
+:global(html[data-motion='off'] .ta-expand i) { transition: none; }
 @media (prefers-reduced-motion: reduce) {
   .ta-fold, .ta-expand i { transition: none; }
 }
@@ -2720,7 +3275,7 @@ async function applySkills() {
   inset-inline-start: 0;
   top: 0;
   bottom: 0;
-  height: min(280px, 65%);
+  height: min(var(--jump-max-px, 280px), var(--jump-max-pct, 65%), calc(100% - 8px));
   margin-block: auto;
   transform: none;
   z-index: 2;
@@ -2822,11 +3377,11 @@ async function applySkills() {
 .shell-item:disabled { opacity: 0.45; cursor: not-allowed; }
 /* 轨迹跳转后的高亮闪烁 */
 :deep(.trace-flash), .trace-flash {
-  animation: trace-flash 1.7s var(--ease);
+  animation: trace-flash 2.6s var(--ease);
   border-radius: var(--radius-sm);
 }
 @keyframes trace-flash {
-  0%, 55% { background: var(--gold-soft); box-shadow: 0 0 0 2px var(--gold-line); }
+  0%, 62% { background: var(--gold-soft); box-shadow: 0 0 0 2px var(--gold-line); }
   100% { background: transparent; box-shadow: none; }
 }
 .recycle-row {
@@ -2947,4 +3502,118 @@ async function applySkills() {
 .create-option span { display: grid; gap: 2px; }
 .create-option strong { font-size: 13px; font-weight: 600; }
 .create-option small { font-size: 11px; color: var(--text-3); }
+
+/* 多选：提示条 + 消息轮次高亮（沿用主题令牌，亮/暗/终末地一致） */
+.multi-bar {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 32px);
+  padding: 6px 8px 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-pop, var(--bg-panel));
+  color: var(--text-2);
+  box-shadow: var(--shadow-soft);
+  font-size: 12px;
+}
+.multi-bar > i { color: var(--accent); flex-shrink: 0; }
+.multi-bar > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.multi-bar .k-btn { flex-shrink: 0; }
+.stream.multi-selecting { user-select: none; }
+.stream.multi-selecting :deep(.msg) { cursor: pointer; }
+.stream.multi-selecting :deep(img) { -webkit-user-drag: none; user-select: none; }
+.marquee-box {
+  position: fixed;
+  z-index: 118;
+  pointer-events: none;
+  border: 1px solid var(--accent);
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 24%, transparent);
+}
+.stream.multi-selecting :deep(.msg:hover) {
+  outline: 1px dashed color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 4px;
+  border-radius: var(--radius-xs);
+}
+.stream :deep(.msg.multi-selected) {
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+  box-shadow: inset 3px 0 0 var(--accent);
+  outline: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  border-radius: var(--radius-xs);
+}
+@media (max-width: 640px) {
+  .multi-bar { left: 8px; right: 8px; transform: none; max-width: none; }
+  .multi-bar > span { white-space: normal; }
+}
+
+/* 转发目标选择（选择器带 .forward-modal 前缀：终末地全局 button 复位优先级更高） */
+.lanbridge-pair p { margin: 0 0 10px; font-size: 13px; line-height: 1.6; }
+.lanbridge-pair dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px 12px;
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  background: var(--bg-panel);
+  font-size: 12px;
+}
+.lanbridge-pair dt { color: var(--text-3); }
+.lanbridge-pair dd { margin: 0; color: var(--text); }
+.lanbridge-pair .muted { margin: 0; font-size: 12px; line-height: 1.6; }
+
+.forward-modal { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+.forward-modal .muted { margin: 0; font-size: 12px; line-height: 1.6; }
+.forward-modal .muted code {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-soft);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+.forward-modal .forward-q { width: 100%; }
+.forward-modal .forward-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 320px;
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev);
+}
+.forward-modal .forward-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+}
+.forward-modal .forward-row:hover { background: var(--bg-hover); color: var(--text); }
+.forward-modal .forward-row.on {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--text);
+}
+.forward-modal .forward-row > i:first-child { color: var(--text-3); flex-shrink: 0; }
+.forward-modal .forward-row .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.forward-modal .forward-row small { flex-shrink: 0; font-family: var(--mono); font-size: 10px; color: var(--text-3); }
+.forward-modal .forward-row > i:last-child { color: var(--accent); flex-shrink: 0; }
+.forward-modal .forward-empty { padding: 18px 10px; text-align: center; color: var(--text-3); font-size: 12px; }
 </style>

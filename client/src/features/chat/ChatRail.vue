@@ -14,17 +14,19 @@
       <div class="actions">
         <div class="action-row">
           <button class="action primary" type="button" @click="$emit('create')">
-            <i class="fas fa-plus" aria-hidden="true"></i> 新建
+            <i class="fas fa-plus" aria-hidden="true"></i><span>新建</span>
           </button>
           <button
             ref="moreBtn"
-            class="action"
+            class="action more-action"
             type="button"
+            aria-label="更多"
+            title="更多"
             :aria-expanded="moreOpen"
             aria-haspopup="menu"
             @click.stop="toggleMore"
           >
-            <i class="fas fa-ellipsis" aria-hidden="true"></i> 更多
+            <i class="fas fa-ellipsis" aria-hidden="true"></i>
           </button>
         </div>
       </div>
@@ -75,12 +77,16 @@
       <!-- 跟着当前会话滑的高亮胶囊：和设置页标签页同一套动效 -->
       <span class="tree-pill" :style="treePillStyle"></span>
       <div v-if="!filtering || shownProjects.length" class="tree-label">
-        <span>项目</span>
+        <button class="tree-cat" type="button" :aria-expanded="filtering || catOpen.projects" @click="toggleCat('projects')">
+          <i class="fas" :class="(filtering || catOpen.projects) ? 'fa-chevron-down' : 'fa-chevron-right'"></i>
+          <span>项目</span>
+        </button>
         <button class="icon-btn ef-round ef-round--add" type="button" title="新建项目" @click="$emit('new-project')">
           <i class="fas fa-plus"></i>
         </button>
       </div>
 
+      <template v-if="filtering || catOpen.projects">
       <div v-if="!localProjects.length && !localFreeChats.length && !filtering" class="tree-empty">
         暂无项目。
       </div>
@@ -100,6 +106,7 @@
         >
           <i class="fas" :class="p.open ? 'fa-chevron-down' : 'fa-chevron-right'"></i>
           <i class="fa-regular fa-folder-open rail-tree-icon" aria-hidden="true"></i>
+          <i v-if="p.pinned" class="fas fa-thumbtack pin" title="已置顶项目" aria-label="已置顶项目"></i>
           <span class="name" :title="p.name">{{ p.name }}</span>
           <span class="row-x" title="删除项目" @click.stop="$emit('remove-project', p)">
             <i class="fas fa-xmark"></i>
@@ -122,7 +129,7 @@
               @contextmenu.prevent="$emit('menu', { kind: 'chat', item: c, x: $event.clientX, y: $event.clientY })"
             >
               <BusyIcon v-if="busyIds.includes(c.id)" :size="12" />
-              <i v-else-if="c.pinned" class="fas fa-thumbtack pin"></i>
+              <i v-if="c.pinned" class="fas fa-thumbtack pin" title="已置顶会话" aria-label="已置顶会话"></i>
               <span class="name" :title="p.name + ' / ' + (c.title || '新会话')">
                 {{ p.name }} / {{ c.title || '新会话' }}
               </span>
@@ -134,14 +141,19 @@
           </div>
         </div>
       </div>
+      </template>
 
       <!-- 远程连接：与「项目」「最近」同级的一棵大树。展开后是这台机器下的远端项目与会话 -->
       <div v-if="!filtering || shownHosts.length" class="tree-label" style="margin-top:8px">
-        <span>远程连接</span>
+        <button class="tree-cat" type="button" :aria-expanded="filtering || catOpen.hosts" @click="toggleCat('hosts')">
+          <i class="fas" :class="(filtering || catOpen.hosts) ? 'fa-chevron-down' : 'fa-chevron-right'"></i>
+          <span>远程连接</span>
+        </button>
         <button class="icon-btn ef-round ef-round--add" type="button" title="新建 SSH 连接" @click="$emit('new-host')">
           <i class="fas fa-plus"></i>
         </button>
       </div>
+      <template v-if="filtering || catOpen.hosts">
       <div v-if="!hosts.length && !filtering" class="tree-empty">
         暂无远程主机，点击 + 新建。
       </div>
@@ -174,6 +186,7 @@
             >
               <i class="fas" :class="rp.open ? 'fa-chevron-down' : 'fa-chevron-right'"></i>
               <i class="fa-regular fa-folder-open rail-tree-icon" aria-hidden="true"></i>
+              <i v-if="rp.pinned" class="fas fa-thumbtack pin" title="已置顶项目" aria-label="已置顶项目"></i>
               <span class="name" :title="rp.root_path">{{ rp.name }}</span>
               <span class="row-x" title="删除项目" @click.stop="$emit('remove-project', rp)">
                 <i class="fas fa-xmark"></i>
@@ -191,7 +204,7 @@
                   @contextmenu.prevent="$emit('menu', { kind: 'chat', item: c, x: $event.clientX, y: $event.clientY })"
                 >
                   <BusyIcon v-if="busyIds.includes(c.id)" :size="12" />
-                  <i v-else-if="c.pinned" class="fas fa-thumbtack pin"></i>
+                  <i v-if="c.pinned" class="fas fa-thumbtack pin" title="已置顶会话" aria-label="已置顶会话"></i>
                   <span class="name" :title="rp.name + ' / ' + (c.title || '新会话')">{{ rp.name }} / {{ c.title || '新会话' }}</span>
                   <span class="row-x" title="删除会话" @click.stop="$emit('remove-chat', c)">
                     <i class="fas fa-xmark"></i>
@@ -212,6 +225,7 @@
           >
             <BusyIcon v-if="busyIds.includes(c.id)" :size="12" />
             <i v-else class="fas fa-globe"></i>
+            <i v-if="c.pinned" class="fas fa-thumbtack pin" title="已置顶会话" aria-label="已置顶会话"></i>
             <span class="name" :title="c.title || '新会话'">{{ c.title || '新会话' }}</span>
             <span class="row-x" title="删除会话" @click.stop="$emit('remove-chat', c)">
               <i class="fas fa-xmark"></i>
@@ -223,8 +237,15 @@
           </div>
         </div>
       </div>
+      </template>
 
-      <div v-if="!filtering || shownFreeChats.length" class="tree-label" style="margin-top:8px">自由会话</div>
+      <div v-if="!filtering || shownFreeChats.length" class="tree-label" style="margin-top:8px">
+        <button class="tree-cat" type="button" :aria-expanded="filtering || catOpen.free" @click="toggleCat('free')">
+          <i class="fas" :class="(filtering || catOpen.free) ? 'fa-chevron-down' : 'fa-chevron-right'"></i>
+          <span>自由会话</span>
+        </button>
+      </div>
+      <template v-if="filtering || catOpen.free">
       <button
         v-for="c in shownFreeChats"
         :key="'f' + c.id"
@@ -240,12 +261,13 @@
         @contextmenu.prevent="$emit('menu', { kind: 'chat', item: c, x: $event.clientX, y: $event.clientY })"
       >
         <BusyIcon v-if="busyIds.includes(c.id)" :size="12" />
-        <i v-else-if="c.pinned" class="fas fa-thumbtack pin"></i>
+        <i v-if="c.pinned" class="fas fa-thumbtack pin" title="已置顶会话" aria-label="已置顶会话"></i>
         <span class="name" :title="c.title || '新会话'">{{ c.title || '新会话' }}</span>
         <span class="row-x" title="删除会话" @click.stop="$emit('remove-chat', c)">
           <i class="fas fa-xmark"></i>
         </span>
       </button>
+      </template>
       <div v-if="filtering && !hitCount" class="tree-empty">没有匹配「{{ rq.trim() }}」的会话、项目或连接</div>
     </div>
 
@@ -269,13 +291,14 @@
 
 <script setup>
 import ServerOutlineIcon from '../../ui/ServerOutlineIcon.vue';
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import BusyIcon from '../../ui/BusyIcon.vue';
 import { useSlidingPill } from '../../ui/useSlidingPill';
 import { useEdgePeek } from '../../ui/useEdgePeek';
 import { useCollapsedPanel } from '../../ui/useCollapsedPanel';
 import { uiPrefs } from '../../stores/prefs';
 import { debugLog } from '../../stores/debuglog';
+import { loadRailCats, saveRailCats } from '../../utils/collapse';
 
 const props = defineProps({
   drawerOpen: Boolean,
@@ -292,6 +315,14 @@ const emit = defineEmits(['create', 'new-project', 'new-chat', 'select-chat', 't
 
 /* 「更多」侧边下拉：挂在 body 上做 fixed 定位，避免被 .rail-inner 的 overflow:hidden 裁掉 */
 const moreOpen = ref(false);
+const catOpen = reactive(loadRailCats());
+function toggleCat(key) {
+  if (!(key in catOpen)) return;
+  catOpen[key] = !catOpen[key];
+  saveRailCats(catOpen);
+  nextTick(() => measureTreePill());
+  setTimeout(() => measureTreePill(), 260);
+}
 const moreBtn = ref(null);
 const moreMenu = ref(null);
 const moreStyle = ref({});
@@ -354,7 +385,8 @@ const { style: treePillStyle, measure: measureTreePill } = useSlidingPill(
 // 远程主机（内网服务器）的折叠也要算进来：主机本身不在 projects 里，之前漏了这一路，
 // 折叠主机时没人重新测量，胶囊就停在展开时量到的老位置上。
 const layoutKey = computed(() => (props.projects || []).map((p) => `${p.id}:${p.open ? 1 : 0}`).join(',')
-  + '|' + (props.hosts || []).map((h) => `${h.id}:${h.open ? 1 : 0}`).join(','));
+  + '|' + (props.hosts || []).map((h) => `${h.id}:${h.open ? 1 : 0}`).join(',')
+  + '|' + (catOpen.projects ? 1 : 0) + (catOpen.hosts ? 1 : 0) + (catOpen.free ? 1 : 0));
 watch(
   () => [props.activeChatId, (props.chats || []).length, (props.projects || []).length, layoutKey.value],
   () => {
@@ -618,8 +650,9 @@ function onDragEnd() {
   gap: 2px;
   padding: 4px 8px 10px;
 }
-.action-row { display: flex; gap: 4px; }
-.action-row .action { flex: 1; justify-content: center; gap: 6px; padding: 8px 6px; white-space: nowrap; }
+.action-row { display: grid; grid-template-columns: minmax(0, 1fr) 36px; gap: 6px; align-items: stretch; }
+.action-row .action { width: 100%; min-width: 0; justify-content: center; gap: 6px; padding: 8px 6px; white-space: nowrap; }
+.action-row .more-action { width: 36px; height: 36px; padding: 0; gap: 0; border-radius: var(--radius-sm); }
 .rail-more-menu {
   position: fixed;
   z-index: 310;
@@ -729,11 +762,26 @@ function onDragEnd() {
   z-index: 1;
   font-size: 11px;
   color: var(--text-3);
-  padding: 8px 10px 6px;
+  padding: 8px 4px 6px 4px;
   display: flex;
   align-items: center;
   justify-content: space-between;
 }
+.tree-cat {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 2px 6px;
+  border-right: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  border-radius: var(--radius-xs);
+  background: transparent;
+}
+.tree-cat:hover { color: var(--text-2); background: var(--bg-hover); }
+.tree-cat i { width: 10px; font-size: 9px; text-align: center; color: var(--text-3); }
 .tree-empty {
   color: var(--text-3);
   padding: 12px 10px;
@@ -767,6 +815,13 @@ function onDragEnd() {
 .state.ok { color: var(--ok); }
 .state.bad { color: var(--danger); }
 .proj-head .rail-tree-icon { color: var(--text-2); width: 14px; flex: none; text-align: center; }
+.pin {
+  flex: none;
+  width: 12px;
+  font-size: 10px;
+  text-align: center;
+  color: var(--accent);
+}
 .spin {
   color: var(--ok);
   font-size: 10px;

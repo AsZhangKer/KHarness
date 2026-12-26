@@ -4,11 +4,25 @@ import { reactive } from 'vue';
 
 const PIN_KEY = 'kh.browser_pin';
 const AUTO_HIDE_MS = 20000;
+const WIDTH_KEY = 'kh.browser_w';
+const WIDTH_DEFAULT = 420;
+const WIDTH_MIN = 280;
+const WIDTH_MAX = 900;
+
+function clampWidth(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.min(WIDTH_MAX, Math.max(WIDTH_MIN, Math.round(n))) : WIDTH_DEFAULT;
+}
+const initialWidth = (() => {
+  try { return clampWidth(localStorage.getItem(WIDTH_KEY)); } catch (e) { return WIDTH_DEFAULT; }
+})();
 
 const state = reactive({
   // 没有外壳就没有 <webview>，网页端只能显示说明，不做假象
   supported: typeof window !== 'undefined' && !!(window.khDesktop && window.khDesktop.isDesktop),
   open: false,
+  width: initialWidth,
+  resizing: false,
   // 页面被搬去独立窗口了：侧栏那一整列此时不渲染（ChatPage 认这个标志），
   // 还原时强制展开（见下面 onBview 那段）
   detached: false,
@@ -29,8 +43,30 @@ let hideTimer = null;
 function scheduleHide() {
   if (hideTimer) clearTimeout(hideTimer);
   hideTimer = setTimeout(() => {
-    if (!state.pinned && !state.working) state.open = false;
+    if (!state.pinned && !state.working && !state.resizing) state.open = false;
   }, AUTO_HIDE_MS);
+}
+
+function setWidth(v) {
+  state.width = clampWidth(v);
+}
+
+function saveWidth() {
+  try { localStorage.setItem(WIDTH_KEY, String(state.width)); } catch (e) { /* 存不上就只记本次 */ }
+}
+
+function resetWidth() {
+  state.width = WIDTH_DEFAULT;
+  saveWidth();
+}
+
+function setResizing(v) {
+  state.resizing = !!v;
+  if (state.resizing) {
+    if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
+  } else if (state.open && !state.pinned && !state.working) {
+    scheduleHide();
+  }
 }
 
 /** AI 调用浏览器工具时（SSE 的 tool 事件）叫一下：把栏亮出来并重置自动收起计时。
@@ -131,4 +167,4 @@ if (state.supported) {
   window.addEventListener('focus', () => { reconcile(); });
 }
 
-export const browserStore = { state, noteAction, markWorking, setAddr, logError, toggle, collapse, expand, setPinned, reconcile };
+export const browserStore = { state, noteAction, markWorking, setAddr, logError, toggle, collapse, expand, setPinned, reconcile, setWidth, saveWidth, resetWidth, setResizing, WIDTH_DEFAULT, WIDTH_MIN, WIDTH_MAX };

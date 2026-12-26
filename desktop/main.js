@@ -369,8 +369,8 @@ function createWindow(url) {
       sandbox: true,
       backgroundThrottling: false,
       spellcheck: false,
-      // 内置浏览器：右栏那一栏里真的是个 <webview>，AI 的动作最终落到它身上
-      webviewTag: true,
+      // 内置浏览器走 WebContentsView，页面里没有 <webview> 标签，不需要放开 webviewTag。
+      webviewTag: false,
     },
   });
   /* 位置我们从不指定（只给宽高），是 Windows 按这扇窗上次的落点级联出来的 —— 拔过屏、换过分辨率之后
@@ -435,8 +435,13 @@ function createWindow(url) {
     if (k === '0') { e.preventDefault(); wc.setZoomFactor(1); bviewResync(); return; }
   });
 
-  // 右栏内置浏览器的那个 <webview>：窗口被盖住/最小化时默认会降帧，
-  // 实测 capturePage 就在没有新帧的状态下挂住不返回。让 guest 一直保持出帧。
+  // 页面里不该再挂 <webview>；即使以后打开开关，也拒绝运行期附加。
+  win.webContents.on('will-attach-webview', (event) => {
+    event.preventDefault();
+  });
+
+  // 右栏内置浏览器对应的离屏视图：窗口被盖住/最小化时默认会降帧，
+  // 实测 capturePage 就在没有新帧的状态下挂住不返回。让它一直保持出帧。
   win.webContents.on('did-attach-webview', (e, guest) => {
     try {
       guest.setBackgroundThrottling(false);
@@ -746,6 +751,27 @@ async function restartServer() {
   }
 }
 
+function trustedIpcSender(event) {
+  const wc = event?.sender;
+  const frame = event?.senderFrame;
+  if (!wc || !frame || frame !== wc.mainFrame) return false;
+  if (win && !win.isDestroyed() && wc === win.webContents) return true;
+  if (bwin && !bwin.isDestroyed() && wc === bwin.webContents) return true;
+  return false;
+}
+
+/** 所有 ipcMain.handle 统一先验来源：只接受主窗口或独立浏览器窗口的主 frame。 */
+function handleIpc(channel, listener) {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (!trustedIpcSender(event)) {
+      if (channel === 'kh:notify') return { handled: true };
+      if (channel === 'kh:check-reply-paths') return [];
+      return { ok: false, error: '未授权的调用来源' };
+    }
+    return listener(event, ...args);
+  });
+}
+
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
@@ -765,11 +791,11 @@ if (!gotLock) {
     tray.init();
     ipcMain.on('kh:floating-publish', floating.publish);
     ipcMain.on('kh:floating-action', floating.action);
-    ipcMain.handle('kh:notify', (event, msg) => {
+    handleIpc('kh:notify', (event, msg) => {
       if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame) return { handled: true };
       return tray.notify(msg);
     });
-    ipcMain.handle('kh:restart', async () => {
+    handleIpc('kh:restart', async () => {
       // 让后端自己退出（退出码 2 会触发 restartServer），比在这儿重拉一遍干净
       const pid = child && child.pid;
       if (!pid) { restartServer(); return { ok: true }; }
@@ -803,7 +829,7 @@ if (!gotLock) {
       return j.data || {};
     };
 
-    ipcMain.handle('kh:db-location', async (e, msg = {}) => {
+    handleIpc('kh:db-location', async (e, msg = {}) => {
       const action = String(msg && msg.action || 'info');
       try {
         if (action === 'info') {
@@ -833,7 +859,7 @@ if (!gotLock) {
     });
 
     // 前端已经收齐「逐字确认语 + 三连点」才走到这里；主进程只负责落标记并重启
-    ipcMain.handle('kh:factory-reset', async () => {
+    handleIpc('kh:factory-reset', async () => {
       try {
         await backend('/api/desktop/factory-reset', { reason: 'settings-factory-reset' });
       } catch (err) {
@@ -862,7 +888,7 @@ if (!gotLock) {
     // 内置浏览器的真实输入通道：AI 的点击/键盘走 CDP 打到 <webview> 的 guest 上，
     // 这样站点拿到的是受信任事件（JS 合成 click 会被不少站点当机器人）。
     // 只开白名单方法 —— 等于把调试器递给渲染进程，不能给它任意方法。
-    ipcMain.handle('kh:cdp', async (e, payload = {}) => {
+    handleIpc('kh:cdp', async (e, payload = {}) => {
       const allow = new Set([
         'Input.dispatchMouseEvent', 'Input.dispatchKeyEvent', 'Input.insertText',
         'Page.getLayoutMetrics', 'Page.captureScreenshot', 'Page.enable',
@@ -998,7 +1024,7 @@ if (!gotLock) {
     // full=false 用 capturePage 拍完整离屏视口，与宿主裁剪和滚动无关；
     // full=true 走 CDP Page.captureScreenshot + captureBeyondViewport，把滚动区外也渲出来一次拍全。
     // CDP 截图实测在个别页面上会挂住不返回，所以带硬超时，失败退回视口截图并说清只拍到了视口。
-    ipcMain.handle('kh:screenshot', async (e, payload = {}) => {
+    handleIpc('kh:screenshot', async (e, payload = {}) => {
       const wc = String(payload.id) === 'bview' ? (bview && bview.wc) : webContents.fromId(Number(payload.id));
       if (!wc || wc.isDestroyed()) return { error: '找不到那个页面' };
       const grab = () => Promise.race([
@@ -1081,7 +1107,7 @@ if (!gotLock) {
        权限在服务端那条 isHighPrivilege 上收口：免除审批模式下也必须人工确认才走到这里。 */
     // 诊断用：把「系统认为有几块屏」和「desktopCapturer 给出几个源」并排列出来。
     // 多屏截不对时只有这一份数据能分清是枚举的问题还是匹配的问题（两者修法完全不同）。
-    ipcMain.handle('kh:screen-list', async () => {
+    handleIpc('kh:screen-list', async () => {
       const displays = screen.getAllDisplays().map((d) => ({
         id: String(d.id), label: d.label || '', bounds: d.bounds, size: d.size, scale: d.scaleFactor, primary: !!d.primary,
       }));
@@ -1150,7 +1176,7 @@ if (!gotLock) {
         });
     });
 
-    ipcMain.handle('kh:screen-capture', async (e, payload = {}) => {
+    handleIpc('kh:screen-capture', async (e, payload = {}) => {
       const displays = screen.getAllDisplays();
       if (!displays.length) return { error: '没有可用的显示器' };
       const asked = payload.display !== undefined && payload.display !== null && payload.display !== '';
@@ -1218,13 +1244,13 @@ if (!gotLock) {
     // 界面主题的明暗 → 全站 prefers-color-scheme。网页认深色只有这一条路
     // （它们读不到我们注入在 <html> 上的主题变量），而 Electron 默认跟随系统，
     // 于是暗色主题下网页仍旧出白底。我们自己不读这条媒体查询，所以设它不会带偏界面。
-    ipcMain.handle('kh:theme-scheme', (e, payload = {}) => {
+    handleIpc('kh:theme-scheme', (e, payload = {}) => {
       const s = String(payload.scheme || '');
       nativeTheme.themeSource = s === 'light' ? 'light' : 'dark';
       return { ok: true, themeSource: nativeTheme.themeSource };
     });
 
-    ipcMain.handle('kh:window-material', (e, payload) => {
+    handleIpc('kh:window-material', (e, payload) => {
       const w = BrowserWindow.fromWebContents(e.sender);
       if (!w || (w !== win && w !== bwin) || e.senderFrame !== e.sender.mainFrame) return { native: false, material: 'off' };
       return applyWindowMaterial(w, payload, {
@@ -1238,7 +1264,7 @@ if (!gotLock) {
     });
 
     // 剪贴板：终端右键复制/粘贴用。读写都限长度（2MB），防止整块 4000 行 buffer 塞进 IPC 卡主进程。
-    ipcMain.handle('kh:clipboard-read', () => {
+    handleIpc('kh:clipboard-read', () => {
       try {
         const text = clipboard.readText();
         return { text: typeof text === 'string' ? text.slice(0, 2 * 1024 * 1024) : '' };
@@ -1246,7 +1272,7 @@ if (!gotLock) {
         return { error: `读剪贴板失败：${String(err.message || err).slice(0, 160)}` };
       }
     });
-    ipcMain.handle('kh:clipboard-write', (e, payload = {}) => {
+    handleIpc('kh:clipboard-write', (e, payload = {}) => {
       try {
         clipboard.writeText(String(payload.text || '').slice(0, 2 * 1024 * 1024));
         return { ok: true };
@@ -1255,15 +1281,15 @@ if (!gotLock) {
       }
     });
 
-    ipcMain.handle('kh:bview', async (e, msg = {}) => handleBview(msg, e.sender));
+    handleIpc('kh:bview', async (e, msg = {}) => handleBview(msg, e.sender));
     const isMainFrame = e => !!win && e.sender === win.webContents && e.senderFrame === win.webContents.mainFrame;
-    ipcMain.handle('kh:check-reply-paths', async (e, msg = {}) => {
+    handleIpc('kh:check-reply-paths', async (e, msg = {}) => {
       if (!isMainFrame(e) || !Array.isArray(msg?.paths)) return [];
       const candidates = [...new Set(msg.paths.slice(0, 64))].filter(p => typeof p === 'string');
       const states = await Promise.all(candidates.map(p => statLocalReplyTarget(p, msg.cwd)));
       return candidates.filter((_, i) => states[i]);
     });
-    ipcMain.handle('kh:open-local-path', async (e, msg = {}) => {
+    handleIpc('kh:open-local-path', async (e, msg = {}) => {
       if (!isMainFrame(e)) return { error: '仅主窗口可打开本机路径' };
       try {
         // Resolve and check again: a path may have changed since the reply was rendered.
@@ -1284,7 +1310,7 @@ if (!gotLock) {
      * 「浏览…」选目录：新建项目那栏不该逼人手打绝对路径（他点名的体验问题）。
      * 模态挂到发起请求的那扇窗上，独立窗口里点也能正常出框。
      */
-    ipcMain.handle('kh:pick-dir', async (e, msg = {}) => {
+    handleIpc('kh:pick-dir', async (e, msg = {}) => {
       const host = e.sender && e.sender.getOwnerWindow ? e.sender.getOwnerWindow() : win;
       const opt = {
         title: msg.title || '选择目录',
@@ -1309,7 +1335,7 @@ if (!gotLock) {
      * 字体表很少变，进程内缓存一次；前端要强制刷新带 refresh:true。
      */
     let fontCache = null;
-    ipcMain.handle('kh:system-fonts', async (e, msg = {}) => {
+    handleIpc('kh:system-fonts', async (e, msg = {}) => {
       if (fontCache && !(msg && msg.refresh)) return { ok: true, fonts: fontCache };
       const run = (cmd, args) => new Promise((resolve) => {
         execFile(cmd, args, { windowsHide: true, maxBuffer: 8 * 1024 * 1024, timeout: 15000 }, (err, stdout) => {
@@ -1357,7 +1383,7 @@ if (!gotLock) {
     /* 自绘顶栏的三颗键 + 菜单动作：全在这里落，动作是白名单，页面传什么都不怕。
        用 fromWebContents 拿发信那个窗口，不拿全局 win —— 以后要是有第二个窗口，
        页面点自己标题栏上的关闭键才不会把主窗口关掉。 */
-    ipcMain.handle('kh:win', (e, msg = {}) => {
+    handleIpc('kh:win', (e, msg = {}) => {
       const w = BrowserWindow.fromWebContents(e.sender);
       if (!w || w.isDestroyed()) return { ok: false, error: '窗口不存在' };
       const act = String(msg.action || '');

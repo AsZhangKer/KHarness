@@ -6,9 +6,7 @@
     </header>
     <div class="bc-notice">
       <p>内置浏览器只在 <b>桌面端</b> 可用。</p>
-      <p class="muted">在浏览器标签页里，由于跨域，页面
-        <code>X-Frame-Options</code> 无法抓取，无法获得DOM信息</p>
-      <p class="muted">用 <code>npm run desktop</code> 打开桌面端即可。</p>
+      <p class="muted">网页模式无法读取跨域页面的 DOM。请用 <code>npm run desktop</code> 启动桌面端。</p>
     </div>
   </div>
 
@@ -17,6 +15,7 @@
     ref="colEl"
     class="browser-col"
     :class="[{ open: shown }, isWin ? 'win-mode' : '', { working: st.working }]"
+    :style="!isWin ? { '--browser-w': (st.width || 420) + 'px' } : null"
     @contextmenu.prevent="openCtx"
   >
     <header class="bc-head">
@@ -126,12 +125,16 @@ import { uiPrefs as prefs } from '../../stores/prefs';
 import { imeKey } from '../../utils/ime';
 import { logErr } from '../../utils/errlog';
 import { completeBrowserAction, withinBrowserDeadline } from './browserAction';
+import { browserHost, ensureBrowserHostForAction } from './browser-host';
+import router from '../../router';
 
 const st = store.state;
 const props = defineProps({ mode: { type: String, default: 'sidebar' } });
 const isWin = props.mode === 'window';
 // 独立窗口那一扇永远算「展开」：它没有收起这个概念，收起只属于侧栏那一条
 const shown = computed(() => isWin || st.open);
+// 侧栏面板长期挂在 App 上；只有聊天页登记了右栏槽位时才允许显示与绘制。
+const hostReady = computed(() => isWin || browserHost.ready.value);
 /** 没有页面或已经关到 about:blank —— 空状态与「藏视图」都按它判 */
 const blankPage = computed(() => !st.url || st.url === 'about:blank');
 const holeEl = ref(null);
@@ -148,7 +151,7 @@ function clearFrame() {
   frameUrl.value = '';
 }
 async function drawFrame() {
-  if (shown.value && viewReady && !blankPage.value) {
+  if (shown.value && hostReady.value && viewReady && !blankPage.value) {
     try {
       const frame = await bv({ op: 'frame', after: frameRevision });
       if (!stopped && frame.bytes && shown.value) {
@@ -185,7 +188,7 @@ let activeSignal = null;
 let heldBounds = null;
 let heldNativeBounds = null;
 let activeActionId = null;
-const pollController = new AbortController();
+let pollController = new AbortController();
 
 function checkAction() {
   if (stopped || activeSignal?.aborted) throw new Error('浏览器操作已结束或面板已关闭。');
@@ -321,6 +324,9 @@ async function attachToSidebar() {
 /** 空白或收起时停画，独立窗口改变尺寸时同步离屏视口。 */
 async function syncBounds() {
   if (stopped || actionHold.value) return;
+  // 面板停在 App 的隐藏区（不在聊天页 / 远端文件栏占着这一列）时，侧栏视图必须收起来，
+  // 否则它会盖在设置页等别的页面上。视图本身不销毁，回到聊天页还能接着用。
+  if (!hostReady.value) { await bv({ op: 'hide' }).catch(() => {}); return; }
   if (!shown.value) { await bv({ op: 'hide' }).catch(() => {}); return; }
   if (!viewReady) return;
   if (blankPage.value && !actionHold.value) { await bv({ op: 'hide' }).catch(() => {}); return; }
@@ -979,13 +985,24 @@ let pollErrLogged = false;
 
 async function runLoop() {
   while (!stopped) {
+    // 独立窗口接管期间由那一扇自己的 BrowserPanel 轮询，主窗口这份停在原地，
+    // 免得两个渲染进程同时抢动作队列。还原后主进程广播 detached=false，这里自动接回。
+    if (!isWin && st.detached) {
+      online.value = false;
+      await new Promise((r) => setTimeout(r, 250));
+      continue;
+    }
+    // 独立窗口接管时旧的长轮询已被 abort 掉；还原后这里换新控制器接着轮询。
+    if (pollController.signal.aborted) pollController = new AbortController();
+    const controller = pollController;
     let action = null;
     try {
-      action = await aiApi.browserPoll(pollController.signal);
+      action = await aiApi.browserPoll(controller.signal);
       online.value = true;
       pollErrLogged = false;
     } catch (e) {
       if (stopped) return;
+      if (controller.signal.aborted) { online.value = false; await new Promise((r) => setTimeout(r, 100)); continue; }
       // api 层把这条标成 silent（后台长轮询不该刷红色报错弹窗），失败原因在这里进台账，
       // 「点击复制报错」照样看得见，面板也照常显示离线并 2 秒后重试
       if (!pollErrLogged) {
@@ -1005,6 +1022,23 @@ async function runLoop() {
     if (stopped) {
       await aiApi.browserReport({ id: action.id, result: bad('浏览器面板已关闭，未执行操作。') }).catch(() => {});
       return;
+    }
+    if (!isWin && st.detached) {
+      await aiApi.browserReport({ id: action.id, result: bad('浏览器正由独立窗口使用，请稍后重试。') }).catch(() => {});
+      continue;
+    }
+    // 当前不在聊天页（设置页、模型页等）：先把应用带回聊天页，等右栏槽位登记出来再执行。
+    // 否则原来的 settleForAction 只能面对隐藏区里 0×0 的洞，必然报「无法渲染」。
+    if (!isWin && action.name !== 'screen_capture' && !browserHost.ready.value) {
+      const hosted = await ensureHostForAction();
+      if (stopped) {
+        await aiApi.browserReport({ id: action.id, result: bad('浏览器面板已关闭，未执行操作。') }).catch(() => {});
+        return;
+      }
+      if (!hosted) {
+        await aiApi.browserReport({ id: action.id, result: bad('聊天页的浏览器栏未能打开，操作未执行。') }).catch(() => {});
+        continue;
+      }
     }
     const fn = ACTIONS[action.name];
     const offColumn = action.name === 'screen_capture';
@@ -1134,6 +1168,30 @@ watch(shown, async (v) => {
   syncBounds().catch(() => {});
 });
 
+// 聊天页重新把右栏槽位登记回来（或离开聊天页清空槽位）时，同步隐藏 / 恢复视图。
+// hostReady 变化后等一拍，让 App 里那个 Teleport 先把面板搬进新槽位再量位置。
+watch(() => browserHost.ready.value, async (ready) => {
+  if (isWin) return;
+  await nextTick();
+  if (ready && shown.value && !viewReady) ensureView().catch(() => {});
+  syncBounds().catch(() => {});
+});
+
+// 独立窗口一接管，立刻中止主窗口手里那条长轮询：不中止的话服务端仍把
+// 主窗口当成当前 holder，独立窗口起来前的空档里动作会被它领走并报错。
+watch(() => st.detached, (detached) => {
+  if (isWin || !detached) return;
+  online.value = false;
+  if (!pollController.signal.aborted) pollController.abort();
+});
+
+async function ensureHostForAction() {
+  return ensureBrowserHostForAction({
+    path: router.currentRoute && router.currentRoute.value ? router.currentRoute.value.path : '',
+    push: (to) => router.push(to),
+  });
+}
+
 // 空白页 ↔ 有页面 的来回切换也要重摆视图：
 // 藏起来才能露出那块 DOM 空状态，导航走了就得把位置还回去（hide 是把边界收成 0×0，setBounds 就恢复）。
 watch(blankPage, async () => {
@@ -1168,7 +1226,7 @@ onBeforeUnmount(() => {
  */
 .browser-col {
   position: relative;
-  width: 420px;
+  width: var(--browser-w, 420px);
   height: 100%;
   flex-shrink: 0;
   overflow: hidden;

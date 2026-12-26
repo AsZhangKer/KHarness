@@ -45,6 +45,109 @@
           {{ loadingSteps ? '加载中…' : '加载轨迹' }}
         </button>
       </div>
+      <!-- 完全折叠：固定一行只显示当前动作；完成后显示这段已完成与用时，不随步骤变长、不滚动 -->
+      <template v-if="detailMode === 'minimal'">
+        <div v-if="hasWorkSteps" class="work-mini" :class="{ done: !busy }" aria-live="polite">
+          <BusyIcon v-if="busy" :size="12" />
+          <i v-else class="fas fa-circle-check" aria-hidden="true"></i>
+          <span class="work-mini-text">{{ minimalStatusText }}</span>
+        </div>
+        <template v-for="(item, i) in timeline" :key="'min-' + i">
+          <div v-if="item.kind === 'text' && item.text" class="body-wrap">
+            <div
+              class="body md ef-bubble"
+              :class="{ clamped: prefs.longCollapse && !textOpen[i] && isLongText(item.text) }"
+              @mousedown="stopReplyPathSelection" @click="onMdClick"
+              v-rich-markdown
+              v-stream-tail="liveReady(i) ? liveSrc : null"
+              v-html="caret(renderMarkdownCached(liveReady(i) ? liveSrc : item.text), caretAt('text', i))"
+            ></div>
+            <button
+              v-if="prefs.longCollapse && isLongText(item.text)"
+              class="link-btn unfold"
+              type="button"
+              @click="textOpen[i] = !textOpen[i]"
+            >{{ textOpen[i] ? '收起' : `展开回复（${lineCount(item.text)} 行）` }}</button>
+          </div>
+        </template>
+        <div v-if="!timeline.length" class="body md ef-bubble" @mousedown="stopReplyPathSelection" @click="onMdClick" v-rich-markdown v-html="renderMarkdownCached(content)"></div>
+      </template>
+
+      <!-- 默认折叠：每步一行「工具名 · 参数」，过长省略、无卡片底栏；点击可在下方展开详情 -->
+      <template v-else-if="detailMode === 'compact'">
+        <template v-for="(item, i) in timeline" :key="'cmp-' + i">
+          <template v-if="!item.hide">
+            <div v-if="item.kind === 'text' && item.text" class="body-wrap">
+              <div
+                class="body md ef-bubble"
+                :class="{ clamped: prefs.longCollapse && !textOpen[i] && isLongText(item.text) }"
+                @mousedown="stopReplyPathSelection" @click="onMdClick"
+                v-rich-markdown
+                v-stream-tail="liveReady(i) ? liveSrc : null"
+                v-html="caret(renderMarkdownCached(liveReady(i) ? liveSrc : item.text), caretAt('text', i))"
+              ></div>
+              <button
+                v-if="prefs.longCollapse && isLongText(item.text)"
+                class="link-btn unfold"
+                type="button"
+                @click="textOpen[i] = !textOpen[i]"
+              >{{ textOpen[i] ? '收起' : `展开回复（${lineCount(item.text)} 行）` }}</button>
+            </div>
+            <div v-else-if="item.kind === 'reason' || item.kind === 'step'" class="step-line-wrap">
+              <button
+                class="step-line"
+                type="button"
+                :aria-expanded="!!compactOpen[i]"
+                @click="toggleCompact(i)"
+              >
+                <BusyIcon v-if="compactPending(item, i)" :size="12" />
+                <ThinkIcon v-else-if="item.kind === 'reason'" :size="13" />
+                <i v-else :class="iconOf(item)" aria-hidden="true"></i>
+                <span class="step-line-name">{{ compactName(item) }}</span>
+                <template v-if="compactSummary(item)">
+                  <span class="step-line-sep" aria-hidden="true">·</span>
+                  <span class="step-line-summary" :title="compactSummary(item)">{{ compactSummary(item) }}</span>
+                </template>
+              </button>
+              <div v-if="compactOpen[i]" class="step-line-detail">
+                <template v-if="item.kind === 'reason'">
+                  <div
+                    v-if="prefs.reasonMarkdown"
+                    class="reason-md md"
+                    @mousedown="stopReplyPathSelection" @click="onMdClick"
+                    v-rich-markdown
+                    v-html="renderMarkdownCached(item.text)"
+                  ></div>
+                  <pre v-else class="compact-pre">{{ item.text }}</pre>
+                </template>
+                <template v-else>
+                  <div v-if="item.type === 'note' || item.type === 'insert' || item.type === 'question'" class="compact-note">
+                    {{ item.message || item.question || (item.items ? item.items.join('；') : '') }}
+                  </div>
+                  <div v-else-if="item.type === 'compress'" class="compact-note">{{ compressLine(item) }}</div>
+                  <template v-else>
+                    <CodeDiff v-if="item.diff?.length" :rows="item.diff" :path="pathOf(item)" compact />
+                    <template v-else-if="stepView(item)">
+                      <pre class="step-body compact-pre"><code class="hl" v-html="stepView(item).html"></code></pre>
+                      <div v-if="stepView(item).truncated" class="step-more">
+                        <i class="fas fa-circle-info" aria-hidden="true"></i>
+                        <span>预览已截断（{{ stepView(item).text.length }} / {{ stepView(item).total }} 字），完整结果可点上方复制</span>
+                      </div>
+                    </template>
+                    <div v-if="item.image_token" class="step-shot compact-shot">
+                      <img v-if="!deadShots[item.image_token]" :src="`/api/ai/chat/image/${item.image_token}`" alt="" decoding="async" @error="deadShots[item.image_token] = true" />
+                      <span v-else class="shot-dead">图片已被清理</span>
+                    </div>
+                  </template>
+                </template>
+              </div>
+            </div>
+          </template>
+        </template>
+        <div v-if="!timeline.length" class="body md ef-bubble" @mousedown="stopReplyPathSelection" @click="onMdClick" v-rich-markdown v-html="renderMarkdownCached(content)"></div>
+      </template>
+
+      <template v-else>
       <!-- 长回合折叠的是**上面**那段：最近几段一直留在眼前，流式时这个数跟着长，不用手动往下翻 -->
       <button
         v-if="foldFrom > 0"
@@ -171,7 +274,7 @@
             </details>
           </div>
           <CodeDiff v-else-if="diffOpen(i) && item.diff?.length" :rows="item.diff" :path="pathOf(item)" :compact="!flat" />
-          <div v-else-if="item.kind === 'step' && (preview(item) || item.image_token)" class="step-body-wrap">
+          <div v-else-if="item.kind === 'step' && (stepView(item) || item.image_token)" class="step-body-wrap">
             <!-- 截图类工具：图直接显示在这条回执里（模型看到的和用户看到的是同一张）。
                  双击走内置查看器（缩放/拖拽看细节）；这里不再挂 <a> —— 图的地址是内存里的
                  30 分钟 token，开新标签页多半只会拿到一张过期的「图片已销毁」。 -->
@@ -201,10 +304,16 @@
               />
               <span v-else class="shot-dead">图片已被清理</span>
             </div>
-            <button v-if="preview(item)" class="copy-code" type="button" title="复制" @click.stop="copyText(preview(item))">
+            <button v-if="stepView(item)" class="copy-code" type="button" title="复制完整结果" @click.stop="copyText(stepView(item).full)">
               <i class="fas fa-copy"></i>
             </button>
-            <pre v-if="preview(item)" class="step-body"><code class="hl" v-html="highlightCode(preview(item), guessLang(item))"></code></pre>
+            <template v-if="stepView(item)">
+              <pre class="step-body" :title="stepView(item).truncated ? `仅预览前 ${stepView(item).text.length} 字，共 ${stepView(item).total} 字` : ''"><code class="hl" v-html="stepView(item).html"></code></pre>
+              <div v-if="stepView(item).truncated" class="step-more">
+                <i class="fas fa-circle-info" aria-hidden="true"></i>
+                <span>预览已截断（{{ stepView(item).text.length }} / {{ stepView(item).total }} 字），完整结果可点右上角复制</span>
+              </div>
+            </template>
           </div>
         </div>
 
@@ -231,6 +340,7 @@
       </template>
       <div v-if="!timeline.length" class="body md ef-bubble" @mousedown="stopReplyPathSelection" @click="onMdClick" v-rich-markdown v-html="renderMarkdownCached(content)"></div>
       <ChatPhase v-if="busy && timeline.length" :phase="phase" />
+      </template>
     </template>
     <div v-else class="body user-body ef-bubble ef-bubble--self">
       <template v-for="(sg, i) in userSegments" :key="i">
@@ -271,7 +381,7 @@
 
 <script setup>
 import { computed, reactive, ref, watch, onUnmounted } from 'vue';
-import { highlightCode, langFromPath } from '../../utils/format';
+import { highlightCode, langFromPath, escapeHtml } from '../../utils/format';
 import { diffStats } from '../../utils/diffview';
 import CodeDiff from './CodeDiff.vue';
 import ChatPhase from './ChatPhase.vue';
@@ -333,6 +443,8 @@ const props = defineProps({
   msgId: { type: Number, default: null },
   canRetract: { type: Boolean, default: false },
   busy: { type: Boolean, default: false },
+  /** 本轮从开始到完成的工作耗时（ms）；老记录没有就显示「该段已完成」 */
+  workMs: { type: Number, default: 0 },
   /** 子智能体步骤弹窗那一路：每一步都摊开。那个窗口存在的意义就是「它到底做了什么」，
    *  把工具组折成一行「N 步工具调用」等于把这扇窗要答的问题又藏回去了。 */
   flat: { type: Boolean, default: false },
@@ -377,7 +489,8 @@ function mentionSegments(text) {
   for (const mention of readMentions(text)) {
     if (mention.start > last) segs.push({ text: text.slice(last, mention.start) });
     if (mention.session) {
-      segs.push({ at: true, name: '@' + mention.value, abs: text.slice(mention.start, mention.end), session: mention.session });
+      const suffix = mention.sessionParam ? `:${mention.sessionParam}` : '';
+      segs.push({ at: true, name: '@' + mention.value + suffix, abs: text.slice(mention.start, mention.end), session: mention.session });
       last = mention.end;
       continue;
     }
@@ -509,6 +622,100 @@ const timeline = computed(() => {
   return items;
 });
 
+/* ── 工作步骤详细程度：只影响显示，不影响时间线数据 ────────────────
+   full = 当前完整卡片；compact = 每步一行摘要（无卡片底栏，可点开详情）；
+   minimal = 固定一行只显示当前动作，完成后只显示「该段已完成…」。 */
+const detailMode = computed(() => {
+  if (props.flat) return 'full';
+  const v = prefs.stepDetail;
+  return v === 'compact' || v === 'minimal' ? v : 'full';
+});
+const compactOpen = reactive({});
+function toggleCompact(i) {
+  if (compactOpen[i]) delete compactOpen[i];
+  else compactOpen[i] = true;
+}
+function compactPending(item, i) {
+  return (item.kind === 'reason' && reasonLive(i)) || (item.kind === 'step' && iconBusy(item));
+}
+const COMPACT_NAMES = {
+  write_file: '写入', edit_file: '编辑', read_file: '读取', view_image: '读取图片',
+  run_command: '运行命令', run_background: '后台运行', list_dir: '列出目录',
+  grep: '搜索', glob: '查找文件', delete_file: '删除', delete_dir: '删除目录',
+  rename_file: '重命名', create_dir: '新建目录',
+};
+function oneLineText(value, max = 600) {
+  const t = String(value ?? '').replace(/\s+/g, ' ').trim();
+  return t.length > max ? t.slice(0, max) + '…' : t;
+}
+function compactName(item) {
+  if (!item) return '';
+  if (item.kind === 'reason') return '思考';
+  if (item.kind === 'text') return '回复';
+  const n = item.name || '';
+  if (COMPACT_NAMES[n]) return COMPACT_NAMES[n];
+  if (n) return prettyToolName(n);
+  if (item.type === 'note') return '提示';
+  if (item.type === 'compress') return '压缩上下文';
+  if (item.type === 'question') return '提问';
+  return item.type || '步骤';
+}
+function compactSummary(item) {
+  if (!item) return '';
+  if (item.kind === 'reason') return oneLineText(item.text, 600);
+  if (item.kind !== 'step') return '';
+  if (item.type === 'note' || item.type === 'insert') return oneLineText(item.message || (item.items ? item.items.join('；') : ''), 600);
+  if (item.type === 'question') return oneLineText(item.question || item.message || '', 600);
+  if (item.type === 'compress') return oneLineText(compressLine(item), 600);
+  const parts = [];
+  const path = pathOf(item);
+  if (path) parts.push(path);
+  else {
+    const args = argsLine(item);
+    if (args) parts.push(args);
+  }
+  if (item.diff?.length) {
+    const c = countsOf(item);
+    parts.push(`+${c.added} -${c.removed}`);
+  }
+  if (!parts.length && item.error) parts.push(item.error);
+  if (!parts.length && item.output != null) {
+    parts.push(typeof item.output === 'string' ? item.output : JSON.stringify(item.output));
+  }
+  return oneLineText(parts.join(' '), 600);
+}
+const hasWorkSteps = computed(() => timeline.value.some((it) =>
+  it.kind === 'reason' || (it.kind === 'step' && !(it.type === 'compress' && it.phase === 'skipped'))));
+function formatWorkDuration(ms) {
+  const total = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+  return `${Math.floor(total / 60)}分${total % 60}秒`;
+}
+const minimalStatusText = computed(() => {
+  if (!props.busy) {
+    const ms = Number(props.workMs) || 0;
+    return ms > 0 ? `该段已完成，用时${formatWorkDuration(ms)}` : '该段已完成';
+  }
+  const tl = timeline.value || [];
+  for (let i = tl.length - 1; i >= 0; i--) {
+    const it = tl[i];
+    if (!it) continue;
+    if (it.kind === 'text') {
+      if (String(it.text || '').trim()) return '输出中…';
+      continue;
+    }
+    if (it.kind === 'reason') return '思考中…';
+    if (it.kind === 'step') {
+      if (it.type === 'note') return oneLineText(it.message || '处理中…', 48) || '处理中…';
+      if (it.type === 'compress') return '压缩上下文中…';
+      if (it.type === 'question') return '等待回答…';
+      if (it.type === 'insert') return '正在插入提示词…';
+      const name = prettyToolName(it.name) || '工具';
+      return it.type === 'result' ? `调用 ${name} 已完成 · 思考中…` : `调用 ${name}…`;
+    }
+  }
+  return '思考中…';
+});
+
 /**
  * 流式正文的渲染节流。
  *
@@ -616,11 +823,14 @@ function reasonLive(i) {
  * 其余把短参数摊成 k=v；正文、diff、路径这类已经有自己的位置（编辑卡/路径位），不在这儿重复。
  */
 const ARGS_QUIET_KEYS = new Set(['path', 'new_path', 'content', 'text', 'diff', 'old_string', 'new_string', 'questions', 'options']);
+const ARGS_LINE_CAP = 2000;
+const argsLineCache = new WeakMap();
 /** 一行摘要：命令原文 / 网址 / 短参数。
  *  参数按业界习惯写成 `key: "value"`（逗号分隔），不是 `key=value key=value` ——
  *  后者在只有一个参数时看着像「一行一个」，在 MCP 工具上尤其别扭。
+ *  参数原文可能很长（例如一整段脚本），这里只留前 2000 字并缓存，避免每次渲染都重复拼接/塞进 DOM 和 title。
  */
-function argsLine(item) {
+function buildArgsLine(item) {
   const a = item && item.args;
   if (!a || typeof a !== 'object') return '';
   if (typeof a.command === 'string' && a.command) return a.command;
@@ -630,6 +840,16 @@ function argsLine(item) {
     .filter(([k, v]) => !ARGS_QUIET_KEYS.has(k) && (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean'))
     .map(([k, v]) => `${k}: ${typeof v === 'string' ? JSON.stringify(v) : v}`);
   return kv.join(', ');
+}
+function argsLine(item) {
+  if (!item) return '';
+  const key = item.ref || item;
+  const cached = argsLineCache.get(key);
+  if (cached && cached.args === item.args) return cached.value;
+  const raw = buildArgsLine(item);
+  const value = raw.length > ARGS_LINE_CAP ? raw.slice(0, ARGS_LINE_CAP) + `…（共 ${raw.length} 字）` : raw;
+  argsLineCache.set(key, { args: item.args, value });
+  return value;
 }
 
 // v-html may change after a throttled stream tick. Run only on the actual Markdown node.
@@ -873,27 +1093,58 @@ function compressLine(s) {
   return `压缩失败：${s.message || '未知错误'}（继续用原上下文回答）`;
 }
 
-function preview(s) {
+/* 工具回执的性能闸：一条输出可能有几十万字（grep / read_file / 命令回执）。
+   即使 pre 只露出 180px，以前也把整段字符串全量高亮（无后缀时 hljs.highlightAuto 还会逐语言扫全文）
+   再塞进 DOM 与 title，流式一重渲染就全量重跑；这页只渲染/高亮前一段，完整原文只在点「复制」时取。 */
+const STEP_PREVIEW_CHARS = 12000;
+const STEP_PREVIEW_LINES = 240;
+const stepViewCache = new WeakMap();
+
+function clipStepPreview(full, maxChars, maxLines) {
+  let end = Math.min(full.length, maxChars);
+  let lines = 0;
+  for (let i = 0; i < end; i++) {
+    if (full.charCodeAt(i) === 10) {
+      lines += 1;
+      if (lines >= maxLines) { end = i; break; }
+    }
+  }
+  if (end > 0 && end < full.length) {
+    const code = full.charCodeAt(end - 1);
+    if (code >= 0xD800 && code <= 0xDBFF) end -= 1;   // 不把代理对劈成两半
+  }
+  return { text: full.slice(0, end), truncated: end < full.length };
+}
+
+function stepView(s) {
+  if (!s || s.kind !== 'step' || (s.type !== 'result' && s.type !== 'tool')) return null;
+  const key = s.ref || s;
+  const cached = stepViewCache.get(key);
+  if (cached && cached.type === s.type && cached.error === s.error && cached.output === s.output
+      && cached.args === s.args && cached.path === s.path) return cached.view;
+  let full = '';
   if (s.type === 'result') {
-    let v = s.error || s.output;
-    if (v == null) return s.path ? String(s.path) : '';
-    if (typeof v !== 'string') {
-      try {
-        v = JSON.stringify(v, null, 2);
-      } catch {
-        v = String(v);
-      }
+    const v = s.error || s.output;
+    if (v == null) full = s.path ? String(s.path) : '';
+    else if (typeof v === 'string') full = v;
+    else {
+      try { full = JSON.stringify(v, null, 2); } catch { full = String(v); }
     }
-    return String(v);
+  } else {
+    try { full = JSON.stringify(s.args ?? {}, null, 2); } catch { full = ''; }
   }
-  if (s.type === 'tool') {
-    try {
-      return JSON.stringify(s.args ?? {}, null, 2).substring(0, 400);
-    } catch {
-      return '';
-    }
+  let view = null;
+  if (full) {
+    const maxChars = s.type === 'result' ? STEP_PREVIEW_CHARS : 400;
+    const maxLines = s.type === 'result' ? STEP_PREVIEW_LINES : Number.POSITIVE_INFINITY;
+    const clip = clipStepPreview(full, maxChars, maxLines);
+    // 有明确文件后缀才做语法高亮；没有就纯转义，绝不为了普通命令回执跑 highlightAuto 扫全文。
+    const lang = s.type === 'result' ? guessLang(s) : '';
+    const html = lang ? highlightCode(clip.text, lang) : escapeHtml(clip.text);
+    view = { full, text: clip.text, html, lang, truncated: clip.truncated, total: full.length };
   }
-  return '';
+  stepViewCache.set(key, { type: s.type, error: s.error, output: s.output, args: s.args, path: s.path, view });
+  return view;
 }
 </script>
 
@@ -970,6 +1221,8 @@ function preview(s) {
   padding: 12px 16px;
   white-space: pre-wrap;
   word-break: break-word;
+  /* 用户输入文本的专属字体：只改用户消息与输入框，不动界面字体/附件/芯片。 */
+  font-family: var(--kh-font-input, var(--font));
 }
 /* @文件提及的芯片：点一下复制绝对路径，悬停 title 里先看解析结果 */
 .at-chip {
@@ -1186,6 +1439,16 @@ function preview(s) {
   word-break: break-word;
 }
 .step-body-wrap { position: relative; }
+.step-more {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 0 10px 8px;
+  color: var(--text-3);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.step-more i { margin-top: 2px; font-size: 10px; }
 .copy-code {
   position: absolute;
   top: 6px;
@@ -1205,4 +1468,72 @@ function preview(s) {
   max-height: 180px;
   overflow: auto;
 }
+
+/* 工作步骤：完全折叠的固定一行状态区 */
+.work-mini {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  line-height: 24px;
+  margin: 0 0 4px;
+  color: var(--text-3);
+  font-size: 12px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.work-mini > i, .work-mini > .kh-busy { flex: none; }
+.work-mini.done { color: var(--text-2); }
+.work-mini-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 工作步骤：默认折叠的单行摘要（无卡片、无底栏），点开才在下方给详情 */
+.step-line-wrap { margin: 0; }
+.step-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.65;
+  text-align: left;
+  cursor: pointer;
+}
+.step-line:hover { color: var(--text); }
+.step-line:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; border-radius: 4px; }
+.step-line > i, .step-line > .kh-busy { flex: none; width: 12px; font-size: 11px; color: var(--text-3); text-align: center; }
+.step-line-name { flex: none; color: var(--text); }
+.step-line-sep { flex: none; color: var(--text-3); }
+.step-line-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+}
+.step-line-detail { margin: 2px 0 8px 19px; color: var(--text-2); font-size: 12px; }
+.compact-note { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; color: var(--text-2); }
+.compact-pre {
+  margin: 4px 0 0;
+  padding: 6px 0;
+  background: transparent;
+  border: 0;
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--text-3);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 260px;
+  overflow: auto;
+}
+.compact-shot { margin-top: 6px; }
 </style>

@@ -80,7 +80,10 @@ function validateVoiceModelBody(body) {
 }
 
 router.get('/models', wrap((req, res) => {
-  const list = db.prepare('SELECT * FROM ai_voice_models ORDER BY id ASC').all();
+  const list = db.prepare('SELECT * FROM ai_voice_models ORDER BY id ASC').all().map((row) => {
+    const { api_key: key, ...rest } = row;
+    return { ...rest, has_key: !!key };
+  });
   const active = activeRow();
   ok(res, { list, active_id: active?.id ?? null });
 }));
@@ -102,7 +105,9 @@ router.put('/models/:id', wrap((req, res) => {
   if (!Number.isInteger(id) || id < 1) return fail(res, 400, '无效的语音模型 ID');
   const existing = db.prepare('SELECT * FROM ai_voice_models WHERE id = ?').get(id);
   if (!existing) return fail(res, 404, '语音模型不存在');
-  const v = validateVoiceModelBody({ ...existing, ...(req.body || {}) });
+  const body = { ...(req.body || {}) };
+  if (!String(body.api_key ?? '').trim()) delete body.api_key;
+  const v = validateVoiceModelBody({ ...existing, ...body });
   if (v.error) return fail(res, 400, v.error);
   const m = v.value;
   db.prepare(

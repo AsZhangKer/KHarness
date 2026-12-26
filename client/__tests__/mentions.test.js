@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { mentionAt, insertMention, readMentions } from '../src/utils/mentions.js';
+import { mentionAt, insertMention, readMentions, formatRoundSelection, sessionMention } from '../src/utils/mentions.js';
+import { messageRoundIndexes, intersectRounds } from '../src/utils/round-selection.js';
 
 describe('@ 引用', () => {
   it('光标移到文件名中间时，选择候选会替换整个旧名字', () => {
@@ -71,6 +72,55 @@ describe('@ 引用', () => {
     const adjacent = '比较：' + parts.map(x => draft.slice(x.start, x.end)).join('') + '，正文别改';
     expect(readMentions(adjacent).map(x => x.value)).toEqual(parts.map(x => x.value));
     expect(readMentions('@src/Makefile')[0].value).toBe('src/Makefile');
+  });
+  it('会话引用后缀可带 :latest 或非正整数，范围覆盖后缀且不吞正整数', () => {
+    const uuid = 'aabbccdd-1111-4222-8333-445566778899';
+    for (const suffix of [':latest', ':0', ':00', ':-0', ':-1', ':-12', ':-2~-10', ':-10~-2', ':latest~-2', ':-1,-3,-10', ':latest,-3']) {
+      const text = `请看 @ [Desktop/1](kh-session:${uuid})${suffix} 继续`;
+      const [m] = readMentions(text);
+      expect(m).toMatchObject({ session: uuid, value: 'Desktop/1', sessionParam: suffix.slice(1) });
+      expect(text.slice(m.start, m.end)).toBe(`@ [Desktop/1](kh-session:${uuid})${suffix}`);
+    }
+    const spaced = `@[Desktop/1](kh-session:${uuid}) :latest 继续`;
+    expect(readMentions(spaced)[0]).toMatchObject({ session: uuid, sessionParam: 'latest' });
+    const positive = `@[Desktop/1](kh-session:${uuid}):1 继续`;
+    const [p] = readMentions(positive);
+    expect(p.sessionParam).toBe('');
+    expect(positive.slice(p.start, p.end)).toBe(`@[Desktop/1](kh-session:${uuid})`);
+  });
+  it('多选轮次生成连续 ~ 或离散 , 后缀，并按从新到旧映射消息轮次', () => {
+    expect(formatRoundSelection([2, 3, 4, 5, 6, 7, 8, 9, 10])).toBe('-2~-10');
+    expect(formatRoundSelection([10, 3, 1, 3])).toBe('-1,-3,-10');
+    expect(formatRoundSelection([0, 1, 2])).toBe('latest~-2');
+    expect(formatRoundSelection([0, 2])).toBe('latest,-2');
+    expect(formatRoundSelection([0])).toBe('latest');
+    expect(formatRoundSelection([])).toBe('');
+    const uuid = 'aabbccdd-1111-4222-8333-445566778899';
+    expect(sessionMention('会话', uuid, '项目', '-2~-10'))
+      .toBe(`@[项目/会话](kh-session:${uuid}):-2~-10`);
+    const msgs = [
+      { role: 'user', content: '问题1' }, { role: 'assistant', content: '回答1' },
+      { role: 'user', content: '问题2' }, { role: 'assistant', content: '回答2 [[img:cache]]' },
+      { role: 'user', content: '问题3' }, { role: 'assistant', content: '回答3' },
+    ];
+    expect(messageRoundIndexes(msgs)).toEqual([2, 2, 1, 1, 0, 0]);
+    expect(messageRoundIndexes([
+      { role: 'user', content: '临时消息', speaker: 'subagent' }, ...msgs,
+    ])).toEqual([null, 2, 2, 1, 1, 0, 0]);
+    expect(messageRoundIndexes([{ role: 'assistant', content: '只有回答' }])).toEqual([null]);
+  });
+  it('拖动框选按消息矩形相交命中轮次，边界相切不算', () => {
+    const rects = [
+      { round: 0, left: 10, top: 10, right: 100, bottom: 50 },
+      { round: 1, left: 10, top: 60, right: 100, bottom: 100 },
+      { round: 2, left: 10, top: 110, right: 100, bottom: 150 },
+    ];
+    expect(intersectRounds(rects, { left: 5, top: 5, right: 20, bottom: 70 })).toEqual([0, 1]);
+    expect(intersectRounds(rects, { left: 100, top: 0, right: 200, bottom: 200 })).toEqual([]);
+    expect(intersectRounds(rects, { left: 10, top: 50, right: 100, bottom: 60 })).toEqual([]);
+    expect(intersectRounds(rects, { left: 10, top: 49, right: 100, bottom: 61 })).toEqual([0, 1]);
+    expect(intersectRounds(rects, { left: 15, top: 120, right: 30, bottom: 130 })).toEqual([2]);
+    expect(intersectRounds([], { left: 0, top: 0, right: 10, bottom: 10 })).toEqual([]);
   });
   it('工具名完整保留，包括比旧限制更长的名字，不误识别邮箱', () => {
     const name = 'mcp_example_' + 'long-tool_name'.repeat(25);

@@ -1,5 +1,5 @@
 <template>
-  <div ref="railEl" class="jump-rail" aria-label="消息快速定位" @wheel.prevent="onWheel">
+  <div ref="railEl" class="jump-rail" :style="jumpStyle" aria-label="消息快速定位" @wheel.prevent="onWheel">
     <div class="ticks" :style="{ maxHeight: ticksMaxHeight + 'px' }" @mouseleave="hover = -1">
       <!-- 上方还有更多：三个小圆点，而不是一根长胶囊（用户点名） -->
       <div v-if="win.above || win.below" class="more" :class="{ spacer: !win.above }">
@@ -11,6 +11,7 @@
         :key="t.id"
         class="tick"
         type="button"
+        :data-turn-id="t.id"
         :class="{ peak: hover === i }"
         :style="{ '--w': wave(i), '--d': dist(i) }"
         @click="$emit('goto', t.id)"
@@ -31,17 +32,31 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { turnsFromMessages } from './jump-turns';
 
 const props = defineProps({
   messages: { type: Array, default: () => [] },
+  /** 完整历史轮次索引 [{ id, q, a }]；不给时退回按 messages 推导（设置预览与旧调用仍兼容） */
+  turns: { type: Array, default: null },
+  /** 定位条长度倍率（设置里的 60%–200%，1 = 当前默认长度）；由界面偏好的定位条长度传入 */
+  scale: { type: Number, default: 1 },
+  /** 切换会话时重置翻页位置，避免把上一条会话的 offset 带过来 */
+  resetKey: { type: [String, Number], default: '' },
 });
 defineEmits(['goto']);
+
+const jumpScale = computed(() => Math.min(2, Math.max(0.6, Number(props.scale) || 1)));
+const jumpStyle = computed(() => ({
+  '--jump-max-px': `${(280 * jumpScale.value).toFixed(2)}px`,
+  '--jump-max-pct': `${(65 * jumpScale.value).toFixed(2)}%`,
+}));
 
 const hover = ref(-1);
 const railEl = ref(null);
 const TICK_H = 13;
 const MORE_H = 11;
+const MAX_TICKS = 30;   // 最多显示 30 个定位点
 const MAX_HEIGHT = 280;
 const RAIL_H = ref(MAX_HEIGHT); // 容器中心的有限视窗，不随消息数量增高
 const offset = ref(0);      // 从末尾往前翻了多少条（0 = 停在最新）
@@ -61,29 +76,22 @@ function dist(i) {
   return hover.value < 0 ? 0 : Math.abs(i - hover.value);
 }
 
-const turns = computed(() => {
-  const list = props.messages || [];
-  const out = [];
-  for (let i = 0; i < list.length; i++) {
-    const m = list[i];
-    if (m.role !== 'user') continue;
-    const ai = list[i + 1] && list[i + 1].role === 'assistant' ? list[i + 1] : null;
-    const q = clip(m.content, 48);
-    const a = clip(ai?.content || '…', 64);
-    out.push({ id: m.id != null ? m.id : i, q, a });
-  }
-  return out;
-});
+const turnList = computed(() => (
+  Array.isArray(props.turns) ? props.turns : turnsFromMessages(props.messages)
+));
 
-/** 一屏能放几条（两头各留一个「还有更多」的位置） */
-const maxTicks = computed(() => Math.max(3, Math.floor((RAIL_H.value - MORE_H * 2) / TICK_H)));
+/** 一屏能放几条（上下各留一个「还有更多」位置）：点距始终用默认 13px，长度设置只是最大上限。 */
+const maxTicks = computed(() => Math.min(
+  MAX_TICKS,
+  Math.max(3, Math.floor((RAIL_H.value - MORE_H * 2) / TICK_H)),
+));
 
 /**
  * 当前窗口：默认停在**最近**的若干条；滚轮往上就往前翻。
  * 上下都还有更多时给出 above/below，用三个小圆点表示「还能再翻」。
  */
 const win = computed(() => {
-  const all = turns.value;
+  const all = turnList.value;
   const n = maxTicks.value;
   if (all.length <= n) return { list: all, above: false, below: false };
   const maxOffset = all.length - n;
@@ -99,7 +107,7 @@ const ticksMaxHeight = computed(() => RAIL_H.value);
 /** 滚轮：鼠标落在定位条上就上下翻看（一次 2 条，按住 shift 翻得更快） */
 function onWheel(e) {
   const step = e.shiftKey ? 6 : 2;
-  const maxOffset = Math.max(0, turns.value.length - maxTicks.value);
+  const maxOffset = Math.max(0, turnList.value.length - maxTicks.value);
   if (maxOffset <= 0) return;
   const dir = e.deltaY > 0 ? -step : step;   // 下滚 = 看更新的（offset 减小）
   offset.value = Math.min(Math.max(offset.value + dir, 0), maxOffset);
@@ -108,26 +116,40 @@ function onWheel(e) {
 
 // 高度用 ResizeObserver 量，并做 6px 滞回：容器高度在流式/输入框长高时会有 1~2px 抖动，
 // 每次都重算条数会让整条定位器跟着上下跳（用户报的「随聊天滚动轻微移动」就是它）。
+// scale 变化时（设置里拖定位条长度）必须立刻重量一次：即使外框高度没变到 6px 阈值，
+// 也要在第一帧按新长度重算可见条数。
 let ro = null;
+function syncRailHeight(force = false) {
+  const el = railEl.value;
+  if (!el) return;
+  const h = el.clientHeight;
+  if (!h) return;
+  if (force || Math.abs(h - RAIL_H.value) >= 6) RAIL_H.value = h;
+}
 onMounted(() => {
   const el = railEl.value;
   if (!el) return;
   RAIL_H.value = el.clientHeight || RAIL_H.value;
   if (typeof ResizeObserver !== 'undefined') {
-    ro = new ResizeObserver(() => {
-      const h = el.clientHeight;
-      if (!h) return;
-      if (Math.abs(h - RAIL_H.value) >= 6) RAIL_H.value = h;   // 小于一格的抖动不理
-    });
+    ro = new ResizeObserver(() => syncRailHeight(false));
     ro.observe(el);
   }
 });
-onBeforeUnmount(() => { try { ro && ro.disconnect(); } catch (e) { /* 已断开 */ } });
-
-function clip(s, n) {
-  const t = String(s || '').replace(/\s+/g, ' ').trim();
-  return t.length > n ? t.slice(0, n) + '…' : t;
+function clampOffset() {
+  const maxOffset = Math.max(0, turnList.value.length - maxTicks.value);
+  offset.value = Math.min(Math.max(offset.value, 0), maxOffset);
 }
+watch(() => props.scale, async () => {
+  await nextTick();
+  syncRailHeight(true);
+  clampOffset();
+});
+watch(() => props.resetKey, () => {
+  offset.value = 0;
+  hover.value = -1;
+});
+watch([() => turnList.value.length, maxTicks], clampOffset);
+onBeforeUnmount(() => { try { ro && ro.disconnect(); } catch (e) { /* 已断开 */ } });
 </script>
 
 <style scoped>
@@ -137,8 +159,9 @@ function clip(s, n) {
   width: 20px;
   flex-shrink: 0;
   align-self: center;
-  height: min(280px, 65%);
-  max-height: 280px;
+  /* 100% = 原来的默认长度（min(280px, 65%)）；60%–200% 等比缩放，同时不超出容器高度。 */
+  height: min(var(--jump-max-px, 280px), var(--jump-max-pct, 65%), calc(100% - 8px));
+  max-height: none;
   min-height: 0;
   display: flex;
   align-items: center;
@@ -150,12 +173,12 @@ function clip(s, n) {
   display: flex;
   flex-direction: column;
   align-items: center;
+  /* 点距固定用默认 13px 紧凑排列并居中；长度设置只是最大高度上限，不足一屏时不拉伸间距。
+     不用 mask 渐隐两端，否则紧贴边缘的「还有更多」三个点会被渐隐吃掉。 */
   justify-content: center;
   gap: 0;
   overflow: hidden;
-  mask-image: linear-gradient(to bottom, transparent, #000 min(22px, 15%), #000 max(calc(100% - 22px), 85%), transparent);
 }
-.ticks:focus-within { mask-image: none; }
 .tick { flex: 0 0 13px;
   display: flex;
   align-items: center;
@@ -196,8 +219,8 @@ function clip(s, n) {
   align-items: center;
   justify-content: center;
   gap: 2px;
+  flex: 0 0 11px;
   height: 11px;
-  flex-shrink: 0;
 }
 .more.spacer { visibility: hidden; }
 .more span {
@@ -231,7 +254,7 @@ function clip(s, n) {
   color: var(--text-3);
   white-space: pre-wrap;
 }
-:global(html[data-motion='off']) .dot { transform: none; transition: none; }
+:global(html[data-motion='off'] .dot) { transform: none; transition: none; }
 @media (prefers-reduced-motion: reduce) {
   .dot { transform: none; transition: none; }
 }

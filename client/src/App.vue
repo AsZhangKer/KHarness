@@ -1,7 +1,11 @@
 <template>
-  <FloatingAssistantPage v-if="MODE === 'floating'" />
+  <template v-if="MODE === 'floating'">
+    <FloatingAssistantPage />
+    <TextContextMenu />
+  </template>
   <template v-else>
   <ThemeBackdrop />
+  <TextContextMenu />
   <!-- 独立浏览器窗口（URL 带 ?kh=browser）：整页只有这一栏，没有左栏 / 自绘顶栏 / 挂件 -->
   <template v-if="BARE">
     <BrowserWindowPage />
@@ -21,14 +25,23 @@
     <ImageViewer />
     <!-- 后台日志悬浮窗：只在开发版（版本号带 d）会 open，正式版这扇窗压根不出现 -->
     <LogFloat />
+    <!-- 内置浏览器只有这一份长期实例：Teleport 到聊天页右栏槽位；离开聊天页时停在隐藏区继续轮询，
+         AI 调用浏览器工具也不会因为当前不在聊天页而失联。 -->
+    <div class="browser-global-parking" v-show="false">
+      <Teleport :to="browserHostTarget" :disabled="!browserHostEl">
+        <BrowserPanel />
+      </Teleport>
+    </div>
   </div>
   </template>
   </template>
 </template>
 
 <script setup>
-import { defineAsyncComponent, onMounted } from 'vue';
+import { computed, defineAsyncComponent, onMounted } from 'vue';
 import AppShell from './layouts/AppShell.vue';
+import BrowserPanel from './features/chat/BrowserPanel.vue';
+import { browserHost } from './features/chat/browser-host';
 import WindowBar from './ui/WindowBar.vue';
 import UiToasts from './ui/UiToasts.vue';
 import ConfirmDialog from './ui/ConfirmDialog.vue';
@@ -36,6 +49,7 @@ import PromptDialog from './ui/PromptDialog.vue';
 import ImageViewer from './ui/ImageViewer.vue';
 import LogFloat from './ui/LogFloat.vue';
 import ThemeBackdrop from './ui/ThemeBackdrop.vue';
+import TextContextMenu from './ui/TextContextMenu.vue';
 import { uiPrefs } from './stores/prefs';
 import { readAppInfoForDev } from './stores/debuglog';
 
@@ -45,6 +59,8 @@ const MODE = new URLSearchParams(window.location.search).get('kh');
 const BARE = MODE === 'browser';
 const FloatingAssistantPage = defineAsyncComponent(() => import('./features/chat/FloatingAssistantPage.vue'));
 const BrowserWindowPage = defineAsyncComponent(() => import('./features/chat/BrowserWindowPage.vue'));
+const browserHostEl = computed(() => browserHost.el.value);
+const browserHostTarget = computed(() => browserHostEl.value || 'body');
 
 // 界面偏好（提示音、折叠方式、压缩保留条数…）开屏拉一次，深处组件直接用，不再各自读 localStorage
 // 「调试」板块的显不显示也在这里一次定死：判据就是关于页那串版本号结不结尾带 d

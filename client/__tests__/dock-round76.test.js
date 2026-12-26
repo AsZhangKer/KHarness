@@ -2,7 +2,7 @@
  * 第七十六轮 ⑤⑥⑦：右栏子智能体与修改历史这两块的前端形状。
  *
  * 他点名的三件事都在这里量，不看源码猜：
- *   · 子智能体一行一路，只有名称 + 一颗红/绿点；名称不许换行（超出省略号）；点开=步骤弹窗，右键=停止/删除；
+ *   · 子智能体一行一路，只剩状态图标 + 名称；名称不许换行（超出省略号）；点开=步骤弹窗，右键=停止/删除；
  *   · 人工派发那张卡整个拿掉（侧栏不再替人派活）；
  *   · 修改历史标题只显文件名、第二行才是路径，「展开」改成「审阅」，弹窗里是彩色 diff + 那颗红色撤销。
  *
@@ -10,6 +10,8 @@
  * 断言要看整棵 body；卸载必须逐个来，漏一个就带着 5s 轮询活到下一个用例。
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
 import { createApp, h, nextTick } from 'vue';
 
 const CHAT = 42;
@@ -158,28 +160,56 @@ it('计划、后台和子智能体直接使用 dock-body 的面板空间，用�
 });
 
 describe('右栏子智能体卡片', () => {
-  it('一行一路：只有名称与一颗点，行内不再摆一排按钮', async () => {
+  it('一行一路：只有状态图标与名称，行内不再摆一排按钮', async () => {
     const dock = await mount(ChatDock, { tasks: [], history: [] });
     await openAgentsTab(dock);
     const rows = dock.host.querySelectorAll('.ag-row');
     expect(rows.length).toBe(2);
     for (const r of rows) {
       expect(r.querySelectorAll('button').length).toBe(0);
-      expect(r.querySelector('.ag-dot')).toBeTruthy();
+      expect(r.querySelector('.ag-state, .ag-ring')).toBeTruthy();
       expect(r.querySelector('.ag-name')).toBeTruthy();
     }
     expect(rows[0].querySelector('.ag-name').textContent).toBe('摸认证流程');
   });
 
-  it('红点=还在跑，绿点=已停下；名称与状态都写进 title（卡片上不占版面）', async () => {
+  it('工作中转圈、已完成对勾圆，不再用红绿圆点；名称与状态都写进 title', async () => {
     const dock = await mount(ChatDock, { tasks: [], history: [] });
     await openAgentsTab(dock);
     const rows = dock.host.querySelectorAll('.ag-row');
-    expect(rows[0].querySelector('.ag-dot').className).toContain('run');
-    expect(rows[1].querySelector('.ag-dot').className).toContain('stop');
+    const run = rows[0].querySelector('.ag-state.run');
+    expect(run).toBeTruthy();
+    expect(run.classList.contains('kh-busy')).toBe(true);
+    expect(rows[0].querySelector('.ag-dot')).toBeNull();
+    const done = rows[1].querySelector('.ag-state.done');
+    expect(done).toBeTruthy();
+    expect(done.classList.contains('fa-circle-check')).toBe(true);
+    expect(rows[1].querySelector('.ag-dot')).toBeNull();
     expect(rows[1].getAttribute('title')).toContain('查打包慢');
     expect(rows[1].getAttribute('title')).toContain('已交回');
     expect(rows[1].getAttribute('title')).toContain('找出 win-unpacked 打包耗时的步骤');
+  });
+
+  it('失败、被停止等意外结束显示红色圈，不显示对勾或转圈', async () => {
+    fx.agents = [
+      RUNNING,
+      DONE,
+      { id: 'sa-fail-1', name: '中断任务', status: 'failed', running: false, task: '出错了', created_at: '2026-10-12 08:00:00' },
+      { id: 'sa-kill-1', name: '被停任务', status: 'killed', running: false, task: '被用户停止', created_at: '2026-10-12 07:00:00' },
+    ];
+    const dock = await mount(ChatDock, { tasks: [], history: [] });
+    await openAgentsTab(dock);
+    const rows = dock.host.querySelectorAll('.ag-row');
+    expect(rows.length).toBe(4);
+    for (const row of [rows[2], rows[3]]) {
+      expect(row.querySelector('.ag-ring.err')).toBeTruthy();
+      expect(row.querySelector('.ag-state')).toBeNull();
+    }
+    expect(rows[2].getAttribute('title')).toContain('失败');
+    expect(rows[3].getAttribute('title')).toContain('已停止');
+    const src = fs.readFileSync(path.join(__dirname, '../src/features/chat/DockPane.vue'), 'utf8');
+    expect(src).toMatch(/\.ag-state\.run\s*\{[^}]*color:\s*var\(--accent\)/);
+    expect(src).toMatch(/\.ag-ring\s*\{[^}]*border:\s*1\.6px solid var\(--danger\)/);
   });
 
   it('点卡片 = 开步骤弹窗（emit open-agent 带 id）', async () => {

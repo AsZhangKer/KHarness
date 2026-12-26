@@ -209,7 +209,7 @@ function remove(item) {
 .qp-foot { margin: 10px 0 0; font-size: 11px; line-height: 1.55; color: var(--text-3); }
 .queue-pop-enter-active, .queue-pop-leave-active { transition: opacity 0.15s ease, transform 0.15s ease; }
 .queue-pop-enter-from, .queue-pop-leave-to { opacity: 0; transform: translateY(4px); }
-:global(:root[data-theme='endfield']) .queue-wrap { max-width: none; }
-:global(html[data-motion='off']) .qb-chevron { transition: none; }
+:global(:root[data-theme='endfield'] .queue-wrap) { max-width: none; }
+:global(html[data-motion='off'] .qb-chevron) { transition: none; }
 @media (prefers-reduced-motion: reduce) { .qb-chevron { transition: none; } }
 </style>

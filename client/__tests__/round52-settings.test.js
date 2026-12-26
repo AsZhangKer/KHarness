@@ -38,7 +38,7 @@ describe('1.5.52 标题栏、思考 Markdown 与 API 中转界面接线', () => 
     expect(settings).toContain('基于 KHarness 的 API 中转');
     expect(settings).toContain('class="row relay-switch-row"');
     expect(settings).toContain('toggleRelay(!relayStore.state.enabled)');
-    expect(shell).toContain("if (relayStore.state.enabled) modelItems.push({ to: '/relay', label: '中转'");
+    expect(shell).toContain("if (relayStore.state.enabled) modelItems.push({ to: '/relay', label: '模型中转'");
     expect(router).toContain("path: '/relay'");
     expect(router).toContain("features/relay/RelayPage.vue");
   });

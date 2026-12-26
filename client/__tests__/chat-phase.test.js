@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
 import { createApp, h, nextTick, ref } from 'vue';
 import ChatMessage from '../src/features/chat/ChatMessage.vue';
 import { THINKING_LINES } from '../src/copy/thinking-lines';
+
+const PHASE_SRC = fs.readFileSync(path.resolve(__dirname, '../src/features/chat/ChatPhase.vue'), 'utf8');
 
 let app, host;
 function mountTurn() {
@@ -30,6 +34,19 @@ async function tick(ms) {
 }
 
 describe('聊天底部状态', () => {
+  it('去掉状态句前的旋转圆圈，改为文字波纹变暗渐变（尊重动效关闭）', async () => {
+    mountTurn();
+    expect(host.querySelector('.phase .kh-busy')).toBeNull();
+    expect(host.querySelector('.phase svg')).toBeNull();
+    expect(host.querySelector('.phase-text')).toBeTruthy();
+    expect(PHASE_SRC).not.toContain('BusyIcon');
+    expect(PHASE_SRC).toContain('background-clip: text');
+    expect(PHASE_SRC).toContain('color-mix(in srgb, currentColor 22%, transparent)');
+    expect(PHASE_SRC).toContain('@keyframes phase-wave');
+    expect(PHASE_SRC).toContain("html[data-motion='off'] .phase-text");
+    expect(PHASE_SRC).toContain('prefers-reduced-motion');
+  });
+
   it('每 8 秒换一句，时间线增长时不重抽或重新计时', async () => {
     vi.spyOn(Math, 'random').mockReturnValue(0);
     const { label, timeline } = mountTurn();

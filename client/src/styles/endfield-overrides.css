@@ -115,6 +115,29 @@
 
 :root[data-theme='endfield'] .rail .options-action > i { order: 0; }
 
+/* 左栏「更多」固定为一颗仅图标的小方块：不再随栏宽退回胶囊，也不保留右端斜纹/圆盘 */
+:root[data-theme='endfield'] .rail .action.more-action {
+  width: 36px;
+  height: 36px;
+  min-height: 36px;
+  padding: 0;
+  justify-content: center;
+  border-radius: var(--radius-sm);
+  flex: none;
+}
+:root[data-theme='endfield'] .rail .action.more-action::after { display: none; }
+:root[data-theme='endfield'] .rail .action.more-action > i {
+  order: 0;
+  margin: 0;
+  width: auto;
+  height: auto;
+  border-radius: 0;
+  display: inline-block;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+}
+
 /* ──────────────────────────────────────────────────────────────────────────
    四 · 左栏父子级换成 ai_generate/HIGHLIGHT_STROKE/子项展开栏.html 的 ui-accordion
    母本读数（原样搬，只按 app 尺度等比缩）：

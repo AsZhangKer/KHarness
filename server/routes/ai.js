@@ -29,6 +29,7 @@ require('../utils/extools');    // 副作用注册：后台任务 / 长期记忆
 require('../utils/inapp');      // 副作用注册：内置浏览器（动作实际在桌面窗口里执行）
 const cuse = require('../utils/cuse');        // 副作用注册 + Computer Use 审批门：cu_*（仅实验室开关启用，不在工具页列出）
 const pagecap = require('../utils/pagecap');   // 长文本进上下文前的预算 + 落盘 + 续取
+const webFetchGuard = require('../utils/web-fetch-guard');   // web_fetch 的 SSRF 校验与受控重定向
 const ctxparts = require('../utils/ctxparts'); // 工具往返入库 + 单条/总量 pruner（opencode 口径）
 const proxylayer = require('../utils/proxy');   // 代理统一判定：全局禁用开关 + 代理连不上退回直连
 const subagent = require('../utils/subagent');
@@ -101,17 +102,7 @@ function oneLine(text, max = 200) {
   return String(text ?? '').replace(/\s+/g, ' ').trim().substring(0, max);
 }
 
-/**
- * 「这段话是在说它打算动手，而不是在回答」——只用来判一件很窄的事：
- * Agent 模式下一轮跑完、**一次工具都没调**，而正文里出现了这类意图词，就认为它是"忘了调用工具"。
- * 判据刻意收得很紧（必须是明确的动作承诺），普通闲聊/结论不会被误判；而且每回合最多追问一次。
- */
-const ACTION_INTENT_RX = /(我来|让我|我先|我来先|接下来我|下面我|现在先(?:去|来|读|看|查|打开|运行|执行|改|写)|我会先|我这就|马上(?:去|来|读|看|查)|先(?:读|看|查|运行|执行|打开)一下|I'?ll\b|I will\b|Let me\b|First,? I|Next,? I|Now I(?:'| a)?m? (?:going to|will))/i;
-function hasActionIntent(text) {
-  const s = String(text || '');
-  if (!s.trim() || s.length > 2000) return false;    // 长篇正文多半是真回答，不是一句"我这就去"
-  return ACTION_INTENT_RX.test(s);
-}
+
 const CHAT_TIMEOUT_MS = 120 * 1000;
 const APP_ROOT = path.join(__dirname, '..', '..');           // 程序根目录（应用自己的东西写在这下面）
 // 自由会话（没挂项目、也不是远程）的默认工作目录 = 当前用户的桌面。
@@ -521,6 +512,11 @@ function decideApproval2(chatId, name, args, cwd, projectRoot, bypass, cuPre) {
     if (cuPre.need) return { need: true, level: 'red', reason: cuPre.reason, isHigh: true, cuGrant: true };
   }
   const whiteAllowed = pv.verdict === 'allow';
+  // 自带管理动作只处理已登记且归属当前会话的对象：名称里的 kill 不代表 shell 的 taskkill，
+  // 不进入危险命令/进程终止审批；权限黑名单已在上方拦截。
+  if (name === 'background_kill' || name === 'agent_kill') {
+    return { need: false, level: null, reason: null, isHigh: false };
+  }
   if (name === 'skill_manage' && isManagementWrite(name, args)) {
     return { need: true, level: 'orange', reason: `修改自定义技能：${String(args.action)} ${String(args.key || '')}`, isHigh: false, onceOnly: true };
   }
@@ -563,7 +559,7 @@ function decideApproval2(chatId, name, args, cwd, projectRoot, bypass, cuPre) {
   // 普通读操作（read/view_image/list/grep/glob/web_fetch/load_skill）、只读的后台任务与记忆查询、
   // 以及开关型扩展工具里的只读联网接口 —— 绝不需要审批
   const READ_ONLY = new Set(['read_file', 'view_image', 'list_dir', 'grep', 'glob', 'web_fetch', 'load_skill', 'use_skill',
-    'background_status', 'background_list']);
+    'background_status', 'background_list', 'session_read']);
   if (READ_ONLY.has(name) || toolgate.isGateTool(name)) {
     // 但读操作命中「越界/敏感目录」仍需审批（默认模式下原逻辑即如此）
     if (base) return { need: true, level, reason, isHigh: false };
@@ -981,10 +977,20 @@ function autoReviewPayload(name, args, dec, requestText, patterns, autoLevel) {
     autoLevel,
     tool: name,
     args: safeArgs,
+    ...approvalCallTime(),
     level: dec.level || null,
     high: !!dec.isHigh,
     reason: clip(dec.reason || '', 300),
   };
+}
+function approvalCallTime(now = new Date()) {
+  let local = '';
+  let timezone = '';
+  try {
+    local = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'medium' }).format(now);
+    timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+  } catch (e) { /* 环境缺 Intl 时至少保留 ISO 时间 */ }
+  return { called_at: now.toISOString(), called_at_local: local, timezone };
 }
 
 // ---------- 审批等待：挂起工具执行，等待前端用户裁决 ----------
@@ -1340,7 +1346,7 @@ const INTERJECT_MAX_CHARS = 20000;
 router.post('/chats/:id/interject', wrap((req, res) => {
   const chatId = Number(req.params.id);
   const live = Number.isInteger(chatId) ? liveTurns.get(chatId) : null;
-  if (!live || typeof live.interject !== 'function') return ok(res, { active: false }, '当前没有进行中的回复');
+  if (!live || typeof live.interject !== 'function') return ok(res, { active: false, items: readInsertBuffer(chatId) }, '当前没有进行中的回复');
   if (String(req.body?.text ?? '').trim().length > INTERJECT_MAX_CHARS) return fail(res, 400, `插话内容最多 ${INTERJECT_MAX_CHARS} 字`);
   const r = appendInsertBuffer(chatId, req.body?.text, INTERJECT_MAX_CHARS);
   if (r.error) return fail(res, 400, r.error);
@@ -1349,9 +1355,9 @@ router.post('/chats/:id/interject', wrap((req, res) => {
     const i = list.lastIndexOf(r.list[r.list.length - 1]);
     if (i >= 0) list.splice(i, 1);
     writeJsonCol(chatId, 'insert_buffer', list);
-    return ok(res, { active: false }, '当前回复已结束');
+    return ok(res, { active: false, items: list }, '当前回复已结束');
   }
-  ok(res, { active: true }, '已作为插话发送');
+  ok(res, { active: true, items: readInsertBuffer(chatId) }, '已作为插话发送');
 }));
 
 const getLoadedSkills = (chatId) => readJsonCol(chatId, 'loaded_skills');
@@ -1366,6 +1372,22 @@ router.post('/chats/:id/insert', wrap((req, res) => {
   const r = appendInsertBuffer(chatId, req.body?.text);
   if (r.error) return fail(res, 400, r.error);
   ok(res, { items: r.list }, `已加入待注入队列（当前 ${r.list.length} 条，将在工具结果回喂时注入）`);
+}));
+
+router.put('/chats/:id/insert', wrap((req, res) => {
+  const chatId = entityId(db, 'ai_chats', req.params.id);
+  if (!Number.isInteger(chatId) || chatId < 1) return fail(res, 400, '无效的对话ID');
+  if (!Array.isArray(req.body?.items)) return fail(res, 400, 'items 必须是数组');
+  if (req.body.items.length > INSERT_MAX_ITEMS) return fail(res, 400, `最多保留 ${INSERT_MAX_ITEMS} 条插话`);
+  const items = [];
+  for (const raw of req.body.items) {
+    const body = String(raw ?? '').trim();
+    if (!body) return fail(res, 400, '插话内容不能为空');
+    if (body.length > INTERJECT_MAX_CHARS) return fail(res, 400, `插话内容最多 ${INTERJECT_MAX_CHARS} 字`);
+    items.push(body);
+  }
+  if (!writeJsonCol(chatId, 'insert_buffer', items)) return fail(res, 500, '保存插话失败');
+  ok(res, { items }, `已更新 ${items.length} 条插话`);
 }));
 
 router.delete('/chats/:id/insert', wrap((req, res) => {
@@ -2211,6 +2233,7 @@ function listSkills() {
         s.custom = src.label === '自定义';
         s.source = src.label;
         s.source_dir = src.dir;
+        s.entry_path = ent.file;
         byName.set(s.name, s);
       } catch (e) { /* 单文件损坏跳过 */ }
     }
@@ -2549,6 +2572,7 @@ for (const [name, description] of Object.entries({
   ...Object.fromEntries(Object.entries(SCHEDULED_ACTIONS).map(([tool, action]) => [tool, scheduleDescriptions[action] + '。仅管理当前会话创建或用户创建的任务。'])),
   skill_manage: '管理 KHarness 自定义技能：列出、读取、创建单文件或标准目录、更新入口、移入回收站、查看历史和回滚。内置和外部技能不在此工具的写入范围内。',
   'session-title': '为当前未命名会话设置简短标题。用户或 Agent 已命名时不覆盖。',
+  session_read: '读取本会话中用户用 @ 引用过的其他会话最近若干轮上下文（用户/助手可见正文及最新摘要，不含思考、工具轨迹和附件）。仅限本会话用户 @ 过的会话，无需审批；其他会话无权访问。uuid 可取 referenced-sessions 里的 uuid。',
   context_info: '读取当前会话的上下文占用、窗口、配置阈值与实际压缩线。',
   context_compress: '请求在本批工具结果完成后立即压缩当前会话，即使还未到压缩线。最近交互仍按原规则保留。',
 })) {
@@ -3466,6 +3490,22 @@ async function execToolInner(rawName, args, cwd, holder = { child: null }, proje
         ctx[MANAGED_TURN].title(title);
         return { output: `本会话已命名：${title}` };
       }
+      case 'session_read': {
+        if (!chatId) return { error: '当前没有会话。' };
+        try {
+          const patterns = readSecretPatterns();
+          const data = sessionRefs.readReferencedSessionContext(db, {
+            chatId,
+            session: args?.session || args?.uuid,
+            rounds: args?.rounds,
+            redact: text => redactSecrets(text, patterns),
+          });
+          return { output: JSON.stringify(data) };
+        } catch (e) {
+          if (!sessionRefs.isReferenceError(e)) throw e;
+          return { error: e.message, ...(e.code === 'unauthorized' ? { denied: true } : {}) };
+        }
+      }
       case 'context_info': {
         if (!chatId) return { error: '当前没有会话。' };
         const usage = chatContextUsage(chatId);
@@ -3740,9 +3780,8 @@ async function execToolInner(rawName, args, cwd, holder = { child: null }, proje
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort(), 20000);
         try {
-          const resp = await fetch(url, {
+          const resp = await webFetchGuard.fetchPublicText(url, {
             signal: ctrl.signal,
-            redirect: 'follow',
             headers: { 'user-agent': 'Mozilla/5.0 KHarness/1.0', accept: 'text/html,application/json,text/plain,*/*' }
           });
           const ctype = resp.headers.get('content-type') || '';
@@ -3755,8 +3794,8 @@ async function execToolInner(rawName, args, cwd, holder = { child: null }, proje
           let text = raw;
           if (/html/i.test(ctype) || /^\s*<(!doctype|html)/i.test(raw)) {
             text = raw
-              .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-              .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+              .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, ' ')
+              .replace(/<(script|style)\b[^>]*>[\s\S]*$/gi, ' ')
               .replace(/<[^>]+>/g, ' ')
               .replace(/&nbsp;/gi, ' ')
               .replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/&quot;/gi, '"').replace(/&#39;/gi, "'")
@@ -3833,7 +3872,7 @@ async function execToolInner(rawName, args, cwd, holder = { child: null }, proje
 const SKILL_INJECT_MAX = 20000;
 
 function agentSystemPrompt(cwd, opts = {}) {
-  const { projectRoot, planMode, agentsFiles, readonlyMode, loadedSkills, onceSkills, remote } = opts;
+  const { projectRoot, planMode, agentsFiles, readonlyMode, loadedSkills, onceSkills, remote, sessionReferences } = opts;
   const cmdTimeoutSec = Math.round(getCmdTimeoutMs() / 1000);
   const shell = getShellSetting() || (IS_WIN ? 'cmd.exe（系统默认）' : process.env.SHELL || 'bash');
   // 远程会话必须让模型知道「自己在哪台机器上」，否则它会端出 Windows 路径和 cmd 语法
@@ -3863,6 +3902,7 @@ function agentSystemPrompt(cwd, opts = {}) {
     '- 值得跨会话记住的用户偏好/环境事实/踩坑原因用 memory_write 沉淀下来；动手前若不确定既往约定，先 memory_list 再 memory_read（不要凭印象猜名字）',
     '- 工具调用参数必须严格按 schema 命名（例如路径参数是 path，不是 folder/dir/filepath）',
     '- @path/to/file 或 @"path with spaces/file" 是用户引用的文件或目录，可为相对路径或绝对路径。读取时使用完整路径，不要截断空格和标点。@tool:工具名 引用的是工具，不是文件；仍遵循本轮工具清单和权限规则。',
+    '- 用户用 @ 引用的其他会话会附带只读快照；需要查看这些会话最近更多或更新的上下文时，调用 session_read（session/uuid 用 referenced-sessions 里的 uuid，rounds 指定最近多少轮）。只允许读取本会话用户 @ 过的会话，无需审批；其他会话无权访问。',
     '- 需要执行命令、读写文件、列出目录等实际操作时，必须调用对应的工具函数完成，禁止只用文字描述操作过程或假装已执行',
     '- 用户消息里以 [工具结果回喂时插入提示词_用户输入] 开头的段落，是主人在工具返回结果后临时补充的指示，优先级高于你此前的计划，必须据此调整后续动作'
   ];
@@ -3884,6 +3924,11 @@ function agentSystemPrompt(cwd, opts = {}) {
   }
   if (projectRoot) {
     lines.push(`- 本会话绑定项目，项目根目录：${projectRoot}。所有文件操作与命令的工作目录都被限制在该目录内，越界访问会被安全策略直接拒绝，请始终使用项目内路径。`);
+  }
+  if (Array.isArray(sessionReferences) && sessionReferences.length) {
+    const items = sessionReferences.slice(0, 30).map(r => `${r.label || '未命名会话'}（${r.uuid}）`).join('、')
+      + (sessionReferences.length > 30 ? ` 等共 ${sessionReferences.length} 个` : '');
+    lines.push(`- 本会话用户已 @ 引用且授权你用 session_read 查询的会话：${items}。可随时调用 session_read 读取这些会话最近指定轮数的上下文，无需审批；此清单之外的会话无权读取。`);
   }
   if (readonlyMode) {
     lines.push('- 【只读模式已开启】用户禁止任何修改操作：write_file / edit_file / run_command / run_background 均不可用，调用会被直接拒绝。请仅使用 read_file / list_dir / grep / glob / web_fetch 等查看类工具；需要修改时，先向用户说明并获得许可。');
@@ -5503,7 +5548,7 @@ router.get('/fs/ls', wrap(async (req, res) => {
 // 项目列表（含各项目下的会话数）
 router.get('/projects', wrap((req, res) => {
   const projects = db.prepare(`
-    SELECT p.id, p.uuid, p.name, p.root_path, p.created_at, p.sort_order, p.remote_id,
+    SELECT p.id, p.uuid, p.name, p.root_path, p.created_at, p.sort_order, p.remote_id, p.pinned,
            (SELECT COUNT(*) FROM ai_chats c WHERE c.project_id = p.id) AS chat_count
     FROM projects p
     ORDER BY p.sort_order ASC, p.created_at ASC, p.id ASC
@@ -5619,6 +5664,15 @@ router.put('/projects/:id', wrap(async (req, res) => {
   }
   ok(res, { id, uuid: row.uuid, name, root_path: root, chats_reset: reset },
     reset ? `项目已更新，${reset} 条会话的目录已不在新根内，重置为项目根` : '项目已更新');
+}));
+
+router.post('/projects/:id/pin', wrap((req, res) => {
+  const id = entityId(db, 'projects', req.params.id);
+  if (!Number.isInteger(id) || id < 1) return fail(res, 400, '无效的项目ID');
+  if (!db.prepare('SELECT id FROM projects WHERE id = ?').get(id)) return fail(res, 404, '项目不存在');
+  const pinned = req.body?.pinned ? 1 : 0;
+  db.prepare('UPDATE projects SET pinned = ? WHERE id = ?').run(pinned, id);
+  ok(res, { id, pinned }, pinned ? '项目已置顶' : '项目已取消置顶');
 }));
 
 // 删除项目
@@ -5944,12 +5998,19 @@ async function runTests(modelIds) {
 
 // ---------- 管理端：提供商 CRUD ----------
 
+/** 出站行脱敏：密钥不回传正文，只告诉前端是否已经保存。 */
+function withoutApiKey(row) {
+  if (!row || typeof row !== 'object') return row;
+  const { api_key: key, ...rest } = row;
+  return { ...rest, has_key: !!key };
+}
+
 router.get('/providers', wrap((req, res) => {
   const providers = db.prepare(`
     SELECT p.*, (SELECT COUNT(*) FROM ai_models m WHERE m.provider_id = p.id) AS model_count
     FROM ai_providers p ORDER BY p.name COLLATE NOCASE ASC, p.id ASC
   `).all();
-  ok(res, providers);
+  ok(res, providers.map(withoutApiKey));
 }));
 
 router.post('/providers', wrap((req, res) => {
@@ -5988,7 +6049,9 @@ router.put('/providers/:id', wrap((req, res) => {
   const existing = db.prepare('SELECT * FROM ai_providers WHERE id = ?').get(id);
   if (!existing) return fail(res, 404, '提供商不存在');
 
-  const v = validateProviderBody({ ...existing, ...req.body });
+  const incoming = req.body || {};
+  const keepKey = !Object.prototype.hasOwnProperty.call(incoming, 'api_key') || String(incoming.api_key ?? '').trim() === '';
+  const v = validateProviderBody({ ...existing, ...incoming, ...(keepKey ? { api_key: existing.api_key } : {}) });
   if (v.error) return fail(res, 400, v.error);
   db.prepare(
     'UPDATE ai_providers SET name = ?, base_url = ?, api_key = ?, home_url = ?, proxy_enabled = ?, proxy_host = ?, proxy_port = ?, api_style = ?, full_url = ?, max_tokens = ?, custom = ? WHERE id = ?'
@@ -6067,7 +6130,7 @@ router.get('/models', wrap((req, res) => {
     JOIN ai_providers p ON m.provider_id = p.id
     LEFT JOIN ai_model_results r ON r.model_row_id = m.id
     ORDER BY m.id ASC
-  `).all();
+  `).all().map(withoutApiKey);
   ok(res, models);
 }));
 
@@ -6361,7 +6424,7 @@ router.get('/status', wrap((req, res) => {
     LEFT JOIN ai_model_results r ON r.model_row_id = m.id
     WHERE COALESCE(m.disabled, 0) = 0
     ORDER BY m.id ASC
-  `).all();
+  `).all().map(withoutApiKey);
   const testedAt = db.prepare('SELECT MAX(tested_at) AS t FROM ai_model_results').get().t;
   // default_cwd：手机端建项目时要知道「不填目录的话会落到哪儿」，别让它在手机上硬编码路径
   ok(res, { is_admin: admin, last_tested_at: testedAt, list: models, default_cwd: AGENT_DEFAULT_CWD });
@@ -6714,7 +6777,7 @@ router.post('/chat', (req, res) => {
   const insertUserMsg = db.prepare(`INSERT INTO ai_chat_messages
     (chat_id, role, content, speaker, prompt_bypass, session_refs_json) VALUES (?, 'user', ?, ?, ?, ?)`);
   // usage_json：这一回合的 token 明细（上游回执汇总），落库后右栏那四格刷新还看得到
-  const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, role, content, model_row_id, reasoning, steps_json, unfinished, usage_json, turn_context_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  const insertAssistantMsg = db.prepare('INSERT INTO ai_chat_messages (chat_id, role, content, model_row_id, reasoning, steps_json, unfinished, usage_json, turn_context_json, work_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
   const { describeTurnContext } = require('../utils/turn-context');
   let turnContext = null;
   let turnContextEmitted = false;
@@ -6877,7 +6940,7 @@ router.post('/chat', (req, res) => {
         send({ t: 'error', message: `本轮对话因包含审查词汇“${userHit}”已自动终止` });
         errSent = true;
         fullReply = `[已终止：包含审查词汇“${userHit}”]`;
-        insertAssistantMsg.run(chatId, 'assistant', fullReply, poolRows[0].id, '', null, null, null, null);
+        insertAssistantMsg.run(chatId, 'assistant', fullReply, poolRows[0].id, '', null, null, null, null, Math.max(0, Date.now() - started));
         touchChatStmt.run(chatId);
         return;
       }
@@ -7526,7 +7589,8 @@ const runAgent = async (msgs, rows) => {
           .map(n => listSkills().find(s => s.name === n)).filter(Boolean);
         // @技能名：只活在**这一轮**的那份（库里的消息原样不动，下一轮上文里就没它了）
         const onceSkillObjs = await skillMentionsIn(sessionRefs.replaceSessionMentions(content, () => ' '), listSkills(), name => cwdEntryExists(name, cwd, remoteHost));
-        const promptOpts = { projectRoot: project ? project.root_path : null, planMode, agentsFiles, readonlyMode, loadedSkills: loadedSkillObjs, onceSkills: onceSkillObjs, remote: remoteHost };
+        const promptOpts = { projectRoot: project ? project.root_path : null, planMode, agentsFiles, readonlyMode, loadedSkills: loadedSkillObjs, onceSkills: onceSkillObjs, remote: remoteHost,
+          sessionReferences: chatId ? sessionRefs.authorizedSessionReferences(db, chatId) : [] };
         setTurnContext({ agent: true, instructions: agentsFiles, instructionText: agentsMd.promptBlock(agentsFiles, agentsMd.promptVars(cwd)),
           sessionSkills: loadedSkillObjs, turnSkills: onceSkillObjs, skillLimit: SKILL_INJECT_MAX });
         const upstreamMsgs = [{ role: 'system', content: agentSystemPrompt(cwd, promptOpts) }, ...msgs];
@@ -7557,8 +7621,6 @@ const runAgent = async (msgs, rows) => {
         let continuedOnce = false;
         // 思考空转追问只做一次（防思考模型反复只思考不产出）
         let nudgedOnce = false;
-        // 「说了要做、却没发起调用」的追问也只做一次（他报的「有时候 AI 会忘记调用 tools」）
-        let toolNudgedOnce = false;
         // 上游因非法 tool_call 参数拒包时，自愈重试只做一次
         let toolArgsHealedOnce = false;
         // 上游因「带 tool_calls 的 assistant 缺 reasoning_content」拒包时，补齐后重试。
@@ -7985,23 +8047,8 @@ const runAgent = async (msgs, rows) => {
                 upstreamMsgs.push({ role: 'user', content: '你刚才只完成了思考过程，还没有输出任何正文或发起任何工具调用。上面附有你完整的思考。请基于这些思考直接继续完成任务：该输出正文就输出正文，该调用工具就调用工具，不要再重复思考。' });
                 continue;
               }
-              // 「只描述了操作、没有发起工具调用」：**补一次追问**。
-              // 上一版这里直接收工（注释还写着"不再追问"），于是模型说一句「我来读一下那个文件」
-              // 就结束了整轮 —— 用户看到的就是「AI 忘记调用工具」。追问必须同时满足四条：
-              //   · 本回合到目前为止**一次工具都没调过**（真在干活的任务不会被这句话打断）
-              //   · 正文里有明确的动作意图（普通闲聊/结论不追问）
-              //   · 本回合还没追问过（toolNudgedOnce，绝不进入"描述→追问→再描述"的循环）
-              //   · 上游没有报错（报错另有出口，别把错误吞成一句追问）
-              if (!toolNudgedOnce && !errSent
-                  && steps.every((s) => s.type !== 'tool' && s.type !== 'result')
-                  && hasActionIntent(r0.content || '')) {
-                toolNudgedOnce = true;
-                send({ t: 'note', message: `[${row.display_name}] 这一轮只描述了操作、没有真正发起工具调用，已提醒它动手…` });
-                step({ type: 'note', message: '模型只描述了操作没有发起调用，已提醒其真正调用工具（本轮仅一次）' });
-                upstreamMsgs.push({ role: 'assistant', content: thinking.scrubNativeTokens(r0.content || '') || '(待办)' });
-                upstreamMsgs.push({ role: 'user', content: '你刚才只说明了打算怎么做，但这一轮没有发起任何工具调用。请不要只描述，直接动手：立刻发起你刚说要做的那个工具调用，参数按 schema 给全、一次到位。若确实不需要工具，就用一句话给出最终结论。' });
-                continue;
-              }
+              // 本轮没有工具调用就按当前正文收尾：不再根据「说了要做」再追问一次，
+              // 也不据此切换文本协议。上游 400 拒 tools 的降级和正文里的真实调用块仍照常处理。
               return { reply: allText, steps, used: row, usage: usageAcc.rounds ? usageAcc : null, genMs: genMsSum };
             }
             // 他定的时机：模型这一轮要开工具了，先过一次压缩线再执行（ai.js 里原来只在
@@ -8183,10 +8230,6 @@ const runAgent = async (msgs, rows) => {
               const killReview = reviewMode && shellKill && (sk?.level === 'other' || sk?.level === 'soft');
               if (sk?.level === 'hard') {
                 dec = { denied: '已拒绝：' + sk.why + '。KHarness 正在为当前对话服务。' };
-              } else if (reviewMode && name === 'background_kill' && !dec.denied) {
-                dec = autoFull
-                  ? { ...dec, need: true, level: 'red', isHigh: true, onceOnly: true, autoReview: true, reason: '请求终止后台任务，交由审批模型自动裁决' }
-                  : { ...dec, need: true, level: 'red', isHigh: true, onceOnly: true, autoReview: false, reason: '请求终止后台任务，请核对目标并逐次确认' };
               } else if (killReview) {
                 dec = autoFull
                   ? { need: true, level: 'red', isHigh: true, onceOnly: true, autoReview: true, reason: `${sk.why}。交由审批模型自动裁决` }
@@ -8237,7 +8280,15 @@ const runAgent = async (msgs, rows) => {
                   const directory = redactSecrets(dec.directory.name, patterns);
                   if (reviewer && requestText && directory === dec.directory.name) {
                     send({ t: 'note', message: '正在审核创建空目录的请求…' });
-                    const verdict = await requestReview(reviewer, { request: requestText, directory }, controller.signal);
+                    const verdict = await requestReview(reviewer, {
+                      request: requestText,
+                      directory,
+                      tool: name,
+                      args: { path: dec.directory.name },
+                      ...approvalCallTime(),
+                      level: dec.level || null,
+                      high: !!dec.isHigh,
+                    }, controller.signal);
                     if (controller.signal.aborted) return { reply: allText, steps, used: row, usage: usageAcc.rounds ? usageAcc : null, genMs: genMsSum };
                     if (!sameReviewPolicy()) dec.reason = '审批设置已更改，本次由你确认';
                     else if (verdict === 'reject') {
@@ -8264,9 +8315,7 @@ const runAgent = async (msgs, rows) => {
                     else if (verdict === 'reject') {
                       const error = name === 'kh_db_read'
                         ? '审批模型拒绝本次数据库查询，请勿重复请求。'
-                        : name === 'background_kill'
-                          ? '审批模型拒绝终止该后台任务，请勿重复请求。'
-                          : '审批模型拒绝执行此操作，请勿重复请求。';
+                        : '审批模型拒绝执行此操作，请勿重复请求。';
                       send({ t: 'tool_result', name, output: null, error, open: true });
                       step({ type: 'result', name, output: null, error, open: true });
                       feedResult(call, error);
@@ -8509,7 +8558,7 @@ const runAgent = async (msgs, rows) => {
       if (userMsgExists && (fullReply.trim() || digest)) {
         const fin = stripTaskTags(stripLegacyToolLog(fullReply));
         const bodyText = digest ? `${fin ? `${fin}\n\n` : ''}${digest}` : fin;
-        insertAssistantMsg.run(chatId, 'assistant', bodyText.substring(0, 50000), usedModelRow, (fullReasoning || '').substring(0, 20000) || null, allSteps.length ? JSON.stringify(allSteps) : null, turnUnfinished ? 1 : 0, turnUsage ? JSON.stringify(turnUsage) : null, turnContextEmitted ? JSON.stringify(turnContext) : null);
+        insertAssistantMsg.run(chatId, 'assistant', bodyText.substring(0, 50000), usedModelRow, (fullReasoning || '').substring(0, 20000) || null, allSteps.length ? JSON.stringify(allSteps) : null, turnUnfinished ? 1 : 0, turnUsage ? JSON.stringify(turnUsage) : null, turnContextEmitted ? JSON.stringify(turnContext) : null, Math.max(0, Date.now() - started));
         touchChatStmt.run(chatId);
       }
       // 校准上下文锚点：本轮上游实测的 prompt+completion 就是「下一轮整包」的底数，
@@ -8563,7 +8612,7 @@ const runAgent = async (msgs, rows) => {
         try {
           const body = catchDigest ? (catchText ? `${catchText}\n\n${catchDigest}` : catchDigest) : catchText;
           // 走到这里就是「这轮被异常打断」，半截回复入库时一律标未完成 → 消息流里留得住那颗按钮
-          insertAssistantMsg.run(chatId, 'assistant', body.substring(0, 50000), poolRows[0].id, (fullReasoning || '').substring(0, 20000) || null, catchSteps.length ? JSON.stringify(catchSteps) : null, 1, turnUsage ? JSON.stringify(turnUsage) : null, turnContextEmitted ? JSON.stringify(turnContext) : null);
+          insertAssistantMsg.run(chatId, 'assistant', body.substring(0, 50000), poolRows[0].id, (fullReasoning || '').substring(0, 20000) || null, catchSteps.length ? JSON.stringify(catchSteps) : null, 1, turnUsage ? JSON.stringify(turnUsage) : null, turnContextEmitted ? JSON.stringify(turnContext) : null, Math.max(0, Date.now() - started));
           touchChatStmt.run(chatId);
         } catch (e2) { /* 忽略 */ }
       }
@@ -8616,6 +8665,48 @@ const runAgent = async (msgs, rows) => {
 
 // ---------- 管理端：对话管理（仅本人） ----------
 
+// 历史消息搜索（聊天页 Ctrl+F）：跨全部会话检索用户与 AI 的可见正文，返回带上下文的短片段。
+router.get('/search/messages', wrap((req, res) => {
+  const q = String(req.query.q ?? '').trim();
+  if (!q) return ok(res, { query: '', items: [] });
+  if (q.length > 200) return fail(res, 400, '搜索内容最多 200 字');
+  const rawLimit = parseInt(req.query.limit, 10);
+  const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 80) : 40;
+  const rows = db.prepare(`
+    SELECT m.id AS message_id, m.chat_id, m.role, m.content, m.created_at,
+           c.title AS chat_title, c.project_id
+    FROM ai_chat_messages m
+    JOIN ai_chats c ON c.id = m.chat_id
+    WHERE c.user_id = ? AND m.role IN ('user', 'assistant')
+      AND COALESCE(m.speaker, '') <> 'subagent'
+      AND instr(lower(m.content), lower(?)) > 0
+    ORDER BY m.id DESC
+    LIMIT ?
+  `).all(1, q, limit);
+  const ql = q.toLowerCase();
+  const items = rows.map((r) => {
+    const text = String(r.content || '').replace(/\s+/g, ' ').trim();
+    const idx = text.toLowerCase().indexOf(ql);
+    let snippet = text;
+    if (text.length > 190) {
+      const start = Math.max(0, (idx >= 0 ? idx : 0) - 55);
+      const end = Math.min(text.length, start + 190);
+      snippet = `${start > 0 ? '…' : ''}${text.slice(start, end)}${end < text.length ? '…' : ''}`;
+    }
+    return {
+      id: Number(r.message_id),
+      message_id: Number(r.message_id),
+      chat_id: Number(r.chat_id),
+      role: r.role,
+      snippet,
+      chat_title: r.chat_title || '新会话',
+      project_id: r.project_id ?? null,
+      created_at: r.created_at || '',
+    };
+  });
+  ok(res, { query: q, items });
+}));
+
 // 当前用户的全部对话（模型已解耦：一个对话可跨多个模型；可选按模型过滤）
 // 返回含 project_id（NULL = 顶层自由会话），前端按项目分组展示
 router.get('/chats', wrap((req, res) => {
@@ -8623,7 +8714,7 @@ router.get('/chats', wrap((req, res) => {
   const lean = req.query.lean === '1';
   const hasFilter = Number.isInteger(modelRowId) && modelRowId > 0;
   const chats = db.prepare(`
-    SELECT c.id, c.uuid, c.title, c.created_at, c.updated_at, c.context_limit, c.project_id, c.cwd, c.plan_mode, c.approval_mode, c.sort_order, c.remote_id
+    SELECT c.id, c.uuid, c.title, c.created_at, c.updated_at, c.context_limit, c.project_id, c.cwd, c.plan_mode, c.approval_mode, c.sort_order, c.remote_id, c.pinned
            ${lean ? '' : `, LENGTH(c.summary) AS summary_length,
            (SELECT COUNT(*) FROM ai_chat_messages msg WHERE msg.chat_id = c.id) AS message_count,
            (SELECT GROUP_CONCAT(DISTINCT am.display_name) FROM ai_chat_messages msg
@@ -8712,6 +8803,10 @@ router.patch('/chats/:id/settings', wrap((req, res) => {
     const cw = typeof req.body.censored_words === 'string' ? req.body.censored_words.substring(0, 2000) : '';
     updates.push('censored_words = ?');
     params.push(cw);
+  }
+  if (req.body?.pinned !== undefined) {
+    updates.push('pinned = ?');
+    params.push(req.body.pinned ? 1 : 0);
   }
   if (req.body?.plan_mode !== undefined) {
     updates.push('plan_mode = ?');
@@ -8971,12 +9066,45 @@ router.get('/chats/:id/messages/:mid/steps', wrap((req, res) => {
   ok(res, { steps: Array.isArray(steps) ? steps : [] });
 }));
 
+// 快速定位条的全量轮次索引：只回每条用户消息的 id 和极短的问答片段，
+// 让定位条覆盖整条历史（首屏消息只加载最近 32 条，不能只按已加载消息算）。
+router.get('/chats/:id/turns', wrap((req, res) => {
+  const id = entityId(db, 'ai_chats', req.params.id);
+  if (!Number.isInteger(id) || id < 1) return fail(res, 400, '无效的对话ID');
+  const chat = db.prepare('SELECT id FROM ai_chats WHERE id = ? AND user_id = ?').get(id, 1);
+  if (!chat) return fail(res, 404, '对话不存在');
+  const clip = (s, n) => {
+    const t = String(s || '').replace(/\s+/g, ' ').trim();
+    return t.length > n ? t.slice(0, n) + '…' : t;
+  };
+  const rows = db.prepare(`
+    SELECT id, role, substr(COALESCE(content, ''), 1, 400) AS content
+    FROM ai_chat_messages
+    WHERE chat_id = ? AND role IN ('user', 'assistant') AND COALESCE(speaker, '') <> 'subagent'
+    ORDER BY id ASC
+  `).all(id);
+  const turns = [];
+  let open = null;
+  for (const row of rows) {
+    if (row.role === 'user') {
+      if (open) turns.push({ ...open, a: '…' });
+      open = { id: row.id, q: clip(row.content, 48), a: '' };
+    } else if (open) {
+      open.a = clip(row.content || '…', 64);
+      turns.push(open);
+      open = null;
+    }
+  }
+  if (open) turns.push({ ...open, a: '…' });
+  ok(res, { turns });
+}));
+
 router.get('/chats/:id', wrap((req, res) => {
   const id = entityId(db, 'ai_chats', req.params.id);
   if (!Number.isInteger(id) || id < 1) return fail(res, 400, '无效的对话ID');
   const chat = db.prepare(`
     SELECT c.id, c.uuid, c.title, c.model_row_id, c.created_at, c.updated_at, c.context_limit,
-           c.project_id, c.cwd, c.plan_mode, c.remote_id, c.approval_mode,
+           c.project_id, c.cwd, c.plan_mode, c.remote_id, c.approval_mode, c.pinned,
            c.agent_mode, c.readonly,
            c.temperature, c.frequency_penalty, c.presence_penalty, c.search_enabled, c.search_strategy, c.thinking_level, c.censored_words,
            LENGTH(c.summary) AS summary_length, m.display_name AS model_name
@@ -9231,6 +9359,7 @@ router.get('/skills', wrap((req, res) => {
     // 来源：内置 / 自定义（<数据目录>/skills）/ 外部（~/.agents/skills 等主流目录）
     source: s.source || '内置',
     source_dir: s.source_dir || '',
+    entry_path: s.entry_path || s.source_dir || '',
     // 目录形态（SKILL.md + references/*.md）才有；前端据此显示「附件数」并可展开
     has_dir: !!s.dir,
     // 「包 + 子技能」结构：parent 是入口技能名，children 是它带的子技能
@@ -9618,7 +9747,7 @@ module.exports._internal = {
   buildSummaryTranscript, clipForSummary,
   resolveContextWindow, resolveCompressLine, noteCeiling, ceilingTokens, setGlobalOverhead, globalOverhead,
   addLiveOut, clearLiveOut, liveOutTokens,
-  noteCeilingFromLive, hasActionIntent,
+  noteCeilingFromLive,
   settleContextAfterRetract, settleContextAfterShrink,
   compressThresholdPct, markBaseDirty, consumeBaseDirty, recordContextAnchor,
   anchorRealTokens, anchorBodyTokens, setContextAnchor, clearContextAnchor, outputReserveTokens,

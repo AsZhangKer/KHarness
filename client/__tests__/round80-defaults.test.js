@@ -53,6 +53,9 @@ describe('前端默认偏好', () => {
     expect(s.materialEnabled).toBe(false);
     expect(s.materialTransparency).toBe(5);
     expect(s.reasonMarkdown).toBe(true);
+    expect(s.locatorLength).toBe(100);
+    expect(s.composerAutoGrow).toBe(true);
+    expect(s.composerGrowMax).toBe(150);
   });
 
   it('外观默认 Codex 风格 + 云母·蓝；界面动效默认开', async () => {
