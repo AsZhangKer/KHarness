@@ -52,6 +52,7 @@ const AUTO_REVIEWED_DIRECTORY = Symbol('directory checked by auto review');
 const turntrace = require('../utils/turntrace');   // 中断回合的工具轨迹清单（#267）
 
 const { readHistoryPage, stripLegacyToolLog } = require('../utils/chat-history');
+const { branchChat } = require('../utils/chat-branch');
 const { CONTEXT_KIND, IMPORT_MAX_STEPS, exportContext } = require('../utils/chat-context-export');
 const { parseSkillFile, readSkillEntries, readSkillResource, MAX_SKILL_BYTES } = require('../utils/agent-skills');
 
@@ -8975,6 +8976,34 @@ router.post('/chats', wrap(async (req, res) => {
     });
   } catch (e) { /* 广播失败不影响创建 */ }
   ok(res, chat);
+}));
+
+// 从此分支：只复制会话本身（到最近一轮已完成为止），不复制项目文件，
+// 分支与原会话共享同一个项目/工作目录，但之后的消息、设置与撤销互不影响。
+router.post('/chats/:id/branch', wrap((req, res) => {
+  const id = entityId(db, 'ai_chats', req.params.id);
+  if (!Number.isInteger(id) || id < 1) return fail(res, 400, '无效的对话ID');
+  let r;
+  try {
+    r = branchChat(db, id);
+  } catch (e) {
+    if (e && e.status) return fail(res, e.status, e.message);
+    throw e;
+  }
+  try {
+    aibroadcast.emit({
+      chat_id: r.chat.id,
+      evt: { t: 'chat_created', chat_id: r.chat.id, chat: r.chat },
+      from: String(req.headers['x-kh-client'] || ''),
+    });
+  } catch (e) { /* 广播失败不影响分支创建 */ }
+  ok(res, {
+    ...r.chat,
+    source_chat_id: id,
+    message_count: r.messages,
+    parts_count: r.parts,
+    task_count: r.tasks,
+  }, `已创建分支「${r.chat.title}」`);
 }));
 
 /* 会话配置单读（第七十二轮）：切换会话时前端只要这一小份。

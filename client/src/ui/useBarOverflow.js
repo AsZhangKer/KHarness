@@ -5,7 +5,7 @@ import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
  * Chrome 在 overflow:visible 的容器上可能漏算伸出盒子的子项，因此这里累加可见子项宽度。
  */
 export function rowNeed(el, gap = 8) {
-  const kids = Array.from(el.children).filter((c) => getComputedStyle(c).display !== 'none');
+  const kids = Array.from(el.children).filter((c) => getComputedStyle(c).display !== 'none' && !c.classList.contains('bar-spacer'));
   if (!kids.length) return el.scrollWidth;
   return kids.reduce((s, c) => s + c.offsetWidth, 0) + Math.max(0, kids.length - 1) * gap;
 }

@@ -72,6 +72,7 @@ export const aiApi = {
   reorderProjects: (ids) => http.post('/ai/projects/reorder', { ids }).then(pick),
   getChats: (params) => http.get('/ai/chats', { params }).then(pick),
   createChat: (b) => http.post('/ai/chats', b).then(pick),
+  branchChat: (id) => http.post(`/ai/chats/${id}/branch`).then(pick),
   // opts 透传查询参数：手机端跑的那一轮电脑端看不到，靠定时的轻量探测（limit=3）发现变化
   getChat: (id, opts) => http.get(`/ai/chats/${id}`, opts ? { params: opts } : {}).then(pick),
   // 快速定位条用：整条会话的轻量轮次索引（只有 id + 问题/回答短片段），不把全部历史消息拉进界面

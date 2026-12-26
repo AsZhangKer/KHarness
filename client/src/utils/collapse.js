@@ -42,6 +42,33 @@ function writeSet(set) {
 }
 
 const CAT_NAMES = ['projects', 'hosts', 'free'];
+const RAIL_CAT_ORDER_KEY = 'kh.rail_cat_order';
+/** 三大类的竖直排列顺序：默认「项目 / 远程连接 / 自由会话」，用户拖动后落 localStorage。 */
+export function normalizeRailCatOrder(raw) {
+  const out = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      const key = String(item || '');
+      if (CAT_NAMES.includes(key) && !out.includes(key)) out.push(key);
+    }
+  }
+  for (const key of CAT_NAMES) if (!out.includes(key)) out.push(key);
+  return out;
+}
+
+export function loadRailCatOrder(key = RAIL_CAT_ORDER_KEY) {
+  try {
+    return normalizeRailCatOrder(JSON.parse(localStorage.getItem(key) || 'null'));
+  } catch {
+    return normalizeRailCatOrder(null);
+  }
+}
+
+export function saveRailCatOrder(order, key = RAIL_CAT_ORDER_KEY) {
+  const clean = normalizeRailCatOrder(order);
+  try { localStorage.setItem(key, JSON.stringify(clean)); } catch { /* 存不上只是这次不记 */ }
+  return clean;
+}
 /**
  * 左栏大类折叠状态：和项目/连接共用同一份折叠清单。
  * 旧版单独存在 kh.rail.cats（只存布尔值，没被页面切换/重启冲掉才怪）；这里首次读取时兼容迁移。

@@ -76,198 +76,209 @@
       <div ref="treeEl" class="tree">
       <!-- 跟着当前会话滑的高亮胶囊：和设置页标签页同一套动效 -->
       <span class="tree-pill" :style="treePillStyle"></span>
-      <div v-if="!filtering || shownProjects.length" class="tree-label">
-        <button class="tree-cat" type="button" :aria-expanded="filtering || catOpen.projects" @click="toggleCat('projects')">
-          <i class="fas" :class="(filtering || catOpen.projects) ? 'fa-chevron-down' : 'fa-chevron-right'"></i>
-          <span>项目</span>
-        </button>
-        <button class="icon-btn ef-round ef-round--add" type="button" title="新建项目" @click="$emit('new-project')">
-          <i class="fas fa-plus"></i>
-        </button>
-      </div>
-
-      <template v-if="filtering || catOpen.projects">
-      <div v-if="!localProjects.length && !localFreeChats.length && !filtering" class="tree-empty">
-        暂无项目。
-      </div>
-
-      <div v-for="p in shownProjects" :key="'p' + p.id" class="proj">
-        <button
-          class="proj-head"
-          :class="{ 'drop-above': dropTarget === 'p' + p.id && dropPos === 'above', 'drop-below': dropTarget === 'p' + p.id && dropPos === 'below' }"
-          type="button"
-          :draggable="!debugLog.state.copyUnlocked"
-          @dragstart="onDragStart('project', p.id, $event)"
-          @dragover="onDragOver('project', p.id, $event)"
-          @drop.prevent="onDrop('project')"
-          @dragend="onDragEnd"
-          @click="$emit('toggle-project', p.id)"
-          @contextmenu.prevent="$emit('menu', { kind: 'project', item: p, x: $event.clientX, y: $event.clientY })"
+      <section
+        v-for="cat in catOrder"
+        :key="cat"
+        class="rail-cat"
+        :data-cat="cat"
+        :class="{ 'cat-drop-target-above': catDragKey && catDragKey !== cat && catDropTarget === cat && catDropPos === 'above',
+                  'cat-drop-target-below': catDragKey && catDragKey !== cat && catDropTarget === cat && catDropPos === 'below' }"
+        @dragover="onCatDragOver(cat, $event)"
+        @drop.prevent="onCatDrop(cat)"
+      >
+        <div
+          v-if="showCatHeader(cat)"
+          class="tree-label"
+          :draggable="!filtering"
+          @dragstart="onCatDragStart(cat, $event)"
+          @dragend="onCatDragEnd"
         >
-          <i class="fas" :class="p.open ? 'fa-chevron-down' : 'fa-chevron-right'"></i>
-          <i class="fa-regular fa-folder-open rail-tree-icon" aria-hidden="true"></i>
-          <i v-if="p.pinned" class="fas fa-thumbtack pin" title="已置顶项目" aria-label="已置顶项目"></i>
-          <span class="name" :title="p.name">{{ p.name }}</span>
-          <span class="row-x" title="删除项目" @click.stop="$emit('remove-project', p)">
-            <i class="fas fa-xmark"></i>
-          </span>
-        </button>
-        <div class="proj-body" :class="{ open: p.open || filtering }">
-          <div class="proj-body-in">
-            <button
-              v-for="c in shownChatsOf(p.id)"
-              :key="'c' + c.id"
-              class="chat-row"
-              :class="{ active: c.id === activeChatId, pinned: c.pinned, 'drop-above': dropTarget === 'c' + c.id && dropPos === 'above', 'drop-below': dropTarget === 'c' + c.id && dropPos === 'below' }"
-              type="button"
-              :draggable="!debugLog.state.copyUnlocked"
-              @dragstart="onDragStart('chat', c.id, $event)"
-              @dragover="onDragOver('chat', c.id, $event)"
-              @drop.prevent="onDrop('chat')"
-              @dragend="onDragEnd"
-              @click="$emit('select-chat', c.id)"
-              @contextmenu.prevent="$emit('menu', { kind: 'chat', item: c, x: $event.clientX, y: $event.clientY })"
-            >
-              <BusyIcon v-if="busyIds.includes(c.id)" :size="12" />
-              <i v-if="c.pinned" class="fas fa-thumbtack pin" title="已置顶会话" aria-label="已置顶会话"></i>
-              <span class="name" :title="p.name + ' / ' + (c.title || '新会话')">
-                {{ p.name }} / {{ c.title || '新会话' }}
-              </span>
-              <span class="row-x" title="删除会话" @click.stop="$emit('remove-chat', c)">
-                <i class="fas fa-xmark"></i>
-              </span>
-            </button>
-            <div v-if="!shownChatsOf(p.id).length && !filtering" class="tree-empty indent">该项目下暂无会话</div>
-          </div>
+          <button class="tree-cat" type="button" :aria-expanded="filtering || catOpen[cat]" @click="toggleCat(cat)">
+            <i class="fas" :class="(filtering || catOpen[cat]) ? 'fa-chevron-down' : 'fa-chevron-right'"></i>
+            <span>{{ CAT_LABELS[cat] }}</span>
+          </button>
+          <button v-if="cat === 'projects'" class="icon-btn ef-round ef-round--add" type="button" title="新建项目" @click="$emit('new-project')">
+            <i class="fas fa-plus"></i>
+          </button>
+          <button v-else-if="cat === 'hosts'" class="icon-btn ef-round ef-round--add" type="button" title="新建 SSH 连接" @click="$emit('new-host')">
+            <i class="fas fa-plus"></i>
+          </button>
+          <button v-else class="icon-btn ef-round ef-round--add" type="button" title="新建会话" @click="$emit('new-chat', null)">
+            <i class="fas fa-plus"></i>
+          </button>
         </div>
-      </div>
-      </template>
 
-      <!-- 远程连接：与「项目」「最近」同级的一棵大树。展开后是这台机器下的远端项目与会话 -->
-      <div v-if="!filtering || shownHosts.length" class="tree-label" style="margin-top:8px">
-        <button class="tree-cat" type="button" :aria-expanded="filtering || catOpen.hosts" @click="toggleCat('hosts')">
-          <i class="fas" :class="(filtering || catOpen.hosts) ? 'fa-chevron-down' : 'fa-chevron-right'"></i>
-          <span>远程连接</span>
-        </button>
-        <button class="icon-btn ef-round ef-round--add" type="button" title="新建 SSH 连接" @click="$emit('new-host')">
-          <i class="fas fa-plus"></i>
-        </button>
-      </div>
-      <template v-if="filtering || catOpen.hosts">
-      <div v-if="!hosts.length && !filtering" class="tree-empty">
-        暂无远程主机，点击 + 新建。
-      </div>
-      <div v-for="h in shownHosts" :key="'h' + h.id" class="proj">
-        <button
-          class="proj-head"
-          type="button"
-          @click="$emit('toggle-host', h.id)"
-          @contextmenu.prevent="$emit('menu', { kind: 'host', item: h, x: $event.clientX, y: $event.clientY })"
-        >
-          <i class="fas" :class="h.open ? 'fa-chevron-down' : 'fa-chevron-right'"></i>
-          <ServerOutlineIcon class="rail-tree-icon" />
-          <span class="name" :title="h.username + '@' + h.host + ':' + h.port">{{ h.name }}</span>
-          <BusyIcon v-if="h.testing" :size="12" class="state" title="正在测试连接" />
-          <i v-else-if="h.last_error" class="fas fa-triangle-exclamation state bad" :title="'上次连接失败：' + h.last_error"></i>
-          <i v-else-if="h.last_ok" class="fas fa-circle-check state ok" title="上次连接正常"></i>
-          <span class="row-x" title="删除连接" @click.stop="$emit('remove-host', h)">
-            <i class="fas fa-xmark"></i>
-          </span>
-        </button>
-        <!-- 与「项目」同一套展开动画：grid-template-rows 0fr→1fr（v-if 硬挂载是没动画的） -->
-        <div class="proj-body" :class="{ open: h.open || filtering }">
-          <div class="proj-body-in">
-          <div v-for="rp in shownRemoteProjects(h.id)" :key="'rp' + rp.id" class="proj">
-            <button
-              class="proj-head sub"
-              type="button"
-              @click="$emit('toggle-project', rp.id)"
-              @contextmenu.prevent="$emit('menu', { kind: 'project', item: rp, x: $event.clientX, y: $event.clientY })"
-            >
-              <i class="fas" :class="rp.open ? 'fa-chevron-down' : 'fa-chevron-right'"></i>
-              <i class="fa-regular fa-folder-open rail-tree-icon" aria-hidden="true"></i>
-              <i v-if="rp.pinned" class="fas fa-thumbtack pin" title="已置顶项目" aria-label="已置顶项目"></i>
-              <span class="name" :title="rp.root_path">{{ rp.name }}</span>
-              <span class="row-x" title="删除项目" @click.stop="$emit('remove-project', rp)">
-                <i class="fas fa-xmark"></i>
-              </span>
-            </button>
-            <div class="proj-body" :class="{ open: rp.open || filtering }">
-              <div class="proj-body-in">
+        <Transition :css="false" @enter="catEnter" @leave="catLeave">
+          <div v-if="filtering || catOpen[cat]" class="cat-body">
+            <template v-if="cat === 'projects'">
+              <div v-if="!localProjects.length && !localFreeChats.length && !filtering" class="tree-empty">
+                暂无项目。
+              </div>
+
+              <div v-for="p in shownProjects" :key="'p' + p.id" class="proj">
                 <button
-                  v-for="c in shownChatsOf(rp.id)"
-                  :key="'rc' + c.id"
-                  class="chat-row"
-                  :class="{ active: c.id === activeChatId, pinned: c.pinned }"
+                  class="proj-head"
+                  :class="{ 'drop-above': dropTarget === 'p' + p.id && dropPos === 'above', 'drop-below': dropTarget === 'p' + p.id && dropPos === 'below' }"
                   type="button"
-                  @click="$emit('select-chat', c.id)"
-                  @contextmenu.prevent="$emit('menu', { kind: 'chat', item: c, x: $event.clientX, y: $event.clientY })"
+                  :draggable="!debugLog.state.copyUnlocked"
+                  @dragstart="onDragStart('project', p.id, $event)"
+                  @dragover="onDragOver('project', p.id, $event)"
+                  @drop.prevent="onDrop('project')"
+                  @dragend="onDragEnd"
+                  @click="$emit('toggle-project', p.id)"
+                  @contextmenu.prevent="$emit('menu', { kind: 'project', item: p, x: $event.clientX, y: $event.clientY })"
                 >
-                  <BusyIcon v-if="busyIds.includes(c.id)" :size="12" />
-                  <i v-if="c.pinned" class="fas fa-thumbtack pin" title="已置顶会话" aria-label="已置顶会话"></i>
-                  <span class="name" :title="rp.name + ' / ' + (c.title || '新会话')">{{ rp.name }} / {{ c.title || '新会话' }}</span>
-                  <span class="row-x" title="删除会话" @click.stop="$emit('remove-chat', c)">
+                  <i class="fas" :class="p.open ? 'fa-chevron-down' : 'fa-chevron-right'"></i>
+                  <i class="fa-regular fa-folder-open rail-tree-icon" aria-hidden="true"></i>
+                  <i v-if="p.pinned" class="fas fa-thumbtack pin" title="已置顶项目" aria-label="已置顶项目"></i>
+                  <span class="name" :title="p.name">{{ p.name }}</span>
+                  <span class="row-x" title="删除项目" @click.stop="$emit('remove-project', p)">
                     <i class="fas fa-xmark"></i>
                   </span>
                 </button>
-                <div v-if="!shownChatsOf(rp.id).length && !filtering" class="tree-empty indent">该远端项目下暂无会话</div>
+                <div class="proj-body" :class="{ open: p.open || filtering }">
+                  <div class="proj-body-in">
+                    <button
+                      v-for="c in shownChatsOf(p.id)"
+                      :key="'c' + c.id"
+                      class="chat-row"
+                      :class="{ active: c.id === activeChatId, pinned: c.pinned, 'drop-above': dropTarget === 'c' + c.id && dropPos === 'above', 'drop-below': dropTarget === 'c' + c.id && dropPos === 'below' }"
+                      type="button"
+                      :draggable="!debugLog.state.copyUnlocked"
+                      @dragstart="onDragStart('chat', c.id, $event)"
+                      @dragover="onDragOver('chat', c.id, $event)"
+                      @drop.prevent="onDrop('chat')"
+                      @dragend="onDragEnd"
+                      @click="$emit('select-chat', c.id)"
+                      @contextmenu.prevent="$emit('menu', { kind: 'chat', item: c, x: $event.clientX, y: $event.clientY })"
+                    >
+                      <BusyIcon v-if="busyIds.includes(c.id)" :size="12" />
+                      <i v-if="c.pinned" class="fas fa-thumbtack pin" title="已置顶会话" aria-label="已置顶会话"></i>
+                      <span class="name" :title="p.name + ' / ' + (c.title || '新会话')">
+                        {{ p.name }} / {{ c.title || '新会话' }}
+                      </span>
+                      <span class="row-x" title="删除会话" @click.stop="$emit('remove-chat', c)">
+                        <i class="fas fa-xmark"></i>
+                      </span>
+                    </button>
+                    <div v-if="!shownChatsOf(p.id).length && !filtering" class="tree-empty indent">该项目下暂无会话</div>
+                  </div>
+                </div>
               </div>
-            </div>
-          </div>
-          <button
-            v-for="c in shownRemoteFreeChats(h.id)"
-            :key="'rf' + c.id"
-            class="chat-row sub free"
-            :class="{ active: c.id === activeChatId, pinned: c.pinned }"
-            type="button"
-            @click="$emit('select-chat', c.id)"
-            @contextmenu.prevent="$emit('menu', { kind: 'chat', item: c, x: $event.clientX, y: $event.clientY })"
-          >
-            <BusyIcon v-if="busyIds.includes(c.id)" :size="12" />
-            <i v-else class="fas fa-globe"></i>
-            <i v-if="c.pinned" class="fas fa-thumbtack pin" title="已置顶会话" aria-label="已置顶会话"></i>
-            <span class="name" :title="c.title || '新会话'">{{ c.title || '新会话' }}</span>
-            <span class="row-x" title="删除会话" @click.stop="$emit('remove-chat', c)">
-              <i class="fas fa-xmark"></i>
-            </span>
-          </button>
-          <div v-if="!shownRemoteProjects(h.id).length && !shownRemoteFreeChats(h.id).length && !filtering" class="tree-empty indent">
-            暂无项目。右键连接 → 新建远端项目。
-          </div>
-          </div>
-        </div>
-      </div>
-      </template>
+            </template>
 
-      <div v-if="!filtering || shownFreeChats.length" class="tree-label" style="margin-top:8px">
-        <button class="tree-cat" type="button" :aria-expanded="filtering || catOpen.free" @click="toggleCat('free')">
-          <i class="fas" :class="(filtering || catOpen.free) ? 'fa-chevron-down' : 'fa-chevron-right'"></i>
-          <span>自由会话</span>
-        </button>
-      </div>
-      <template v-if="filtering || catOpen.free">
-      <button
-        v-for="c in shownFreeChats"
-        :key="'f' + c.id"
-        class="chat-row free"
-        :class="{ active: c.id === activeChatId, pinned: c.pinned, 'drop-above': dropTarget === 'f' + c.id && dropPos === 'above', 'drop-below': dropTarget === 'f' + c.id && dropPos === 'below' }"
-        type="button"
-        draggable="true"
-        @dragstart="onDragStart('chat', c.id, $event)"
-        @dragover="onDragOver('chat', c.id, $event)"
-        @drop.prevent="onDrop('chat')"
-        @dragend="onDragEnd"
-        @click="$emit('select-chat', c.id)"
-        @contextmenu.prevent="$emit('menu', { kind: 'chat', item: c, x: $event.clientX, y: $event.clientY })"
-      >
-        <BusyIcon v-if="busyIds.includes(c.id)" :size="12" />
-        <i v-if="c.pinned" class="fas fa-thumbtack pin" title="已置顶会话" aria-label="已置顶会话"></i>
-        <span class="name" :title="c.title || '新会话'">{{ c.title || '新会话' }}</span>
-        <span class="row-x" title="删除会话" @click.stop="$emit('remove-chat', c)">
-          <i class="fas fa-xmark"></i>
-        </span>
-      </button>
-      </template>
+            <template v-else-if="cat === 'hosts'">
+              <div v-if="!hosts.length && !filtering" class="tree-empty">
+                暂无远程主机，点击 + 新建。
+              </div>
+              <div v-for="h in shownHosts" :key="'h' + h.id" class="proj">
+                <button
+                  class="proj-head"
+                  type="button"
+                  @click="$emit('toggle-host', h.id)"
+                  @contextmenu.prevent="$emit('menu', { kind: 'host', item: h, x: $event.clientX, y: $event.clientY })"
+                >
+                  <i class="fas" :class="h.open ? 'fa-chevron-down' : 'fa-chevron-right'"></i>
+                  <ServerOutlineIcon class="rail-tree-icon" />
+                  <span class="name" :title="h.username + '@' + h.host + ':' + h.port">{{ h.name }}</span>
+                  <BusyIcon v-if="h.testing" :size="12" class="state" title="正在测试连接" />
+                  <i v-else-if="h.last_error" class="fas fa-triangle-exclamation state bad" :title="'上次连接失败：' + h.last_error"></i>
+                  <i v-else-if="h.last_ok" class="fas fa-circle-check state ok" title="上次连接正常"></i>
+                  <span class="row-x" title="删除连接" @click.stop="$emit('remove-host', h)">
+                    <i class="fas fa-xmark"></i>
+                  </span>
+                </button>
+                <!-- 与「项目」同一套展开动画：grid-template-rows 0fr→1fr（v-if 硬挂载是没动画的） -->
+                <div class="proj-body" :class="{ open: h.open || filtering }">
+                  <div class="proj-body-in">
+                    <div v-for="rp in shownRemoteProjects(h.id)" :key="'rp' + rp.id" class="proj">
+                      <button
+                        class="proj-head sub"
+                        type="button"
+                        @click="$emit('toggle-project', rp.id)"
+                        @contextmenu.prevent="$emit('menu', { kind: 'project', item: rp, x: $event.clientX, y: $event.clientY })"
+                      >
+                        <i class="fas" :class="rp.open ? 'fa-chevron-down' : 'fa-chevron-right'"></i>
+                        <i class="fa-regular fa-folder-open rail-tree-icon" aria-hidden="true"></i>
+                        <i v-if="rp.pinned" class="fas fa-thumbtack pin" title="已置顶项目" aria-label="已置顶项目"></i>
+                        <span class="name" :title="rp.root_path">{{ rp.name }}</span>
+                        <span class="row-x" title="删除项目" @click.stop="$emit('remove-project', rp)">
+                          <i class="fas fa-xmark"></i>
+                        </span>
+                      </button>
+                      <div class="proj-body" :class="{ open: rp.open || filtering }">
+                        <div class="proj-body-in">
+                          <button
+                            v-for="c in shownChatsOf(rp.id)"
+                            :key="'rc' + c.id"
+                            class="chat-row"
+                            :class="{ active: c.id === activeChatId, pinned: c.pinned }"
+                            type="button"
+                            @click="$emit('select-chat', c.id)"
+                            @contextmenu.prevent="$emit('menu', { kind: 'chat', item: c, x: $event.clientX, y: $event.clientY })"
+                          >
+                            <BusyIcon v-if="busyIds.includes(c.id)" :size="12" />
+                            <i v-if="c.pinned" class="fas fa-thumbtack pin" title="已置顶会话" aria-label="已置顶会话"></i>
+                            <span class="name" :title="rp.name + ' / ' + (c.title || '新会话')">{{ rp.name }} / {{ c.title || '新会话' }}</span>
+                            <span class="row-x" title="删除会话" @click.stop="$emit('remove-chat', c)">
+                              <i class="fas fa-xmark"></i>
+                            </span>
+                          </button>
+                          <div v-if="!shownChatsOf(rp.id).length && !filtering" class="tree-empty indent">该远端项目下暂无会话</div>
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      v-for="c in shownRemoteFreeChats(h.id)"
+                      :key="'rf' + c.id"
+                      class="chat-row sub free"
+                      :class="{ active: c.id === activeChatId, pinned: c.pinned }"
+                      type="button"
+                      @click="$emit('select-chat', c.id)"
+                      @contextmenu.prevent="$emit('menu', { kind: 'chat', item: c, x: $event.clientX, y: $event.clientY })"
+                    >
+                      <BusyIcon v-if="busyIds.includes(c.id)" :size="12" />
+                      <i v-else class="fas fa-globe"></i>
+                      <i v-if="c.pinned" class="fas fa-thumbtack pin" title="已置顶会话" aria-label="已置顶会话"></i>
+                      <span class="name" :title="c.title || '新会话'">{{ c.title || '新会话' }}</span>
+                      <span class="row-x" title="删除会话" @click.stop="$emit('remove-chat', c)">
+                        <i class="fas fa-xmark"></i>
+                      </span>
+                    </button>
+                    <div v-if="!shownRemoteProjects(h.id).length && !shownRemoteFreeChats(h.id).length && !filtering" class="tree-empty indent">
+                      暂无项目。右键连接 → 新建远端项目。
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </template>
+
+            <template v-else>
+              <button
+                v-for="c in shownFreeChats"
+                :key="'f' + c.id"
+                class="chat-row free"
+                :class="{ active: c.id === activeChatId, pinned: c.pinned, 'drop-above': dropTarget === 'f' + c.id && dropPos === 'above', 'drop-below': dropTarget === 'f' + c.id && dropPos === 'below' }"
+                type="button"
+                draggable="true"
+                @dragstart="onDragStart('chat', c.id, $event)"
+                @dragover="onDragOver('chat', c.id, $event)"
+                @drop.prevent="onDrop('chat')"
+                @dragend="onDragEnd"
+                @click="$emit('select-chat', c.id)"
+                @contextmenu.prevent="$emit('menu', { kind: 'chat', item: c, x: $event.clientX, y: $event.clientY })"
+              >
+                <BusyIcon v-if="busyIds.includes(c.id)" :size="12" />
+                <i v-if="c.pinned" class="fas fa-thumbtack pin" title="已置顶会话" aria-label="已置顶会话"></i>
+                <span class="name" :title="c.title || '新会话'">{{ c.title || '新会话' }}</span>
+                <span class="row-x" title="删除会话" @click.stop="$emit('remove-chat', c)">
+                  <i class="fas fa-xmark"></i>
+                </span>
+              </button>
+            </template>
+          </div>
+        </Transition>
+      </section>
       <div v-if="filtering && !hitCount" class="tree-empty">没有匹配「{{ rq.trim() }}」的会话、项目或连接</div>
     </div>
 
@@ -298,7 +309,7 @@ import { useEdgePeek } from '../../ui/useEdgePeek';
 import { useCollapsedPanel } from '../../ui/useCollapsedPanel';
 import { uiPrefs } from '../../stores/prefs';
 import { debugLog } from '../../stores/debuglog';
-import { loadRailCats, saveRailCats } from '../../utils/collapse';
+import { loadRailCats, loadRailCatOrder, normalizeRailCatOrder, saveRailCats, saveRailCatOrder } from '../../utils/collapse';
 
 const props = defineProps({
   drawerOpen: Boolean,
@@ -316,6 +327,48 @@ const emit = defineEmits(['create', 'new-project', 'new-chat', 'select-chat', 't
 /* 「更多」侧边下拉：挂在 body 上做 fixed 定位，避免被 .rail-inner 的 overflow:hidden 裁掉 */
 const moreOpen = ref(false);
 const catOpen = reactive(loadRailCats());
+const catOrder = ref(loadRailCatOrder());
+const CAT_LABELS = { projects: '项目', hosts: '远程连接', free: '自由会话' };
+function showCatHeader(cat) {
+  if (!filtering.value) return true;
+  if (cat === 'projects') return shownProjects.value.length > 0;
+  if (cat === 'hosts') return shownHosts.value.length > 0;
+  return shownFreeChats.value.length > 0;
+}
+
+// 大类的展开/收起用 WAAPI 做高度动画；收起后的 DOM 移除仍然交给 v-if，
+// 这样测试/无障碍树里收起的内容不会继续被查到。系统降级或测试环境没有 animate 时直接完成。
+function catMotionOff() {
+  if (typeof document === 'undefined') return true;
+  if (document.documentElement?.dataset?.motion === 'off') return true;
+  try { return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); } catch { return false; }
+}
+function animateCat(el, from, to, duration, done) {
+  if (!el || typeof el.animate !== 'function' || catMotionOff()) { done(); return; }
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    el.style.overflow = '';
+    try { done(); } catch (e) { /* 组件已卸载 */ }
+  };
+  try {
+    el.style.overflow = 'hidden';
+    const anim = el.animate([from, to], { duration, easing: 'cubic-bezier(.2,.8,.2,1)' });
+    anim.onfinish = finish;
+    anim.oncancel = finish;
+  } catch {
+    finish();
+  }
+}
+function catEnter(el, done) {
+  const h = el.scrollHeight || 0;
+  animateCat(el, { height: '0px', opacity: 0 }, { height: `${h}px`, opacity: 1 }, 220, done);
+}
+function catLeave(el, done) {
+  const h = el.offsetHeight || el.scrollHeight || 0;
+  animateCat(el, { height: `${h}px`, opacity: 1 }, { height: '0px', opacity: 0 }, 180, done);
+}
 function toggleCat(key) {
   if (!(key in catOpen)) return;
   catOpen[key] = !catOpen[key];
@@ -386,6 +439,7 @@ const { style: treePillStyle, measure: measureTreePill } = useSlidingPill(
 // 折叠主机时没人重新测量，胶囊就停在展开时量到的老位置上。
 const layoutKey = computed(() => (props.projects || []).map((p) => `${p.id}:${p.open ? 1 : 0}`).join(',')
   + '|' + (props.hosts || []).map((h) => `${h.id}:${h.open ? 1 : 0}`).join(',')
+  + '|' + catOrder.value.join(',')
   + '|' + (catOpen.projects ? 1 : 0) + (catOpen.hosts ? 1 : 0) + (catOpen.free ? 1 : 0));
 watch(
   () => [props.activeChatId, (props.chats || []).length, (props.projects || []).length, layoutKey.value],
@@ -554,6 +608,51 @@ function onDragEnd() {
   dragId.value = null;
   dropTarget.value = '';
   dropPos.value = '';
+}
+
+/* ---- 大类竖直拖动排序（项目 / 远程连接 / 自由会话）---- */
+const catDragKey = ref('');
+const catDropTarget = ref('');
+const catDropPos = ref('');
+function onCatDragStart(cat, e) {
+  if (filtering.value) { e.preventDefault?.(); return; }
+  catDragKey.value = cat;
+  catDropTarget.value = '';
+  catDropPos.value = '';
+  if (e?.dataTransfer) {
+    e.dataTransfer.effectAllowed = 'move';
+    try { e.dataTransfer.setData('text/plain', cat); } catch { /* IE 兼容 */ }
+  }
+}
+function onCatDragOver(cat, e) {
+  if (!catDragKey.value || catDragKey.value === cat) return;
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+  const rect = e.currentTarget?.getBoundingClientRect?.() || { top: 0, height: 0 };
+  catDropTarget.value = cat;
+  catDropPos.value = e.clientY < rect.top + rect.height / 2 ? 'above' : 'below';
+}
+function onCatDrop(cat) {
+  if (!catDragKey.value || catDragKey.value === cat) { onCatDragEnd(); return; }
+  const order = catOrder.value.slice();
+  const from = order.indexOf(catDragKey.value);
+  if (from < 0) { onCatDragEnd(); return; }
+  order.splice(from, 1);
+  let to = order.indexOf(cat);
+  if (to < 0) to = order.length;
+  else if (catDropPos.value === 'below') to += 1;
+  order.splice(to, 0, catDragKey.value);
+  const next = normalizeRailCatOrder(order);
+  catOrder.value = next;
+  saveRailCatOrder(next);
+  nextTick(() => measureTreePill());
+  setTimeout(() => measureTreePill(), 260);
+  onCatDragEnd();
+}
+function onCatDragEnd() {
+  catDragKey.value = '';
+  catDropTarget.value = '';
+  catDropPos.value = '';
 }
 </script>
 
@@ -780,6 +879,25 @@ function onDragEnd() {
   border-radius: var(--radius-xs);
   background: transparent;
 }
+.cat-body { min-height: 0; }
+.rail-cat { position: relative; }
+.rail-cat + .rail-cat > .tree-label { margin-top: 8px; }
+.rail-cat .tree-label[draggable="true"] { cursor: grab; }
+.rail-cat .tree-label[draggable="true"]:active { cursor: grabbing; }
+.cat-drop-target-above::before,
+.cat-drop-target-below::after {
+  content: '';
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  height: 2px;
+  background: var(--accent, var(--gold));
+  border-radius: 2px;
+  pointer-events: none;
+  z-index: 3;
+}
+.cat-drop-target-above::before { top: -1px; }
+.cat-drop-target-below::after { bottom: -1px; }
 .tree-cat:hover { color: var(--text-2); background: var(--bg-hover); }
 .tree-cat i { width: 10px; font-size: 9px; text-align: center; color: var(--text-3); }
 .tree-empty {

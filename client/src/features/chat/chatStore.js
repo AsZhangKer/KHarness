@@ -911,6 +911,12 @@ export function useChatStore() {
     await refreshTree();
   }
 
+  async function branchChat(id) {
+    const res = await aiApi.branchChat(id);
+    await refreshTree();
+    return res;
+  }
+
   async function renameChat(id, title) {
     await aiApi.updateChatSettings(id, { title });
     await refreshTree();
@@ -2354,6 +2360,7 @@ export function useChatStore() {
     editProject,
     newChat,
     removeChat,
+    branchChat,
     renameChat,
     pinChat,
     pinProject,

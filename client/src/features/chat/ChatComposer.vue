@@ -127,13 +127,17 @@
     <!-- 终末地：这一层只当「五段外框」（.ef-chat-frame：1.5px 框线 + 顶边缺口 + 三色条），
          卡片本身交给里面的 .comp（母本 ai/WINDOW/整体 · hk设计.html 第 129–131 行）；
          其余六套主题仍是 .ui-chat-input 那一层卡片。 -->
-    <div ref="inputBox" class="box" :class="ef ? 'ef-chat-frame' : 'ui-chat-input'" :style="popupStyle">
+    <div ref="inputBox" class="box" :class="[ef ? 'ef-chat-frame' : 'ui-chat-input', { 'layout-editing': layoutEditing }]" :style="popupStyle" @contextmenu="onBoxContextMenu">
       <!-- 五段外框的三色条：三条 64×2（品红/青/黄，两条带切角、各带同色辉光）。
            值与画法出处 = 样式库 design/endfield/tokens.css §⑪ 第 618–634 / 653–701 行，
            由 D:/tmp/ef_port.js 按行号切进 endfield-masters.css（.ef-chat-frame / .ef-tri-bars）。
            六套原主题里这个 span 没有任何样式规则 ⇒ 零尺寸、不可见，只有终末地会画出来。
            （母本那条 232×10 的下沉折线要一段 svg，样式库里也只留了令牌没落画法 ⇒ 暂不画。） -->
       <span class="ef-tri-bars" aria-hidden="true"><i></i><i></i><i></i></span>
+      <div v-if="layoutEditing" class="layout-tip" role="status">
+        <span><i class="fas fa-wand-magic-sparkles" aria-hidden="true"></i> 排版模式：拖动控件调整顺序，右键控件可删除，右键空白处可添加或恢复默认</span>
+        <button type="button" class="k-btn sm primary" @click="exitLayoutEditing">完成</button>
+      </div>
       <!-- 上边缘的调高把手：平时不占地方，鼠标进了输入框才显出这条小横条 -->
       <div
         class="c-grip"
@@ -246,36 +250,79 @@
       <span v-if="caretPosition" class="typing-caret" :class="{ idle:caretIdle }" aria-hidden="true"
         :style="{ transform:`translate3d(${caretPosition.x}px,${caretPosition.y}px,0)`,height:`${caretPosition.line}px` }" />
       </div>
-      <div ref="barEl" class="bar" :class="[ef ? 'cbar' : '', { tight, 'ultra-tight': ultraTight }]">
-        <button :class="ef ? 'rnd' : ['icon-btn', 'ui-chat-input__btn']" type="button" title="上传文件" @click="$emit('upload')">
+      <div
+        ref="barEl"
+        class="bar"
+        :class="[ef ? 'cbar' : '', { tight, 'ultra-tight': ultraTight, 'layout-editing': layoutEditing }]"
+      >
+        <button
+          v-if="ctlShown('upload')"
+          class="ctl-item"
+          data-ctl="upload"
+          :class="[ef ? 'rnd' : ['icon-btn', 'ui-chat-input__btn'], ctlCls('upload')]"
+          :style="ctlStyle('upload')"
+          :draggable="layoutEditing"
+          type="button"
+          title="上传文件"
+          @click.capture="onCtlClickCapture"
+          @click="onCtlAction($event, () => $emit('upload'))"
+          @contextmenu.capture="onCtlContextMenu('upload', $event)"
+          @dragstart="onCtlDragStart('upload', $event)"
+          @dragover="onCtlDragOver('upload', $event)"
+          @drop="onCtlDrop('upload', $event)"
+          @dragend="onCtlDragEnd"
+        >
           <i class="fas fa-plus"></i>
         </button>
         <button
-          :class="[ef ? 'rnd' : ['icon-btn', 'ui-chat-input__btn'], 'voice-btn', { recording: voiceState === 'recording' }]"
+          v-if="ctlShown('voice')"
+          class="ctl-item"
+          data-ctl="voice"
+          :class="[ef ? 'rnd' : ['icon-btn', 'ui-chat-input__btn'], 'voice-btn', { recording: voiceState === 'recording' }, ctlCls('voice')]"
+          :style="ctlStyle('voice')"
+          :draggable="layoutEditing"
           type="button"
-          :disabled="voiceState === 'starting' || voiceState === 'transcribing'"
+          :disabled="!layoutEditing && (voiceState === 'starting' || voiceState === 'transcribing')"
           :title="voiceTitle"
           :aria-label="voiceTitle"
           :aria-pressed="voiceState === 'recording'"
+          @click.capture="onCtlClickCapture"
           @click="toggleVoice"
+          @contextmenu.capture="onCtlContextMenu('voice', $event)"
+          @dragstart="onCtlDragStart('voice', $event)"
+          @dragover="onCtlDragOver('voice', $event)"
+          @drop="onCtlDrop('voice', $event)"
+          @dragend="onCtlDragEnd"
         >
           <BusyIcon v-if="voiceState === 'starting' || voiceState === 'transcribing'" :size="13" />
           <i v-else class="fas" :class="voiceState === 'recording' ? 'fa-stop' : 'fa-microphone'"></i>
         </button>
-        <span v-if="voiceState === 'recording'" class="voice-live" role="status" aria-live="polite">
+        <span v-if="ctlShown('voice') && voiceState === 'recording'" class="voice-live" :style="{ order: ctlOrder('voice') }" role="status" aria-live="polite">
           <i class="voice-dot" aria-hidden="true"></i>{{ formatVoiceTime(voiceElapsed) }}
         </span>
         <KDropdown
+          v-if="ctlShown('approval')"
+          class="ctl-item"
+          data-ctl="approval"
+          :class="ctlCls('approval')"
+          :style="ctlStyle('approval')"
+          :draggable="layoutEditing"
           :items="approvalItems"
           :model-value="approvalMode"
           :label="approvalShort"
           :aria-label="`审批：${approvalShort}`"
           width="160px"
-          :disabled="busy"
+          :disabled="busy && !layoutEditing"
           :title="approvalMode === 'fullsend'
             ? approvalHelp.fullsend
             : `审批：${approvalShort}（${approvalExplicit ? '本会话覆盖' : '跟随全局'}）`"
           @change="(v) => $emit('set-approval', v)"
+          @click.capture="onCtlClickCapture"
+          @contextmenu.capture="onCtlContextMenu('approval', $event)"
+          @dragstart="onCtlDragStart('approval', $event)"
+          @dragover="onCtlDragOver('approval', $event)"
+          @drop="onCtlDrop('approval', $event)"
+          @dragend="onCtlDragEnd"
         >
           <template #trigger>
             <span :class="{ 'ap-fs': approvalMode === 'fullsend' }">{{ ultraTight ? approvalShort.replace(/审批$/, '') || '审批' : approvalShort }}</span>
@@ -283,14 +330,26 @@
         </KDropdown>
 
         <KDropdown
+          v-if="ctlShown('thinking')"
+          class="ctl-item"
+          data-ctl="thinking"
+          :class="ctlCls('thinking')"
+          :style="ctlStyle('thinking')"
+          :draggable="layoutEditing"
           :items="thinkingItems"
           :model-value="thinkingSel"
           :label="thinkingLabel"
           :aria-label="`思考：${thinkingShort}`"
           width="180px"
-          :disabled="busy"
+          :disabled="busy && !layoutEditing"
           :title="`思考： ${thinkingShort}`"
           @change="(v) => $emit('set-thinking', v)"
+          @click.capture="onCtlClickCapture"
+          @contextmenu.capture="onCtlContextMenu('thinking', $event)"
+          @dragstart="onCtlDragStart('thinking', $event)"
+          @dragover="onCtlDragOver('thinking', $event)"
+          @drop="onCtlDrop('thinking', $event)"
+          @dragend="onCtlDragEnd"
         >
           <!-- 这一颗即使收窄也留着强度档位（去掉「思考 ·」前缀），用户要看的就是当前档 -->
           <template #trigger>
@@ -300,15 +359,26 @@
         </KDropdown>
 
         <KDropdown
-          v-if="gitEnabled"
+          v-if="ctlShown('git') && gitEnabled"
+          class="ctl-item"
+          data-ctl="git"
+          :class="ctlCls('git')"
+          :style="ctlStyle('git')"
+          :draggable="layoutEditing"
           :items="gitItems"
           :model-value="''"
           label="Git"
           aria-label="Git 分支与操作"
           width="220px"
-          :disabled="busy"
+          :disabled="busy && !layoutEditing"
           :title="`分支： ${gitBranch || 'Git'}`"
           @change="(v) => $emit('git-action', v)"
+          @click.capture="onCtlClickCapture"
+          @contextmenu.capture="onCtlContextMenu('git', $event)"
+          @dragstart="onCtlDragStart('git', $event)"
+          @dragover="onCtlDragOver('git', $event)"
+          @drop="onCtlDrop('git', $event)"
+          @dragend="onCtlDragEnd"
         >
           <template #trigger>
             <i class="fas fa-code-branch"></i>
@@ -316,19 +386,46 @@
           </template>
         </KDropdown>
 
+        <span class="sp bar-spacer" :style="{ order: ctlOrder('spacer') }" aria-hidden="true"></span>
+
         <!-- 用量环：终末地用母本那颗（.ring = conic-gradient 圆盘 + 内缩 3px 的同色心 + 8.5px 百分数），
              其余六套仍是我们自己那对 SVG circle。 -->
-        <span v-if="ef" class="sp" aria-hidden="true"></span>
         <button
-          v-if="ef"
-          class="ring ring-btn"
+          v-if="ctlShown('usage') && ef"
+          class="ctl-item ring ring-btn"
+          data-ctl="usage"
+          :class="ctlCls('usage')"
+          :style="[ctlStyle('usage'), { '--p': ctxPct }]"
+          :draggable="layoutEditing"
           type="button"
-          :style="{ '--p': ctxPct }"
           :title="ctxMetaText + '｜点开看各项占比'"
           aria-label="上下文用量（点开看明细）"
-          @click="ctxOpen = true"
+          @click.capture="onCtlClickCapture"
+          @click="onCtlAction($event, () => ctxOpen = true)"
+          @contextmenu.capture="onCtlContextMenu('usage', $event)"
+          @dragstart="onCtlDragStart('usage', $event)"
+          @dragover="onCtlDragOver('usage', $event)"
+          @drop="onCtlDrop('usage', $event)"
+          @dragend="onCtlDragEnd"
         ><span>{{ ctxRingText }}</span></button>
-        <button v-else class="ctx-ring ring-btn" type="button" :title="ctxMetaText + '｜点开看各项占比'" aria-label="上下文用量（点开看明细）" @click="ctxOpen = true">
+        <button
+          v-else-if="ctlShown('usage')"
+          class="ctl-item ctx-ring ring-btn"
+          data-ctl="usage"
+          :class="ctlCls('usage')"
+          :style="ctlStyle('usage')"
+          :draggable="layoutEditing"
+          type="button"
+          :title="ctxMetaText + '｜点开看各项占比'"
+          aria-label="上下文用量（点开看明细）"
+          @click.capture="onCtlClickCapture"
+          @click="onCtlAction($event, () => ctxOpen = true)"
+          @contextmenu.capture="onCtlContextMenu('usage', $event)"
+          @dragstart="onCtlDragStart('usage', $event)"
+          @dragover="onCtlDragOver('usage', $event)"
+          @drop="onCtlDrop('usage', $event)"
+          @dragend="onCtlDragEnd"
+        >
           <svg viewBox="0 0 36 36" class="ring">
             <circle class="ring-bg" cx="18" cy="18" r="15" />
             <circle class="ring-fg" cx="18" cy="18" r="15" :style="ringStyle" />
@@ -338,7 +435,20 @@
 
         <!-- 模型：左半是原来的胶囊（就地换模型），右半是三点 —— 点开完整的选择窗口，
              和 /model 弹出的那一扇同一个（选择器在长清单里比就地下拉开合更清楚）。 -->
-        <span class="model-seg">
+        <span
+          v-if="ctlShown('model')"
+          class="model-seg ctl-item"
+          data-ctl="model"
+          :class="ctlCls('model')"
+          :style="ctlStyle('model')"
+          :draggable="layoutEditing"
+          @click.capture="onCtlClickCapture"
+          @contextmenu.capture="onCtlContextMenu('model', $event)"
+          @dragstart="onCtlDragStart('model', $event)"
+          @dragover="onCtlDragOver('model', $event)"
+          @drop="onCtlDrop('model', $event)"
+          @dragend="onCtlDragEnd"
+        >
           <KDropdown
             ref="modelDropdown"
             :items="modelItems"
@@ -348,7 +458,7 @@
             width="260px"
             :searchable="true"
             search-placeholder="搜索模型"
-            :disabled="busy"
+            :disabled="busy && !layoutEditing"
             :title="`${modelName || '模型'} · 右键打开模型设置`"
             @contextmenu.prevent="openModelMenu"
             @change="(v) => $emit('select-model', v)"
@@ -371,17 +481,87 @@
         </span>
 
         <button
+          class="ctl-item"
+          data-ctl="send"
+          :class="[ef ? 'rnd' : ['send', 'ui-chat-input__btn', { 'ui-chat-input__btn--stop': busy }], ctlCls('send')]"
+          :style="ctlStyle('send')"
+          :draggable="layoutEditing"
           type="button"
-          :class="ef ? 'rnd' : ['send', 'ui-chat-input__btn', { 'ui-chat-input__btn--stop': busy }]"
-          :disabled="!busy && !draft.trim() && !attachments?.length"
+          :disabled="!layoutEditing && !busy && !draft.trim() && !attachments?.length"
           :title="busy ? '停止' : '发送'"
-          @click="busy ? $emit('stop') : submit()"
+          @click.capture="onCtlClickCapture"
+          @click="onCtlAction($event, () => busy ? $emit('stop') : submit())"
+          @contextmenu.capture="onCtlContextMenu('send', $event)"
+          @dragstart="onCtlDragStart('send', $event)"
+          @dragover="onCtlDragOver('send', $event)"
+          @drop="onCtlDrop('send', $event)"
+          @dragend="onCtlDragEnd"
         >
           <i class="fas" :class="busy ? 'fa-stop' : 'fa-paper-plane'"></i>
         </button>
       </div>
       </div><!-- /.comp-wrap（终末地下即母本的 .comp 白卡；六套原主题无样式） -->
     </div>
+
+    <Teleport to="body">
+      <template v-if="layoutMenu">
+        <div class="ctx-mask composer-layout-mask" @mousedown="closeComposerLayoutMenu" @contextmenu.prevent="closeComposerLayoutMenu"></div>
+        <div
+          v-if="layoutMenu.kind === 'bg'"
+          class="ctx-menu composer-layout-menu"
+          :style="{ left: layoutMenu.x + 'px', top: layoutMenu.y + 'px' }"
+          role="menu"
+          @contextmenu.prevent
+          @click.stop
+        >
+          <button type="button" role="menuitem" @click="enterLayoutEditing"><i class="fas fa-sliders"></i> 排版...</button>
+        </div>
+        <div
+          v-else-if="layoutMenu.kind === 'bg-edit'"
+          class="ctx-menu composer-layout-menu"
+          :style="{ left: layoutMenu.x + 'px', top: layoutMenu.y + 'px' }"
+          role="menu"
+          @contextmenu.prevent
+          @click.stop
+        >
+          <button ref="addItemBtn" type="button" role="menuitem" class="composer-add-trigger" @mouseenter="openAddSub" @mouseleave="scheduleCloseAddSub" @click="openAddSub">
+            <i class="fas fa-plus"></i><span>添加</span><i class="fas fa-chevron-right arrow"></i>
+          </button>
+          <button type="button" role="menuitem" @click="resetLayoutFromMenu"><i class="fas fa-rotate-left"></i> 恢复默认</button>
+          <button type="button" role="menuitem" @click="exitLayoutEditing"><i class="fas fa-check"></i> 退出排版</button>
+        </div>
+        <div
+          v-else
+          class="ctx-menu composer-layout-menu"
+          :style="{ left: layoutMenu.x + 'px', top: layoutMenu.y + 'px' }"
+          role="menu"
+          @contextmenu.prevent
+          @click.stop
+        >
+          <button v-if="layoutMenu.ctl !== 'send'" type="button" role="menuitem" class="danger" @click="removeCtl(layoutMenu.ctl)">
+            <i class="fas fa-trash"></i> 删除控件
+          </button>
+          <button v-else type="button" role="menuitem" disabled>
+            <i class="fas fa-lock"></i> 发送按钮不可删除
+          </button>
+        </div>
+      </template>
+      <div
+        v-if="layoutMenu?.kind === 'bg-edit' && addSubOpen"
+        class="ctx-menu composer-add-menu"
+        :style="addSubStyle"
+        role="menu"
+        @contextmenu.prevent
+        @mouseenter="cancelCloseAddSub"
+        @mouseleave="scheduleCloseAddSub"
+        @click.stop
+      >
+        <button v-for="c in addableControls" :key="c.id" type="button" role="menuitem" @click="restoreCtl(c.id)">
+          <i :class="c.icon"></i> {{ c.label }}
+        </button>
+        <div v-if="!addableControls.length" class="add-empty">没有已删除的控件</div>
+      </div>
+    </Teleport>
 
     <Teleport to="body">
       <template v-if="modelMenu">
@@ -410,7 +590,7 @@ import { APPROVAL_MODES, approvalLabels, approvalHelp } from '../../utils/approv
 import { shouldAttachPaste } from '../../utils/paste-documents';
 import { mentionAt, insertMention } from '../../utils/mentions';
 import { composerPopupHeight, revealPopupItem } from '../../utils/composer-popup';
-import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import KDropdown from '../../ui/KDropdown.vue';
 import ContextUsageModal from './ContextUsageModal.vue';
 import MessageQueue from './MessageQueue.vue';
@@ -431,6 +611,12 @@ import { toast } from '../../stores/toast';
 import { toastErr } from '../../utils/errText';
 import { createVoiceRecorder, buildVoiceForm, voiceInputError, formatVoiceTime } from '../../utils/voice-input';
 import { txt } from '../../copy';
+import {
+  COMPOSER_CONTROL_MAP,
+  loadComposerLayout,
+  resetComposerLayout,
+  saveComposerLayout,
+} from '../../utils/composer-layout';
 
 const props = defineProps({
   modelValue: { type: String, default: '' },
@@ -563,6 +749,235 @@ const { compact: tight, remeasure: remeasureBar } = useBarOverflow(barEl, { need
 watch(
   () => [props.modelName, props.gitBranch, props.gitEnabled, props.thinkingLevel, props.approvalMode],
   remeasureBar,
+);
+
+/* ---- 输入框控件自定义布局 ----
+   右键输入框空白区 → 排版... → 进入编辑模式；控件可横向拖动排序、右键删除（发送按钮除外）。
+   在编辑模式右键空白区可「添加」被删除的控件（悬浮展开二级菜单）或「恢复默认」。
+   数据落 localStorage，顺序通过 flex order 生效，不改模板结构，避免破坏各主题对 .bar 子元素的样式。 */
+const layout = reactive(loadComposerLayout());
+const layoutEditing = ref(false);
+const layoutMenu = ref(null);
+const addSubOpen = ref(false);
+const addSubStyle = ref({});
+const addItemBtn = ref(null);
+let addSubCloseTimer = null;
+const dragCtl = ref('');
+const dropCtl = ref('');
+const dropSide = ref('');
+
+const addableControls = computed(() => {
+  const hidden = new Set(layout.hidden);
+  const out = [];
+  for (const id of layout.order) {
+    if (hidden.has(id) && COMPOSER_CONTROL_MAP[id]) out.push(COMPOSER_CONTROL_MAP[id]);
+  }
+  return out;
+});
+function ctlShown(id) { return !layout.hidden.includes(id); }
+function ctlOrder(id) {
+  const idx = layout.order.indexOf(id);
+  return idx < 0 ? 1000 : idx * 10;
+}
+function ctlStyle(id) { return { order: ctlOrder(id) }; }
+function ctlCls(id) {
+  return {
+    'ctl-edit': layoutEditing.value,
+    'ctl-dragging': dragCtl.value === id,
+    'ctl-drop-before': dropCtl.value === id && dropSide.value === 'before',
+    'ctl-drop-after': dropCtl.value === id && dropSide.value === 'after',
+  };
+}
+function persistComposerLayout(next = layout) {
+  const clean = saveComposerLayout(next);
+  layout.order = clean.order;
+  layout.hidden = clean.hidden;
+  nextTick(() => remeasureBar());
+}
+function closeComposerLayoutMenu() {
+  layoutMenu.value = null;
+  addSubOpen.value = false;
+  if (addSubCloseTimer) { clearTimeout(addSubCloseTimer); addSubCloseTimer = null; }
+}
+function clampMenuPoint(x, y, w = 196, h = 172) {
+  const vw = (typeof window !== 'undefined' && window.innerWidth) || 1024;
+  const vh = (typeof window !== 'undefined' && window.innerHeight) || 768;
+  return { x: Math.max(6, Math.min(Number(x) || 0, vw - w)), y: Math.max(6, Math.min(Number(y) || 0, vh - h)) };
+}
+function openLayoutMenuAt(e, payload) {
+  const p = clampMenuPoint(e?.clientX, e?.clientY);
+  closeComposerLayoutMenu();
+  layoutMenu.value = { ...payload, ...p };
+}
+function enterLayoutEditing() {
+  closeComposerLayoutMenu();
+  layoutEditing.value = true;
+  nextTick(() => remeasureBar());
+}
+function exitLayoutEditing() {
+  closeComposerLayoutMenu();
+  layoutEditing.value = false;
+  dragCtl.value = '';
+  dropCtl.value = '';
+  dropSide.value = '';
+  nextTick(() => remeasureBar());
+}
+function resetLayoutFromMenu() {
+  const clean = resetComposerLayout();
+  layout.order = clean.order;
+  layout.hidden = clean.hidden;
+  closeComposerLayoutMenu();
+  nextTick(() => remeasureBar());
+  toast('已恢复默认控件布局', 'success', 2200);
+}
+function removeCtl(id) {
+  if (!id || id === 'send' || id === 'spacer' || !COMPOSER_CONTROL_MAP[id]) return;
+  if (!layout.hidden.includes(id)) {
+    layout.hidden = [...layout.hidden, id];
+    persistComposerLayout();
+  }
+  closeComposerLayoutMenu();
+  const label = COMPOSER_CONTROL_MAP[id]?.label || id;
+  toast(`已删除控件：${label}`, 'info', 2200);
+}
+function restoreCtl(id) {
+  if (!COMPOSER_CONTROL_MAP[id]) return;
+  layout.hidden = layout.hidden.filter((x) => x !== id);
+  persistComposerLayout();
+  closeComposerLayoutMenu();
+}
+function placeAddSub() {
+  const r = addItemBtn.value?.getBoundingClientRect?.();
+  if (!r) {
+    addSubStyle.value = { left: `${(layoutMenu.value?.x || 6) + 190}px`, top: `${layoutMenu.value?.y || 6}px` };
+    return;
+  }
+  const w = 196;
+  const vw = (typeof window !== 'undefined' && window.innerWidth) || 1024;
+  const vh = (typeof window !== 'undefined' && window.innerHeight) || 768;
+  const left = r.right + 2 + w <= vw - 6 ? r.right + 2 : Math.max(6, r.left - w - 2);
+  addSubStyle.value = { left: `${left}px`, top: `${Math.max(6, Math.min(r.top - 4, vh - 240))}px` };
+}
+function openAddSub() {
+  if (addSubCloseTimer) { clearTimeout(addSubCloseTimer); addSubCloseTimer = null; }
+  placeAddSub();
+  addSubOpen.value = true;
+  nextTick(() => placeAddSub());
+}
+function scheduleCloseAddSub() {
+  if (addSubCloseTimer) clearTimeout(addSubCloseTimer);
+  addSubCloseTimer = setTimeout(() => { addSubOpen.value = false; addSubCloseTimer = null; }, 180);
+}
+function cancelCloseAddSub() {
+  if (addSubCloseTimer) { clearTimeout(addSubCloseTimer); addSubCloseTimer = null; }
+}
+function onCtlClickCapture(e) {
+  if (!layoutEditing.value) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+}
+function onCtlAction(e, fn) {
+  if (layoutEditing.value) {
+    e?.preventDefault?.();
+    e?.stopPropagation?.();
+    return;
+  }
+  fn();
+}
+function onCtlContextMenu(id, e) {
+  if (!layoutEditing.value) return;
+  e.preventDefault();
+  e.stopPropagation();
+  openLayoutMenuAt(e, { kind: 'ctl', ctl: id });
+}
+function onBoxContextMenu(e) {
+  const t = e.target;
+  if (!(t instanceof Element)) return;
+  if (t.closest('textarea, input, select, [contenteditable=""], [contenteditable="true"], button, .k-dropdown, .k-dd-menu, .ctl-item, .attach-row, .cmd-pop, .layout-tip, .composer-layout-menu, .composer-add-menu, .ctx-menu, .composer-model-menu')) return;
+  if (inputBox.value && !inputBox.value.contains(t)) return;
+  e.preventDefault();
+  openLayoutMenuAt(e, { kind: layoutEditing.value ? 'bg-edit' : 'bg' });
+}
+function onCtlDragStart(id, e) {
+  if (!layoutEditing.value) { e.preventDefault?.(); return; }
+  closeComposerLayoutMenu();
+  dragCtl.value = id;
+  dropCtl.value = '';
+  dropSide.value = '';
+  if (e.dataTransfer) {
+    e.dataTransfer.effectAllowed = 'move';
+    try { e.dataTransfer.setData('text/plain', id); } catch { /* IE 兼容 */ }
+  }
+}
+function onCtlDragOver(id, e) {
+  if (!layoutEditing.value || !dragCtl.value || dragCtl.value === id) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+  const rect = e.currentTarget?.getBoundingClientRect?.() || { left: 0, width: 0 };
+  dropCtl.value = id;
+  dropSide.value = e.clientX < rect.left + rect.width / 2 ? 'before' : 'after';
+}
+function moveCtl(dragId, targetId, side) {
+  if (!dragId || !targetId || dragId === targetId) return;
+  const order = layout.order.slice();
+  const from = order.indexOf(dragId);
+  if (from < 0) return;
+  order.splice(from, 1);
+  let to = order.indexOf(targetId);
+  if (to < 0) to = order.length;
+  else if (side === 'after') to += 1;
+  order.splice(to, 0, dragId);
+  layout.order = order;
+  persistComposerLayout();
+}
+function onCtlDrop(id, e) {
+  if (!layoutEditing.value || !dragCtl.value) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const dragged = dragCtl.value;
+  if (dragged === id) { onCtlDragEnd(); return; }
+  const rect = e.currentTarget?.getBoundingClientRect?.() || { left: 0, width: 0 };
+  const side = dropCtl.value === id && dropSide.value
+    ? dropSide.value
+    : (e.clientX < rect.left + rect.width / 2 ? 'before' : 'after');
+  moveCtl(dragged, id, side);
+  onCtlDragEnd();
+}
+function onCtlDragEnd() {
+  dragCtl.value = '';
+  dropCtl.value = '';
+  dropSide.value = '';
+}
+function onLayoutKey(e) {
+  if (e.key !== 'Escape') return;
+  if (layoutMenu.value) {
+    e.preventDefault();
+    e.stopPropagation();
+    closeComposerLayoutMenu();
+    return;
+  }
+  if (layoutEditing.value) {
+    e.preventDefault();
+    exitLayoutEditing();
+  }
+}
+function onLayoutViewportChange() {
+  if (layoutMenu.value) closeComposerLayoutMenu();
+}
+onMounted(() => {
+  window.addEventListener('keydown', onLayoutKey, true);
+  window.addEventListener('resize', onLayoutViewportChange);
+});
+onUnmounted(() => {
+  window.removeEventListener('keydown', onLayoutKey, true);
+  window.removeEventListener('resize', onLayoutViewportChange);
+  if (addSubCloseTimer) clearTimeout(addSubCloseTimer);
+});
+watch(
+  () => [layout.order.join(','), layout.hidden.join(',')],
+  () => nextTick(() => remeasureBar()),
 );
 
 function onPaste(e) {
@@ -905,6 +1320,7 @@ const modelMenuEl = ref(null);
 const modelMenu = ref(null);
 let modelMenuTrigger;
 async function openModelMenu(event) {
+  if (layoutEditing.value) return;
   const trigger = event.target.closest?.('.k-dd-trigger') || event.currentTarget.querySelector?.('.k-dd-trigger');
   if (!trigger) return;
   modelDropdown.value?.close();
@@ -1633,6 +2049,22 @@ textarea::placeholder { color: var(--text-3); }
 .typing-caret.idle { animation:typing-caret-blink 1.05s step-end infinite; }
 @keyframes typing-caret-blink { 50% { opacity:0; } }
 .height-reset textarea { transition:height var(--dur) var(--ease); }
+.layout-tip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+  padding: 5px 8px 5px 10px;
+  border: 1px dashed color-mix(in srgb, var(--accent, var(--gold)) 55%, var(--border));
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--accent, var(--gold)) 8%, transparent);
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.4;
+}
+.layout-tip > span { min-width: 0; flex: 1; }
+.layout-tip .k-btn { flex: none; }
 .bar {
   display: flex;
   align-items: center;
@@ -1642,6 +2074,36 @@ textarea::placeholder { color: var(--text-3); }
 }
 .bar.tight { gap:4px; flex-wrap:nowrap; }
 .bar > * { flex:0 0 auto; min-width:0; }
+.bar > .bar-spacer { flex: 1 1 0; min-width: 0; }
+.bar .ctl-item { position: relative; }
+.bar.layout-editing .ctl-item {
+  cursor: grab;
+  outline: 1px dashed color-mix(in srgb, var(--accent, var(--gold)) 65%, var(--border));
+  outline-offset: 2px;
+  border-radius: 8px;
+}
+.bar.layout-editing .ctl-item:active { cursor: grabbing; }
+.bar.layout-editing .ctl-item.ctl-dragging { opacity: .42; }
+.bar.layout-editing :deep(.ctl-item *) { pointer-events: none; user-select: none; }
+.bar .ctl-item.ctl-drop-before::before,
+.bar .ctl-item.ctl-drop-after::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--accent, var(--gold));
+  box-shadow: 0 0 0 1px var(--bg-panel);
+  pointer-events: none;
+  z-index: 5;
+}
+.bar .ctl-item.ctl-drop-before::before { left: -5px; }
+.bar .ctl-item.ctl-drop-after::after { right: -5px; }
+.composer-add-trigger > span { flex: 1; }
+.composer-add-trigger .arrow { font-size: 10px; color: var(--text-3); }
+.composer-add-menu { min-width: 180px; }
+.composer-add-menu .add-empty { padding: 8px 10px; font-size: 12px; color: var(--text-3); }
 .voice-btn.recording {
   color: var(--danger, #e5484d);
   background: color-mix(in srgb, var(--danger, #e5484d) 14%, transparent);

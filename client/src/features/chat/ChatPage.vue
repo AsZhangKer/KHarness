@@ -745,6 +745,7 @@
         <button type="button" @click="menuPin"><i class="fas fa-thumbtack"></i> {{ menu.item.pinned ? '取消置顶' : '置顶会话' }}</button>
         <button type="button" @click="menuCopyId"><i class="fas fa-copy"></i> 复制会话ID</button>
         <button type="button" @click="menuRename">重命名</button>
+        <button type="button" :disabled="branchBusy" @click="menuBranch"><i class="fas fa-code-branch"></i> 从此分支</button>
         <!-- 自由会话才有独立的目录出口；项目会话的目录锁在项目根内，那条走 /dir -->
         <button v-if="!menu.item.project_id" type="button" @click="menuSetCwd"><i class="fas fa-folder-open"></i> 设置工作目录</button>
         <button type="button" @click="menuCopyName">复制会话名</button>
@@ -1865,7 +1866,8 @@ async function submitCwd() {
 
 async function onNewChat(projectId) {
   chatForm.title = '';
-  chatForm.project_id = projectId ?? store.activeProject.value?.id ?? null;
+  // null 是明确「不挂项目」（自由会话旁的 + 走这里）；undefined 才沿用当前项目默认。
+  chatForm.project_id = projectId === null ? null : (projectId ?? store.activeProject.value?.id ?? null);
   chatModal.value = true;
 }
 
@@ -2505,6 +2507,21 @@ async function menuCopyId() {
     toast(`已复制会话 ID：${uuid}`, 'success', 2400);
   } catch (e) {
     toastErr(e, '复制会话 ID 失败');
+  }
+}
+const branchBusy = ref(false);
+async function menuBranch() {
+  const c = menu.value?.item;
+  menu.value = null;
+  if (!c || branchBusy.value) return;
+  branchBusy.value = true;
+  try {
+    const res = await store.branchChat(c.id);
+    if (res?.id) toast(`已创建分支「${res.title || c.title || '未命名'}_副本」`, 'success', 2800);
+  } catch (e) {
+    toastErr(e, '分支会话失败');
+  } finally {
+    branchBusy.value = false;
   }
 }
 function menuRename() {
