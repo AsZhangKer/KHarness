@@ -10,9 +10,8 @@ name: 构建 Linux deb
 
 on:
   workflow_dispatch:      # Actions 页面手动点，分支选 linux
-  # 临时停用：Windows x64 发行时打 v* 标签会触发 Linux 构建，发行后恢复
-  # push:
-  #   tags: ['v*']        # 打 v1.3.3 这类 tag 时顺手把 deb 附上去
+  push:
+    tags: ['v*']          # 打 v1.3.3 这类 tag 时顺手把 deb 附上去
 
 permissions:
   contents: write         # 要建 Release、传产物
